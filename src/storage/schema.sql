@@ -1,0 +1,71 @@
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chats (
+    chat_mid TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    chat_type TEXT NOT NULL DEFAULT 'user',
+    avatar_url TEXT,
+    avatar_local_path TEXT,
+    last_message_preview TEXT NOT NULL DEFAULT '',
+    last_message_at INTEGER NOT NULL DEFAULT 0,
+    unread_count INTEGER NOT NULL DEFAULT 0,
+    is_e2ee_enabled INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_chats_last_message_at
+    ON chats(last_message_at DESC);
+
+CREATE TABLE IF NOT EXISTS contacts (
+    mid TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    picture_path TEXT
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    chat_mid TEXT NOT NULL,
+    sender_mid TEXT NOT NULL,
+    sender_name TEXT,
+    is_outgoing INTEGER NOT NULL DEFAULT 0,
+    content_type TEXT NOT NULL,
+    text_body TEXT NOT NULL DEFAULT '',
+    media_local_path TEXT,
+    sticker_package_id TEXT,
+    sticker_id TEXT,
+    extra_json TEXT,
+    created_at INTEGER NOT NULL,
+    is_e2ee INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (chat_mid) REFERENCES chats(chat_mid) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_chat_time
+    ON messages(chat_mid, created_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    text_body,
+    content='messages',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, text_body)
+    VALUES (new.rowid, new.text_body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text_body)
+    VALUES ('delete', old.rowid, old.text_body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF text_body ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, text_body)
+    VALUES ('delete', old.rowid, old.text_body);
+    INSERT INTO messages_fts(rowid, text_body)
+    VALUES (new.rowid, new.text_body);
+END;

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="LINE_NUX">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded squircle background -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg-grad)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#sheen)"/>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="3"/>
+
+  <!-- Chat bubble with rounded tail -->
+  <path
+    d="M128 56C81.6 56 44 88.2 44 127.8C44 148.5 54.3 167.1 70.9 180.1C73.6 182.2 75.0 185.6 74.3 189.0L69.9 207.8C69.1 211.2 72.5 214.0 75.7 212.5L97.6 202.2C100.3 200.9 103.3 200.5 106.2 201.0C113.2 202.2 120.5 202.8 128 202.8C174.4 202.8 212 170.6 212 131.0C212 89.6 174.4 56 128 56Z"
+    fill="#FFFFFF"
+  />
+
+  <!-- Three clean typing/chat dots -->
+  <circle cx="94" cy="129" r="11" fill="#2563EB"/>
+  <circle cx="128" cy="129" r="11" fill="#2563EB"/>
+  <circle cx="162" cy="129" r="11" fill="#2563EB"/>
+</svg>

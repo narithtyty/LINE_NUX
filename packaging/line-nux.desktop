@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=LINE_NUX
+GenericName=LINE Desktop Client
+Comment=Native Ubuntu LINE Desktop Messenger built with Rust and egui
+Exec=/usr/bin/line-nux
+Icon=line-nux
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=LINE;Chat;Messenger;Messaging;
+StartupNotify=true
+StartupWMClass=line-nux

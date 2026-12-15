@@ -1,0 +1,31 @@
+[package]
+name = "line-nux"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["all_loaders"] }
+image = { version = "0.25", features = ["png", "jpeg", "webp"] }
+qrcode = "0.14"
+rfd = "0.15"
+ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "fs"] }
+line-rs = { git = "https://github.com/softnetics/line-rs", rev = "884203cb747193d83b476460a7a3a5e611f197bb" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+directories = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+swash = "0.2"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+tempfile = "3"
