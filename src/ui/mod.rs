@@ -692,6 +692,13 @@ impl LineNuxApp {
                 self.state.tab_manager.close_other_tabs(&keep_mid)
             }
             TabBarAction::CloseAllUnpinned => self.state.tab_manager.close_all_unpinned(),
+            TabBarAction::Reorder {
+                chat_mid,
+                target_index,
+            } => {
+                let changed = self.state.tab_manager.move_tab(&chat_mid, target_index);
+                (changed, self.state.active_chat_mid().map(str::to_string))
+            }
         };
 
         if changed {
@@ -855,7 +862,9 @@ impl LineNuxApp {
 
         // Escape dismisses active overlays/inputs in strict priority order
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if self.state.preview_image.path.is_some() {
+            if tab_bar::cancel_active_drag(ctx) {
+                // Cancelled active tab drag gesture.
+            } else if self.state.preview_image.path.is_some() {
                 self.state.preview_image.close();
             } else if self.settings_modal.open {
                 self.settings_modal.close();
