@@ -48,6 +48,7 @@ if command -v strip >/dev/null 2>&1; then
 fi
 install -Dm644 "$ROOT_DIR/packaging/line-nux.desktop" "$STAGE/usr/share/applications/line-nux.desktop"
 install -Dm644 "$ROOT_DIR/packaging/line-nux.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/line-nux.svg"
+install -Dm644 "$ROOT_DIR/packaging/line-nux.png" "$STAGE/usr/share/icons/hicolor/256x256/apps/line-nux.png"
 
 TMP_SHLIBS_DIR="$(mktemp -d)"
 cleanup() {

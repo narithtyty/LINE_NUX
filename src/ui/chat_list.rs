@@ -536,23 +536,23 @@ fn render_segmented_filter_tabs(
 
                             let font = FontId::proportional(12.0);
                             if tab == ChatFilterTab::Unread && total_unread > 0 {
-                                let badge_text = if total_unread > 99 {
-                                    "99+".to_string()
-                                } else {
-                                    total_unread.to_string()
-                                };
+                                let badge_text = icons::format_unread_badge_label(total_unread);
                                 let label_galley = ui.painter().layout_no_wrap(
                                     label.to_string(),
                                     font,
                                     text_color,
                                 );
                                 let badge_galley = ui.painter().layout_no_wrap(
-                                    badge_text,
+                                    badge_text.clone(),
                                     FontId::proportional(9.5),
                                     palette.unread_badge_text,
                                 );
-                                let badge_w = (badge_galley.size().x + 8.0).max(16.0);
-                                let badge_h = 15.0;
+                                let badge_h = 16.0;
+                                let badge_w = icons::compute_unread_badge_width(
+                                    &badge_text,
+                                    badge_galley.size().x,
+                                    badge_h,
+                                );
                                 let inner_gap = 4.0;
                                 let combined_w = label_galley.size().x + inner_gap + badge_w;
                                 let start_x = rect.center().x - combined_w * 0.5;
@@ -570,14 +570,11 @@ fn render_segmented_filter_tabs(
                                     ),
                                     vec2(badge_w, badge_h),
                                 );
-                                ui.painter().rect_filled(
+                                icons::paint_unread_badge_rect(
+                                    ui.painter(),
                                     badge_rect,
-                                    CornerRadius::same(8),
-                                    palette.unread_badge_bg,
-                                );
-                                ui.painter().galley(
-                                    badge_rect.center() - badge_galley.size() * 0.5,
                                     badge_galley,
+                                    palette.unread_badge_bg,
                                     palette.unread_badge_text,
                                 );
                             } else {
@@ -743,23 +740,14 @@ fn render_chat_row(
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if chat.unread_count > 0 {
-                    let count_text = if chat.unread_count > 99 {
-                        "99+".to_string()
-                    } else {
-                        chat.unread_count.to_string()
-                    };
-                    Frame::new()
-                        .fill(palette.unread_badge_bg)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(6, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(count_text)
-                                    .size(10.5)
-                                    .strong()
-                                    .color(palette.unread_badge_text),
-                            );
-                        });
+                    icons::render_unread_badge(
+                        ui,
+                        chat.unread_count,
+                        18.0,
+                        10.5,
+                        palette.unread_badge_bg,
+                        palette.unread_badge_text,
+                    );
                 }
 
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

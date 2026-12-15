@@ -361,23 +361,14 @@ fn render_single_tab(
                             });
 
                             if !is_active && unread_count > 0 {
-                                let badge_label = if unread_count > 99 {
-                                    "99+".to_string()
-                                } else {
-                                    unread_count.to_string()
-                                };
-                                Frame::new()
-                                    .fill(palette.unread_badge_bg)
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(5, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(badge_label)
-                                                .size(10.0)
-                                                .strong()
-                                                .color(palette.unread_badge_text),
-                                        );
-                                    });
+                                icons::render_unread_badge(
+                                    ui,
+                                    unread_count,
+                                    18.0,
+                                    10.0,
+                                    palette.unread_badge_bg,
+                                    palette.unread_badge_text,
+                                );
                             }
 
                             ui.add_space(if tab.pinned { 10.0 } else { 4.0 });
@@ -633,5 +624,52 @@ mod tests {
         assert!(cleaned.is_pinned("y"));
         assert!(!cleaned.is_pinned("x"));
         assert_eq!(cleaned.active_chat_mid(), Some("y"));
+    }
+
+    #[test]
+    fn render_tab_bar_with_inactive_unread_badge_renders_cleanly() {
+        let mut mgr = TabManager::default();
+        mgr.open_or_focus("inactive_chat".to_string());
+        mgr.open_or_focus("active_chat".to_string());
+        assert_eq!(mgr.active_chat_mid(), Some("active_chat"));
+
+        let chats = vec![
+            ChatSummary {
+                chat_mid: "inactive_chat".to_string(),
+                name: "Alice".to_string(),
+                chat_type: crate::domain::ChatType::User,
+                avatar_url: None,
+                avatar_local_path: None,
+                last_message_preview: "Hi".to_string(),
+                last_message_at: 1_700_000_000,
+                unread_count: 3,
+                is_e2ee_enabled: false,
+            },
+            ChatSummary {
+                chat_mid: "active_chat".to_string(),
+                name: "Bob".to_string(),
+                chat_type: crate::domain::ChatType::User,
+                avatar_url: None,
+                avatar_local_path: None,
+                last_message_preview: "Hello".to_string(),
+                last_message_at: 1_700_000_100,
+                unread_count: 0,
+                is_e2ee_enabled: true,
+            },
+        ];
+
+        let palette = LinePalette::for_theme(false);
+        let ctx = egui::Context::default();
+        let mut action = None;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action = render_tab_bar(ui, &mgr, &chats, &palette);
+            });
+        });
+
+        assert_eq!(action, None);
+        assert_eq!(mgr.tabs().len(), 2);
+        assert_eq!(mgr.active_chat_mid(), Some("active_chat"));
     }
 }

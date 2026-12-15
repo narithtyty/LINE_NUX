@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Layout, Margin,
-    Rect, SidePanel, Stroke,
+    pos2, vec2, Align, Color32, Context, CornerRadius, FontId, Frame, Layout, Margin, Rect,
+    SidePanel, Stroke,
 };
 
 use crate::ui::chat_list::ChatFilterTab;
@@ -221,30 +221,32 @@ pub fn render_nav_rail(
 }
 
 fn paint_unread_badge(ui: &egui::Ui, btn_rect: Rect, total_unread: u32, palette: &LinePalette) {
-    let label = if total_unread > 99 {
-        "99+".to_string()
-    } else {
-        total_unread.to_string()
-    };
+    let label = icons::format_unread_badge_label(total_unread);
+    let galley = ui.painter().layout_no_wrap(
+        label.clone(),
+        FontId::proportional(10.0),
+        Color32::WHITE,
+    );
     let badge_h = 16.0;
-    let badge_w = match label.len() {
-        1 => 16.0,
-        2 => 20.0,
-        _ => 26.0,
-    };
+    let badge_w = icons::compute_unread_badge_width(&label, galley.size().x, badge_h);
     let badge_center = pos2(btn_rect.right() - 5.0, btn_rect.top() + 6.0);
     let badge_rect = Rect::from_center_size(badge_center, vec2(badge_w, badge_h));
-    let radius = CornerRadius::same(8);
 
-    ui.painter()
-        .rect_filled(badge_rect.expand(1.2), CornerRadius::same(9), palette.rail_bg);
-    ui.painter()
-        .rect_filled(badge_rect, radius, palette.notification);
-    ui.painter().text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(10.0),
+    if badge_w <= badge_h + 0.5 {
+        ui.painter()
+            .circle_filled(badge_center, badge_h * 0.5 + 1.2, palette.rail_bg);
+    } else {
+        ui.painter().rect_filled(
+            badge_rect.expand(1.2),
+            CornerRadius::same(9),
+            palette.rail_bg,
+        );
+    }
+    icons::paint_unread_badge_rect(
+        ui.painter(),
+        badge_rect,
+        galley,
+        palette.notification,
         Color32::WHITE,
     );
 }

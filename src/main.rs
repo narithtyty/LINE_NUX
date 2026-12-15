@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use line_nux::bridge;
@@ -10,6 +10,18 @@ use line_nux::protocol::line_rs_adapter::LineRsAdapter;
 use line_nux::protocol::mock_backend::MockLineBackend;
 use line_nux::protocol::LineBackend;
 use line_nux::ui;
+
+const APP_ID: &str = "line-nux";
+
+fn load_app_icon() -> Option<Arc<egui::IconData>> {
+    match eframe::icon_data::from_png_bytes(include_bytes!("../packaging/line-nux.png")) {
+        Ok(icon) => Some(Arc::new(icon)),
+        Err(err) => {
+            warn!(error = %err, "Failed to decode embedded application icon");
+            None
+        }
+    }
+}
 
 fn print_usage() {
     println!("Usage: line-nux [--mock] [--help]");
@@ -85,11 +97,17 @@ fn main() -> Result<()> {
         "LINE_NUX"
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id(APP_ID)
+        .with_title(window_title)
+        .with_inner_size([1120.0, 740.0])
+        .with_min_inner_size([760.0, 520.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(window_title)
-            .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([760.0, 520.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -124,4 +142,22 @@ fn main() -> Result<()> {
     // Keep Tokio runtime explicitly alive until eframe exits cleanly.
     drop(rt);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_id_matches_desktop_entry() {
+        assert_eq!(APP_ID, "line-nux");
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_as_256x256_rgba() {
+        let icon = load_app_icon().expect("embedded PNG icon should decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 }

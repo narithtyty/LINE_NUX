@@ -284,23 +284,14 @@ pub fn render_quick_switcher(
                                 ui.horizontal(|ui| {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if chat.unread_count > 0 {
-                                            let count_text = if chat.unread_count > 99 {
-                                                "99+".to_string()
-                                            } else {
-                                                chat.unread_count.to_string()
-                                            };
-                                            Frame::new()
-                                                .fill(palette.unread_badge_bg)
-                                                .corner_radius(CornerRadius::same(10))
-                                                .inner_margin(Margin::symmetric(6, 1))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(count_text)
-                                                            .size(10.0)
-                                                            .strong()
-                                                            .color(palette.unread_badge_text),
-                                                    );
-                                                });
+                                            icons::render_unread_badge(
+                                                ui,
+                                                chat.unread_count,
+                                                18.0,
+                                                10.0,
+                                                palette.unread_badge_bg,
+                                                palette.unread_badge_text,
+                                            );
                                         }
 
                                         let type_tag = match chat.chat_type {

@@ -1,9 +1,10 @@
 use std::f32::consts::{PI, TAU};
 use std::path::Path;
+use std::sync::Arc;
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Image, Painter, Pos2, Rect,
-    Response, Sense, Shape, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Image, Painter, Pos2,
+    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
 };
 
 use crate::ui::chat_list::{avatar_color, initial_char};
@@ -598,5 +599,118 @@ pub fn render_avatar(ui: &mut Ui, path: Option<&Path>, mid: &str, name: &str, si
             FontId::proportional((size * 0.44).max(11.0)),
             Color32::WHITE,
         );
+    }
+}
+
+/// Format an unread counter label, capping display values above 99 to `"99+"`.
+pub fn format_unread_badge_label(count: u32) -> String {
+    if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    }
+}
+
+/// Compute the pixel width for an unread badge of `height`:
+/// single-digit counts produce a square (`width == height`, rendered as a true circle),
+/// while multi-digit counts expand cleanly into a full-radius pill.
+pub fn compute_unread_badge_width(label: &str, text_width: f32, height: f32) -> f32 {
+    if label.len() <= 1 {
+        height.max((text_width + 4.0).ceil())
+    } else {
+        (text_width + (height * 0.6).max(9.0)).ceil().max(height)
+    }
+}
+
+/// Paint an unread notification badge into `rect` as a true circle (when roughly square)
+/// or a full-radius capsule pill, with `galley` centered inside.
+pub fn paint_unread_badge_rect(
+    painter: &Painter,
+    rect: Rect,
+    galley: Arc<Galley>,
+    bg: Color32,
+    fg: Color32,
+) {
+    if rect.width() <= rect.height() + 0.5 {
+        painter.circle_filled(rect.center(), rect.height() * 0.5, bg);
+    } else {
+        let radius = (rect.height() * 0.5).ceil().clamp(1.0, 255.0) as u8;
+        painter.rect_filled(rect, CornerRadius::same(radius), bg);
+    }
+    let text_pos = pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+}
+
+/// Allocate and paint an unread count badge that never stretches vertically inside tall rows
+/// and never steals clicks from parent tabs or chat list items.
+pub fn render_unread_badge(
+    ui: &mut Ui,
+    count: u32,
+    height: f32,
+    font_size: f32,
+    bg: Color32,
+    fg: Color32,
+) -> Rect {
+    let label = format_unread_badge_label(count);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.clone(), FontId::proportional(font_size), fg);
+    let width = compute_unread_badge_width(&label, galley.size().x, height);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    paint_unread_badge_rect(ui.painter(), rect, galley, bg, fg);
+    rect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_badge_label_caps_at_99_plus() {
+        assert_eq!(format_unread_badge_label(1), "1");
+        assert_eq!(format_unread_badge_label(9), "9");
+        assert_eq!(format_unread_badge_label(99), "99");
+        assert_eq!(format_unread_badge_label(100), "99+");
+    }
+
+    #[test]
+    fn unread_badge_width_is_circle_for_single_digit_and_pill_for_multi_digit() {
+        assert_eq!(compute_unread_badge_width("3", 6.0, 18.0), 18.0);
+        assert!(compute_unread_badge_width("12", 12.0, 18.0) > 18.0);
+        assert!(compute_unread_badge_width("99+", 18.0, 18.0) > 18.0);
+    }
+
+    #[test]
+    fn render_unread_badge_stays_circular_and_vertically_centered_in_tall_row() {
+        let ctx = egui::Context::default();
+        let mut row_rect = Rect::NOTHING;
+        let mut single_rect = Rect::NOTHING;
+        let mut overflow_rect = Rect::NOTHING;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                row_rect = ui
+                    .horizontal_centered(|ui| {
+                        ui.set_min_height(37.0);
+                        single_rect =
+                            render_unread_badge(ui, 3, 18.0, 10.0, Color32::RED, Color32::WHITE);
+                        overflow_rect =
+                            render_unread_badge(ui, 150, 18.0, 10.0, Color32::RED, Color32::WHITE);
+                    })
+                    .response
+                    .rect;
+            });
+        });
+
+        assert!((single_rect.width() - 18.0).abs() < 0.01);
+        assert!((single_rect.height() - 18.0).abs() < 0.01);
+        assert!(row_rect.height() >= 37.0 - 0.01);
+        assert!((single_rect.center().y - row_rect.center().y).abs() <= 1.0);
+
+        assert!(overflow_rect.width() > 18.0);
+        assert!((overflow_rect.height() - 18.0).abs() < 0.01);
     }
 }

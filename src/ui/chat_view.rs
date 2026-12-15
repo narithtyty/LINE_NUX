@@ -2017,28 +2017,23 @@ fn render_scroll_to_bottom_fab(
 
             // Unread badge pill above FAB when new messages arrived while scrolled up
             if view_state.unread_while_scrolled_up > 0 {
-                let badge_text = if view_state.unread_while_scrolled_up > 99 {
-                    "99+".to_string()
-                } else {
-                    view_state.unread_while_scrolled_up.to_string()
-                };
+                let badge_text =
+                    icons::format_unread_badge_label(view_state.unread_while_scrolled_up);
                 let galley = ui.painter().layout_no_wrap(
-                    badge_text,
+                    badge_text.clone(),
                     FontId::proportional(10.0),
                     palette.unread_badge_text,
                 );
-                let badge_w = (galley.size().x + 10.0).max(18.0);
-                let badge_h = 17.0;
+                let badge_h = 18.0;
+                let badge_w =
+                    icons::compute_unread_badge_width(&badge_text, galley.size().x, badge_h);
                 let badge_center = pos2(rect.right() - 4.0, rect.top() + 2.0);
                 let badge_rect = Rect::from_center_size(badge_center, vec2(badge_w, badge_h));
-                ui.painter().rect_filled(
+                icons::paint_unread_badge_rect(
+                    ui.painter(),
                     badge_rect,
-                    CornerRadius::same(9),
-                    palette.unread_badge_bg,
-                );
-                ui.painter().galley(
-                    badge_rect.center() - galley.size() * 0.5,
                     galley,
+                    palette.unread_badge_bg,
                     palette.unread_badge_text,
                 );
             }
