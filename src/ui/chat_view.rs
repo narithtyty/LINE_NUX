@@ -25,6 +25,18 @@ use crate::ui::{file_uri, flex_view, format_time_hm, sticker_picker, ToastKind};
 
 const GROUPING_WINDOW_MS: i64 = 180_000;
 
+const COMPOSER_PANEL_PAD_X: i8 = 14;
+const COMPOSER_PANEL_PAD_Y: i8 = 10;
+const COMPOSER_CAPSULE_PAD_X: i8 = 14;
+const COMPOSER_CAPSULE_PAD_Y: i8 = 8;
+const COMPOSER_MIN_ROW_H: f32 = 44.0;
+const COMPOSER_MIN_SCROLL_H: f32 = 26.0;
+const COMPOSER_MAX_SCROLL_H: f32 = 144.0;
+const COMPOSER_TOOLBAR_W: f32 = 5.0 * 34.0 + 4.0 * 4.0;
+const COMPOSER_SEND_BTN_D: f32 = 42.0;
+const COMPOSER_ROW_GAP: f32 = 8.0;
+const COMPOSER_TEXT_MARGIN: Margin = Margin::symmetric(4, 2);
+
 const THAI_SHORT_MONTHS: [&str; 12] = [
     "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.",
     "ธ.ค.",
@@ -808,21 +820,69 @@ pub fn render_chat_view(
 
     // 2a. Modern Message Composer pinned at very bottom
     let editor_id = Id::new(("chat_composer_input", &chat.chat_mid));
+    let editor_focused = ui.memory(|m| m.has_focus(editor_id));
+    let capsule_stroke = if editor_focused {
+        Stroke::new(1.5_f32, palette.accent)
+    } else {
+        Stroke::new(1.0_f32, palette.border)
+    };
+
+    let composer_inner_w =
+        (ui.available_width() - f32::from(COMPOSER_PANEL_PAD_X) * 2.0).max(320.0);
+    let capsule_outer_w =
+        (composer_inner_w - COMPOSER_TOOLBAR_W - COMPOSER_SEND_BTN_D - COMPOSER_ROW_GAP * 2.0)
+            .max(120.0);
+    let capsule_frame_pad_x =
+        f32::from(COMPOSER_CAPSULE_PAD_X) * 2.0 + capsule_stroke.width * 2.0;
+    let capsule_frame_pad_y =
+        f32::from(COMPOSER_CAPSULE_PAD_Y) * 2.0 + capsule_stroke.width * 2.0;
+    let capsule_inner_w = (capsule_outer_w - capsule_frame_pad_x).max(80.0);
+
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let row_height = ui.fonts(|f| f.row_height(&body_font));
+    let wrap_width = (capsule_inner_w - COMPOSER_TEXT_MARGIN.sum().x).max(24.0);
+    let text_h = if draft.is_empty() {
+        row_height
+    } else {
+        ui.fonts(|f| {
+            f.layout_job(egui::text::LayoutJob::simple(
+                draft.to_owned(),
+                body_font,
+                Color32::WHITE,
+                wrap_width,
+            ))
+        })
+        .size()
+        .y
+        .max(row_height)
+    };
+    let scroll_h = (text_h + COMPOSER_TEXT_MARGIN.sum().y)
+        .clamp(COMPOSER_MIN_SCROLL_H, COMPOSER_MAX_SCROLL_H);
+    let capsule_outer_h = scroll_h + capsule_frame_pad_y;
+    let row_h = capsule_outer_h.max(COMPOSER_MIN_ROW_H);
+    let panel_h = row_h + f32::from(COMPOSER_PANEL_PAD_Y) * 2.0;
+
     TopBottomPanel::bottom("chat_view_composer")
+        .exact_height(panel_h)
         .frame(
             Frame::new()
                 .fill(palette.surface_bg)
-                .inner_margin(Margin::symmetric(14, 10)),
+                .inner_margin(Margin::symmetric(
+                    COMPOSER_PANEL_PAD_X,
+                    COMPOSER_PANEL_PAD_Y,
+                )),
         )
         .show_inside(ui, |ui| {
-            let composer_rect = ui.max_rect().expand2(vec2(14.0, 10.0));
+            let composer_rect = ui.max_rect().expand2(vec2(
+                f32::from(COMPOSER_PANEL_PAD_X),
+                f32::from(COMPOSER_PANEL_PAD_Y),
+            ));
             ui.painter().hline(
                 composer_rect.x_range(),
                 composer_rect.min.y + 0.5,
                 Stroke::new(1.0_f32, palette.border),
             );
 
-            let editor_focused = ui.memory(|m| m.has_focus(editor_id));
             let can_enter_send_staged = staged_attachment.is_some()
                 && draft.trim().is_empty()
                 && !ui.ctx().wants_keyboard_input();
@@ -854,189 +914,218 @@ pub fn render_chat_view(
 
             let mut trigger_send = send_via_enter;
 
-            ui.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), row_h),
+                Layout::left_to_right(Align::BOTTOM),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = COMPOSER_ROW_GAP;
 
-                // Left horizontal outline icon toolbar (5 x 34x34 icons, spacing 4px)
-                ui.allocate_ui_with_layout(
-                    vec2(5.0 * 34.0 + 4.0 * 4.0, 44.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                    // Left horizontal outline icon toolbar (5 x 34x34 icons, spacing 4px)
+                    ui.allocate_ui_with_layout(
+                        vec2(COMPOSER_TOOLBAR_W, COMPOSER_MIN_ROW_H),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
 
-                        // Paperclip: non-blocking general file dialog
-                        if icons::icon_button(
-                            ui,
-                            IconKind::Paperclip,
-                            34.0,
-                            18.0,
-                            "แนบไฟล์",
-                            false,
-                            palette,
-                        )
-                        .clicked()
-                        {
-                            let tx = file_picker_tx.clone();
-                            let chat_mid = chat.chat_mid.clone();
-                            let ctx = ui.ctx().clone();
-                            std::thread::spawn(move || {
-                                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                    let _ = tx.send((chat_mid, StagedAttachment::File(path)));
-                                    ctx.request_repaint();
-                                }
-                            });
-                        }
-
-                        // Image: non-blocking image file dialog
-                        if icons::icon_button(
-                            ui,
-                            IconKind::Image,
-                            34.0,
-                            18.0,
-                            "ส่งรูปภาพ",
-                            false,
-                            palette,
-                        )
-                        .clicked()
-                        {
-                            let tx = file_picker_tx.clone();
-                            let chat_mid = chat.chat_mid.clone();
-                            let ctx = ui.ctx().clone();
-                            std::thread::spawn(move || {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                                    .pick_file()
-                                {
-                                    let _ = tx.send((chat_mid, StagedAttachment::from_path(path)));
-                                    ctx.request_repaint();
-                                }
-                            });
-                        }
-
-                        // Screenshot
-                        if icons::icon_button(
-                            ui,
-                            IconKind::Screenshot,
-                            34.0,
-                            18.0,
-                            "จับภาพหน้าจอ (Ctrl+Shift+S)",
-                            false,
-                            palette,
-                        )
-                        .clicked()
-                        {
-                            on_cmd(UiCommand::CaptureScreenshot {
-                                chat_mid: chat.chat_mid.clone(),
-                            });
-                        }
-
-                        // Emoji picker toggle (mutually exclusive with sticker picker)
-                        if icons::icon_button(
-                            ui,
-                            IconKind::Smile,
-                            34.0,
-                            18.0,
-                            "อีโมจิ",
-                            view_state.emoji_picker_open,
-                            palette,
-                        )
-                        .clicked()
-                        {
-                            view_state.emoji_picker_open = !view_state.emoji_picker_open;
-                            if view_state.emoji_picker_open {
-                                *sticker_picker_open = false;
+                            // Paperclip: non-blocking general file dialog
+                            if icons::icon_button(
+                                ui,
+                                IconKind::Paperclip,
+                                34.0,
+                                18.0,
+                                "แนบไฟล์",
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                let tx = file_picker_tx.clone();
+                                let chat_mid = chat.chat_mid.clone();
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                        let _ = tx.send((chat_mid, StagedAttachment::File(path)));
+                                        ctx.request_repaint();
+                                    }
+                                });
                             }
-                        }
 
-                        // Sticker picker toggle (mutually exclusive with emoji picker)
-                        if icons::icon_button(
-                            ui,
-                            IconKind::Sticker,
-                            34.0,
-                            18.0,
-                            "สติกเกอร์",
-                            *sticker_picker_open,
-                            palette,
-                        )
-                        .clicked()
-                        {
-                            *sticker_picker_open = !*sticker_picker_open;
-                            if *sticker_picker_open {
-                                view_state.emoji_picker_open = false;
+                            // Image: non-blocking image file dialog
+                            if icons::icon_button(
+                                ui,
+                                IconKind::Image,
+                                34.0,
+                                18.0,
+                                "ส่งรูปภาพ",
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                let tx = file_picker_tx.clone();
+                                let chat_mid = chat.chat_mid.clone();
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                        .pick_file()
+                                    {
+                                        let _ =
+                                            tx.send((chat_mid, StagedAttachment::from_path(path)));
+                                        ctx.request_repaint();
+                                    }
+                                });
                             }
-                        }
-                    },
-                );
 
-                // Center rounded input capsule (min height 44px, grows up to ~160px)
-                let send_btn_diameter = 42.0;
-                let capsule_outer_w = (ui.available_width() - send_btn_diameter - 8.0).max(120.0);
-                let capsule_stroke = if editor_focused {
-                    Stroke::new(1.5_f32, palette.accent)
-                } else {
-                    Stroke::new(1.0_f32, palette.border)
-                };
+                            // Screenshot
+                            if icons::icon_button(
+                                ui,
+                                IconKind::Screenshot,
+                                34.0,
+                                18.0,
+                                "จับภาพหน้าจอ (Ctrl+Shift+S)",
+                                false,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                on_cmd(UiCommand::CaptureScreenshot {
+                                    chat_mid: chat.chat_mid.clone(),
+                                });
+                            }
 
-                Frame::new()
-                    .fill(palette.surface_subtle)
-                    .corner_radius(CornerRadius::same(16))
-                    .stroke(capsule_stroke)
-                    .inner_margin(Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.set_width((capsule_outer_w - 28.0).max(80.0));
-                        ui.set_min_height(28.0);
-                        ScrollArea::vertical()
-                            .id_salt(("composer_input_scroll", &chat.chat_mid))
-                            .max_height(144.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.add(
-                                    TextEdit::multiline(draft)
-                                        .id(editor_id)
-                                        .frame(false)
-                                        .desired_rows(1)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text(
-                                            "พิมพ์ข้อความ... (Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)",
-                                        ),
-                                );
-                            });
-                    });
+                            // Emoji picker toggle (mutually exclusive with sticker picker)
+                            if icons::icon_button(
+                                ui,
+                                IconKind::Smile,
+                                34.0,
+                                18.0,
+                                "อีโมจิ",
+                                view_state.emoji_picker_open,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                view_state.emoji_picker_open = !view_state.emoji_picker_open;
+                                if view_state.emoji_picker_open {
+                                    *sticker_picker_open = false;
+                                }
+                            }
 
-                // Right circular Paper Plane Send Button (42x42)
-                let can_send = !draft.trim().is_empty() || staged_attachment.is_some();
-                let (send_fill, send_hover, send_icon_color) = if can_send {
-                    (palette.accent, palette.accent_hover, palette.on_accent)
-                } else {
-                    (
-                        palette.surface_subtle,
-                        palette.surface_subtle,
-                        palette.muted_text,
-                    )
-                };
+                            // Sticker picker toggle (mutually exclusive with emoji picker)
+                            if icons::icon_button(
+                                ui,
+                                IconKind::Sticker,
+                                34.0,
+                                18.0,
+                                "สติกเกอร์",
+                                *sticker_picker_open,
+                                palette,
+                            )
+                            .clicked()
+                            {
+                                *sticker_picker_open = !*sticker_picker_open;
+                                if *sticker_picker_open {
+                                    view_state.emoji_picker_open = false;
+                                }
+                            }
+                        },
+                    );
 
-                ui.allocate_ui_with_layout(
-                    vec2(send_btn_diameter, 44.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        if icons::circle_icon_button(
-                            ui,
-                            IconKind::Send,
-                            send_btn_diameter,
-                            18.0,
-                            send_fill,
-                            send_hover,
-                            send_icon_color,
-                            can_send,
-                            "ส่งข้อความ (Enter)",
+                    // Center rounded input capsule (min height 44px, grows up to ~160px)
+                    let capsule_resp = Frame::new()
+                        .fill(palette.surface_subtle)
+                        .corner_radius(CornerRadius::same(16))
+                        .stroke(capsule_stroke)
+                        .inner_margin(Margin::symmetric(
+                            COMPOSER_CAPSULE_PAD_X,
+                            COMPOSER_CAPSULE_PAD_Y,
+                        ))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(capsule_inner_w, scroll_h),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ScrollArea::vertical()
+                                        .id_salt(("composer_input_scroll", &chat.chat_mid))
+                                        .min_scrolled_height(scroll_h)
+                                        .max_height(scroll_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                TextEdit::multiline(draft)
+                                                    .id(editor_id)
+                                                    .frame(false)
+                                                    .margin(COMPOSER_TEXT_MARGIN)
+                                                    .desired_rows(1)
+                                                    .desired_width(f32::INFINITY)
+                                                    .min_size(vec2(capsule_inner_w, scroll_h))
+                                                    .text_color(palette.composer_text)
+                                                    .hint_text(
+                                                        RichText::new(
+                                                            "พิมพ์ข้อความ... (Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)",
+                                                        )
+                                                        .color(palette.composer_placeholder),
+                                                    ),
+                                            )
+                                        })
+                                        .inner
+                                },
+                            )
+                            .inner
+                        });
+
+                    let editor_resp = capsule_resp.inner;
+                    let capsule_rect = capsule_resp.response.rect;
+                    if editor_resp.changed() {
+                        ui.ctx().request_repaint();
+                    }
+                    if !editor_resp.clicked()
+                        && ui.input(|i| {
+                            i.pointer.primary_clicked()
+                                && i.pointer
+                                    .interact_pos()
+                                    .is_some_and(|pos| capsule_rect.contains(pos))
+                        })
+                    {
+                        ui.memory_mut(|m| m.request_focus(editor_id));
+                    }
+
+                    // Right circular Paper Plane Send Button (42x42)
+                    let can_send = !draft.trim().is_empty() || staged_attachment.is_some();
+                    let (send_fill, send_hover, send_icon_color) = if can_send {
+                        (palette.accent, palette.accent_hover, palette.on_accent)
+                    } else {
+                        (
+                            palette.surface_subtle,
+                            palette.surface_subtle,
+                            palette.muted_text,
                         )
-                        .clicked()
-                        {
-                            trigger_send = true;
-                        }
-                    },
-                );
-            });
+                    };
+
+                    ui.allocate_ui_with_layout(
+                        vec2(COMPOSER_SEND_BTN_D, COMPOSER_MIN_ROW_H),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if icons::circle_icon_button(
+                                ui,
+                                IconKind::Send,
+                                COMPOSER_SEND_BTN_D,
+                                18.0,
+                                send_fill,
+                                send_hover,
+                                send_icon_color,
+                                can_send,
+                                "ส่งข้อความ (Enter)",
+                            )
+                            .clicked()
+                            {
+                                trigger_send = true;
+                            }
+                        },
+                    );
+                },
+            );
 
             // Atomic send guard
             if trigger_send && (!draft.trim().is_empty() || staged_attachment.is_some()) {
@@ -3477,5 +3566,227 @@ mod tests {
         assert!(!is_valid_png_bytes(b"\x89PNG\r\n\x1a\n"));
         assert!(!is_valid_png_bytes(b"JPEGDATA123456"));
         assert!(is_valid_png_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
+    }
+
+    fn assert_composer_flow(dark_mode: bool) {
+        let ctx = Context::default();
+        let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let chat = ChatSummary {
+            chat_mid: "c_1".to_string(),
+            name: "Test Chat".to_string(),
+            chat_type: ChatType::User,
+            avatar_url: None,
+            avatar_local_path: None,
+            last_message_preview: String::new(),
+            last_message_at: 0,
+            unread_count: 0,
+            is_e2ee_enabled: true,
+        };
+        let editor_id = Id::new(("chat_composer_input", &chat.chat_mid));
+        let palette = LinePalette::for_theme(dark_mode);
+        let mut view_state = ChatViewState::default();
+        let mut emoji_cache = ColorEmojiCache::default();
+        let mut selected_sticker_pack = 0usize;
+        let sticker_paths = HashMap::new();
+        let mut prefetched_stickers = HashSet::new();
+        let mut draft = String::new();
+        let mut staged_attachment = None;
+        let mut sticker_picker_open = false;
+        let mut preview_image = ImagePreviewState::default();
+        let images_dir = PathBuf::from("/tmp");
+        let (file_picker_tx, _file_picker_rx) = std::sync::mpsc::channel();
+        let mut emitted_cmds: Vec<UiCommand> = Vec::new();
+
+        let mut run_frame = |draft: &mut String,
+                             emitted_cmds: &mut Vec<UiCommand>,
+                             events: Vec<egui::Event>,
+                             modifiers: Modifiers|
+         -> (egui::FullOutput, Option<Rect>) {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events,
+                modifiers,
+                ..Default::default()
+            };
+            let mut recorded_editor_rect = None;
+            let output = ctx.run(raw_input, |ctx| {
+                ctx.input_mut(|i| crate::ui::normalize_ime_commit_events(&mut i.events));
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let mut on_cmd = |cmd: UiCommand| emitted_cmds.push(cmd);
+                        let mut on_toast = |_msg: String, _kind: ToastKind| {};
+                        render_chat_view(
+                            ui,
+                            Some(&chat),
+                            &[],
+                            ChatDensity::Comfortable,
+                            false,
+                            false,
+                            &mut view_state,
+                            &[],
+                            &mut selected_sticker_pack,
+                            &sticker_paths,
+                            &mut prefetched_stickers,
+                            &palette,
+                            &mut emoji_cache,
+                            draft,
+                            &mut staged_attachment,
+                            &mut sticker_picker_open,
+                            &mut preview_image,
+                            &images_dir,
+                            false,
+                            &file_picker_tx,
+                            &mut on_cmd,
+                            &mut on_toast,
+                        );
+                    });
+                recorded_editor_rect = ctx.read_response(editor_id).map(|r| r.rect);
+            });
+            (output, recorded_editor_rect)
+        };
+
+        // 1-2. Warmup frames to settle layout, then verify editor rect is inside viewport.
+        let _ = run_frame(&mut draft, &mut emitted_cmds, Vec::new(), Modifiers::NONE);
+        let (_, editor_rect) =
+            run_frame(&mut draft, &mut emitted_cmds, Vec::new(), Modifiers::NONE);
+        let editor_rect = editor_rect.expect("composer TextEdit response should be recorded");
+        assert!(
+            editor_rect.top() >= 600.0 && editor_rect.bottom() <= 700.0,
+            "expected composer TextEdit strictly inside bottom viewport [600, 700], got {editor_rect:?}"
+        );
+        assert!(
+            editor_rect.height() >= 20.0 && editor_rect.width() >= 100.0,
+            "expected positive composer TextEdit size >= 100x20, got {editor_rect:?}"
+        );
+        let single_line_h = editor_rect.height();
+
+        // 3. Click center of editor_rect and verify focus + Wayland/Linux IME activation.
+        let click_pos = editor_rect.center();
+        let _ = run_frame(
+            &mut draft,
+            &mut emitted_cmds,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            Modifiers::NONE,
+        );
+        let (click_release_output, _) = run_frame(
+            &mut draft,
+            &mut emitted_cmds,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(editor_id)),
+            "clicking composer TextEdit must grant keyboard focus"
+        );
+        assert!(
+            click_release_output.platform_output.ime.is_some(),
+            "focused composer TextEdit must emit PlatformOutput.ime for Wayland/Linux IME"
+        );
+
+        // 4. Type English text + Wayland Thai IME commit sequence for "สวัสดี".
+        let _ = run_frame(
+            &mut draft,
+            &mut emitted_cmds,
+            vec![egui::Event::Text("Hello ".to_string())],
+            Modifiers::NONE,
+        );
+        for ch in ["ส", "ว", "\u{0e31}", "ส", "ด", "\u{0e35}"] {
+            let _ = run_frame(
+                &mut draft,
+                &mut emitted_cmds,
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Disabled),
+                    egui::Event::Ime(egui::ImeEvent::Commit(ch.to_string())),
+                    egui::Event::Ime(egui::ImeEvent::Disabled),
+                ],
+                Modifiers::NONE,
+            );
+        }
+        assert_eq!(draft, "Hello สวัสดี");
+
+        // 5. Press Shift+Enter and type second line; verify multiline growth stays in viewport.
+        let _ = run_frame(
+            &mut draft,
+            &mut emitted_cmds,
+            vec![
+                egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::SHIFT,
+                },
+                egui::Event::Text("บรรทัด 2".to_string()),
+            ],
+            Modifiers::SHIFT,
+        );
+        assert_eq!(draft, "Hello สวัสดี\nบรรทัด 2");
+
+        let (_, multiline_rect) =
+            run_frame(&mut draft, &mut emitted_cmds, Vec::new(), Modifiers::NONE);
+        let multiline_rect =
+            multiline_rect.expect("composer TextEdit response after multiline");
+        assert!(
+            multiline_rect.height() > single_line_h,
+            "expected multiline composer height ({}) > single-line height ({})",
+            multiline_rect.height(),
+            single_line_h
+        );
+        assert!(
+            multiline_rect.bottom() <= 700.0,
+            "expected multiline composer bottom <= 700.0, got {multiline_rect:?}"
+        );
+
+        // 6. Press plain Enter to send; verify SendText command, cleared draft, and height shrink.
+        let _ = run_frame(
+            &mut draft,
+            &mut emitted_cmds,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        assert_eq!(emitted_cmds.len(), 1);
+        match &emitted_cmds[0] {
+            UiCommand::SendText { chat_mid, text } => {
+                assert_eq!(chat_mid, "c_1");
+                assert_eq!(text, "Hello สวัสดี\nบรรทัด 2");
+            }
+            other => panic!("expected UiCommand::SendText, got {other:?}"),
+        }
+        assert!(draft.is_empty());
+
+        let (_, reset_rect) =
+            run_frame(&mut draft, &mut emitted_cmds, Vec::new(), Modifiers::NONE);
+        let reset_rect = reset_rect.expect("composer TextEdit response after send");
+        assert!(
+            (reset_rect.height() - single_line_h).abs() < 1.0,
+            "expected composer height to shrink back to single-line ({single_line_h}), got {}",
+            reset_rect.height()
+        );
+    }
+
+    #[test]
+    fn composer_text_edit_is_visible_clickable_and_accepts_typing_and_multiline() {
+        assert_composer_flow(false);
+        assert_composer_flow(true);
     }
 }

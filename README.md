@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/OS-Linux%20.deb%20Only-2563EB?style=for-the-badge&logo=debian&logoColor=white" alt="Linux .deb Only" />
     <img src="https://img.shields.io/badge/Arch-amd64%20(x86__64)-1E293B?style=for-the-badge" alt="amd64" />
     <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20egui%200.31-EA580C?style=for-the-badge&logo=rust&logoColor=white" alt="Rust + egui 0.31" />
-    <img src="https://img.shields.io/badge/Version-v0.1.0-16A34A?style=for-the-badge" alt="v0.1.0" />
+    <img src="https://img.shields.io/badge/Version-v0.1.1-16A34A?style=for-the-badge" alt="v0.1.1" />
   </p>
 
   <p>
@@ -64,7 +64,7 @@
 | --- | --- |
 | **ระบบปฏิบัติการที่รองรับ** | `Ubuntu 24.04 LTS+`, `Debian 12/13+`, `Zorin OS 18+`, `Linux Mint 22+`, `Pop!_OS` |
 | **สถาปัตยกรรม (Architecture)** | `amd64` (`x86_64`) |
-| **รูปแบบการติดตั้ง** | แพ็กเกจ `.deb` (`line-nux_0.1.0_amd64.deb`, ~11 MB) |
+| **รูปแบบการติดตั้ง** | แพ็กเกจ `.deb` (`line-nux_0.1.1_amd64.deb`, ~11 MB) |
 | **Runtime `Depends`** | `libc6 (>= 2.39)`, `libgcc-s1 (>= 4.2)` |
 | **แพ็กเกจแนะนำ (`Recommends`)** | `fonts-noto-core`, `fonts-noto-color-emoji`, `xdg-desktop-portal`, `wl-clipboard` (Wayland) หรือ `xclip` (X11) |
 
@@ -74,10 +74,10 @@
 
 ### 1. ดาวน์โหลดและติดตั้งด้วย `apt`
 
-ดาวน์โหลดไฟล์ `line-nux_0.1.0_amd64.deb` จากหน้า [GitHub Releases](https://github.com/pksofttech/LINE_NUX/releases/latest) แล้วติดตั้งผ่าน Terminal:
+ดาวน์โหลดไฟล์ `line-nux_0.1.1_amd64.deb` จากหน้า [GitHub Releases](https://github.com/pksofttech/LINE_NUX/releases/latest) แล้วติดตั้งผ่าน Terminal:
 
 ```bash
-sudo apt install ./line-nux_0.1.0_amd64.deb
+sudo apt install ./line-nux_0.1.1_amd64.deb
 ```
 
 > แนะนำให้ติดตั้งแพ็กเกจฟอนต์และเครื่องมือช่วยของ Linux เพื่อให้แสดงภาษาไทย อีโมจิสี การวางรูปจากคลิปบอร์ด และแคปหน้าจอได้สมบูรณ์:
@@ -123,10 +123,10 @@ cd LINE_NUX
 เมื่อคอมไพล์และแพ็กเกจเสร็จสิ้น ไฟล์ `.deb` จะถูกสร้างไว้ที่:
 
 ```text
-target/debian/line-nux_0.1.0_amd64.deb
+target/debian/line-nux_0.1.1_amd64.deb
 ```
 
-สามารถติดตั้งไฟล์ที่สร้างเองได้ทันทีด้วยคำสั่ง `sudo apt install ./target/debian/line-nux_0.1.0_amd64.deb`
+สามารถติดตั้งไฟล์ที่สร้างเองได้ทันทีด้วยคำสั่ง `sudo apt install ./target/debian/line-nux_0.1.1_amd64.deb`
 
 ---
 

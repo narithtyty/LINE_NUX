@@ -203,6 +203,8 @@ pub struct LinePalette {
     pub incoming_text: Color32,
     pub primary_text: Color32,
     pub muted_text: Color32,
+    pub composer_text: Color32,
+    pub composer_placeholder: Color32,
     pub e2ee_badge: Color32,
     pub success: Color32,
     pub notification: Color32,
@@ -254,6 +256,8 @@ impl LinePalette {
                 incoming_text: Color32::from_rgb(0xF8, 0xFA, 0xFC),
                 primary_text: Color32::from_rgb(0xF8, 0xFA, 0xFC),
                 muted_text: Color32::from_rgb(0xCB, 0xD5, 0xE1),
+                composer_text: Color32::from_rgb(0xCB, 0xD5, 0xE1),
+                composer_placeholder: Color32::from_rgb(0x94, 0xA3, 0xB8),
                 e2ee_badge: Color32::from_rgb(0x10, 0xB9, 0x81),
                 success: Color32::from_rgb(0x10, 0xB9, 0x81),
                 notification: Color32::from_rgb(0xEF, 0x44, 0x44),
@@ -289,6 +293,8 @@ impl LinePalette {
                 incoming_text: Color32::from_rgb(0x1E, 0x29, 0x3B),
                 primary_text: Color32::from_rgb(0x1E, 0x29, 0x3B),
                 muted_text: Color32::from_rgb(0x64, 0x74, 0x8B),
+                composer_text: Color32::from_rgb(0x47, 0x55, 0x69),
+                composer_placeholder: Color32::from_rgb(0x94, 0xA3, 0xB8),
                 e2ee_badge: Color32::from_rgb(0x10, 0xB9, 0x81),
                 success: Color32::from_rgb(0x10, 0xB9, 0x81),
                 notification: Color32::from_rgb(0xEF, 0x44, 0x44),
@@ -450,6 +456,13 @@ mod tests {
         assert_eq!(light.success, Color32::from_rgb(0x10, 0xB9, 0x81));
         assert_eq!(light.notification, Color32::from_rgb(0xEF, 0x44, 0x44));
         assert_eq!(light.selected_chat_bg, Color32::from_rgb(0xE8, 0xF0, 0xFE));
+        assert_eq!(light.composer_text, Color32::from_rgb(0x47, 0x55, 0x69));
+        assert_eq!(
+            light.composer_placeholder,
+            Color32::from_rgb(0x94, 0xA3, 0xB8)
+        );
+        assert_ne!(light.composer_text, light.primary_text);
+        assert_ne!(light.composer_text, light.composer_placeholder);
 
         let dark = LinePalette::for_theme_with_accent(true, AccentPreset::Emerald);
         assert_eq!(dark.rail_bg, Color32::from_rgb(0x0B, 0x11, 0x20));
@@ -458,5 +471,12 @@ mod tests {
         assert_eq!(dark.accent, AccentPreset::Emerald.primary());
         assert_eq!(dark.outgoing_bubble, AccentPreset::Emerald.primary());
         assert_eq!(dark.selected_chat_bg, Color32::from_rgb(0x1E, 0x3A, 0x5F));
+        assert_eq!(dark.composer_text, Color32::from_rgb(0xCB, 0xD5, 0xE1));
+        assert_eq!(
+            dark.composer_placeholder,
+            Color32::from_rgb(0x94, 0xA3, 0xB8)
+        );
+        assert_ne!(dark.composer_text, dark.primary_text);
+        assert_ne!(dark.composer_text, dark.composer_placeholder);
     }
 }
