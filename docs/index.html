@@ -1,0 +1,1009 @@
+<!doctype html>
+<html lang="th" data-theme="light" class="scroll-smooth">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LINE_NUX — LINE Desktop เนทีฟสำหรับ Linux (.deb Only)</title>
+    <meta
+      name="description"
+      content="LINE_NUX โปรแกรมแชท LINE Desktop เนทีฟสำหรับ Linux สร้างด้วย Rust + egui 0.31 น้ำหนักเบา เปิดไว รองรับเฉพาะแพ็กเกจ .deb (amd64) บน Ubuntu, Debian และ Zorin OS"
+    />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link href="https://cdn.jsdelivr.net/npm/daisyui@5" rel="stylesheet" type="text/css" />
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+    <style>
+      html,
+      body {
+        font-family: 'Noto Sans Thai', system-ui, sans-serif;
+      }
+
+      [data-theme="light"] {
+        --color-primary: #2563eb;
+        --color-primary-content: #ffffff;
+      }
+
+      :root:has(input.theme-controller[value="dark"]:checked),
+      [data-theme="dark"] {
+        --color-primary: #2563eb;
+        --color-primary-content: #ffffff;
+      }
+    </style>
+    <script>
+      (function () {
+        try {
+          const saved = localStorage.getItem('line-nux-theme');
+          if (saved === 'dark' || saved === 'light') {
+            document.documentElement.setAttribute('data-theme', saved);
+          } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            document.documentElement.setAttribute('data-theme', 'dark');
+          }
+        } catch (_) {
+          // Ignore storage access errors in restricted contexts.
+        }
+      })();
+    </script>
+  </head>
+  <body class="bg-base-100 text-base-content antialiased">
+    <!-- Sticky Navbar -->
+    <header class="sticky top-0 z-50 border-b border-base-300 bg-base-100/90 backdrop-blur">
+      <div class="navbar mx-auto max-w-6xl px-4">
+        <div class="navbar-start gap-2.5">
+          <a href="#" class="flex items-center gap-2.5 font-bold tracking-tight">
+            <img src="./favicon.svg" alt="LINE_NUX" width="32" height="32" class="h-8 w-8 rounded-lg" />
+            <span class="text-lg">LINE_NUX</span>
+          </a>
+          <span class="badge badge-soft badge-primary badge-sm hidden sm:inline-flex">Linux .deb Only</span>
+        </div>
+
+        <nav class="navbar-center hidden md:flex" aria-label="เมนูหลัก">
+          <ul class="menu menu-horizontal gap-1 px-1 text-sm font-medium">
+            <li><a href="#features">ฟีเจอร์</a></li>
+            <li><a href="#install">ติดตั้ง .deb</a></li>
+            <li><a href="#build">คอมไพล์เอง</a></li>
+            <li><a href="#shortcuts">คีย์ลัด</a></li>
+          </ul>
+        </nav>
+
+        <div class="navbar-end gap-2">
+          <label
+            class="btn btn-ghost btn-circle swap swap-rotate"
+            title="สลับธีมสว่าง / มืด"
+            aria-label="สลับธีมสว่างหรือมืด"
+          >
+            <input
+              id="theme-toggle"
+              type="checkbox"
+              value="dark"
+              class="theme-controller"
+              aria-label="เปิดโหมดมืด"
+            />
+            <!-- Sun icon (shown in light mode / swap-off) -->
+            <svg
+              class="swap-off h-5 w-5"
+              xmlns="http://www.w3.org/2000/svg"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke-width="1.8"
+              stroke="currentColor"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="M12 3v2.25m6.364.386-1.591 1.591M21 12h-2.25m-.386 6.364-1.591-1.591M12 18.75V21m-4.773-4.227-1.591 1.591M5.25 12H3m4.227-4.773L5.636 5.636M15.75 12a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0Z"
+              />
+            </svg>
+            <!-- Moon icon (shown in dark mode / swap-on) -->
+            <svg
+              class="swap-on h-5 w-5"
+              xmlns="http://www.w3.org/2000/svg"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke-width="1.8"
+              stroke="currentColor"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="M21.752 15.002A9.72 9.72 0 0 1 18 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 0 0 3 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 0 0 9.002-5.998Z"
+              />
+            </svg>
+          </label>
+
+          <a
+            href="https://github.com/pksofttech/LINE_NUX"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn btn-outline btn-sm gap-2"
+          >
+            <svg class="h-4 w-4 fill-current" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M12 .5C5.649.5.5 5.649.5 12c0 5.082 3.292 9.394 7.865 10.916.575.106.785-.25.785-.556 0-.274-.01-1-.015-1.963-3.199.695-3.874-1.542-3.874-1.542-.523-1.329-1.277-1.682-1.277-1.682-1.044-.714.079-.7.079-.7 1.155.081 1.763 1.186 1.763 1.186 1.026 1.758 2.692 1.25 3.348.956.104-.743.402-1.25.731-1.538-2.554-.29-5.239-1.277-5.239-5.685 0-1.256.449-2.283 1.185-3.088-.119-.291-.513-1.46.112-3.045 0 0 .967-.31 3.168 1.18a11.02 11.02 0 0 1 2.885-.388c.979.005 1.965.132 2.886.388 2.2-1.49 3.165-1.18 3.165-1.18.627 1.585.233 2.754.114 3.045.738.805 1.183 1.832 1.183 3.088 0 4.419-2.69 5.392-5.252 5.676.413.356.781 1.058.781 2.132 0 1.539-.014 2.78-.014 3.158 0 .309.208.668.791.555C20.212 21.39 23.5 17.08 23.5 12 23.5 5.649 18.351.5 12 .5Z"
+              />
+            </svg>
+            <span>GitHub</span>
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- Hero Section -->
+      <section class="mx-auto max-w-6xl px-4 py-14 lg:py-20">
+        <div class="grid grid-cols-1 items-center gap-10 lg:grid-cols-12">
+          <!-- Left Column -->
+          <div class="space-y-6 lg:col-span-6">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="badge badge-primary badge-soft font-medium">Linux OS Only</span>
+              <span class="badge badge-outline font-medium">.deb Package (amd64)</span>
+              <span class="badge badge-neutral badge-soft font-medium">v0.1.0</span>
+            </div>
+
+            <div class="space-y-4">
+              <h1 class="text-4xl font-bold leading-tight tracking-tight sm:text-5xl">
+                LINE Desktop เนทีฟสำหรับ Linux
+              </h1>
+              <p class="text-base leading-relaxed text-base-content/75 sm:text-lg">
+                สร้างด้วย Rust + egui น้ำหนักเบา เปิดไว ไม่กิน RAM พร้อมติดตั้งได้ทันทีด้วยไฟล์
+                <span class="font-semibold text-base-content">.deb</span> บน Ubuntu, Debian และ Zorin OS
+              </p>
+            </div>
+
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
+              <a
+                href="https://github.com/pksofttech/LINE_NUX/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-primary btn-lg gap-2"
+              >
+                <svg
+                  class="h-5 w-5"
+                  xmlns="http://www.w3.org/2000/svg"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke-width="2"
+                  stroke="currentColor"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3"
+                  />
+                </svg>
+                <span>ดาวน์โหลด .deb (v0.1.0)</span>
+              </a>
+              <a href="#install" class="btn btn-outline btn-lg">วิธีติดตั้งด้วย apt</a>
+            </div>
+
+            <p class="flex items-center gap-2 text-xs text-base-content/65 sm:text-sm">
+              <svg
+                class="h-4 w-4 shrink-0 text-primary"
+                xmlns="http://www.w3.org/2000/svg"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke-width="2"
+                stroke="currentColor"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="m11.25 11.25.041-.02a.75.75 0 0 1 1.063.852l-.708 2.836a.75.75 0 0 0 1.063.853l.041-.021M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9-3.75h.008v.008H12V8.25Z"
+                />
+              </svg>
+              <span>รองรับเฉพาะ Linux ตระกูล Debian/Ubuntu (.deb amd64) เท่านั้น • ขนาดไฟล์ ~11 MB</span>
+            </p>
+          </div>
+
+          <!-- Right Column: 3-Pane Desktop App Mockup -->
+          <div class="lg:col-span-6">
+            <div class="mockup-window border border-base-300 bg-base-200 shadow-xl">
+              <div class="grid min-h-[370px] grid-cols-12 border-t border-base-300 bg-base-100 text-xs">
+                <!-- Pane 1: Vertical Navigation Rail -->
+                <aside
+                  class="col-span-2 flex flex-col items-center justify-between border-r border-base-300 bg-base-200/70 py-3 sm:col-span-1"
+                  aria-label="แถบนำทางตัวอย่าง"
+                >
+                  <div class="flex flex-col items-center gap-2.5">
+                    <div
+                      class="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-content"
+                      title="แชท"
+                    >
+                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H8.25m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H12m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z"
+                        />
+                      </svg>
+                    </div>
+                    <div
+                      class="flex h-8 w-8 items-center justify-center rounded-lg text-base-content/60"
+                      title="เพื่อน"
+                    >
+                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          d="M15 19.128a9.38 9.38 0 0 0 2.625.372 9.337 9.337 0 0 0 4.121-.952 4.125 4.125 0 0 0-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 0 1 8.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0 1 11.964-3.07M12 6.375a3.375 3.375 0 1 1-6.75 0 3.375 3.375 0 0 1 6.75 0Zm8.25 2.25a2.625 2.625 0 1 1-5.25 0 2.625 2.625 0 0 1 5.25 0Z"
+                        />
+                      </svg>
+                    </div>
+                    <div
+                      class="flex h-8 w-8 items-center justify-center rounded-lg text-base-content/60"
+                      title="ค้นหา"
+                    >
+                      <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"
+                        />
+                      </svg>
+                    </div>
+                  </div>
+                  <div
+                    class="flex h-8 w-8 items-center justify-center rounded-lg text-base-content/60"
+                    title="ตั้งค่า"
+                  >
+                    <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                      <path
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z"
+                      />
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
+                    </svg>
+                  </div>
+                </aside>
+
+                <!-- Pane 2: Chat List -->
+                <div class="col-span-4 flex flex-col border-r border-base-300 bg-base-100 sm:col-span-4">
+                  <div class="space-y-2 border-b border-base-300 p-2.5">
+                    <div
+                      class="flex items-center justify-between rounded-lg border border-base-300 bg-base-200 px-2 py-1 text-[11px] text-base-content/60"
+                    >
+                      <span>ค้นหาแชท...</span>
+                      <kbd class="kbd kbd-xs">Ctrl+K</kbd>
+                    </div>
+                    <div class="flex gap-1 overflow-hidden">
+                      <span class="badge badge-primary badge-xs">ทั้งหมด</span>
+                      <span class="badge badge-ghost badge-xs">ยังไม่อ่าน</span>
+                      <span class="badge badge-ghost badge-xs hidden sm:inline-flex">กลุ่ม</span>
+                    </div>
+                  </div>
+
+                  <div class="flex-1 divide-y divide-base-300/60">
+                    <!-- Active Chat -->
+                    <div class="flex items-start gap-2 bg-primary/10 p-2.5">
+                      <div
+                        class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary font-semibold text-primary-content"
+                      >
+                        ท
+                      </div>
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center justify-between gap-1">
+                          <span class="truncate font-semibold text-base-content">ทีมพัฒนา Linux</span>
+                          <span class="text-[10px] text-base-content/55">10:42</span>
+                        </div>
+                        <p class="truncate text-[11px] text-base-content/70">ติดตั้ง .deb ผ่านแล้วครับ เร็วมาก!</p>
+                      </div>
+                    </div>
+
+                    <!-- Unread Chat -->
+                    <div class="flex items-start gap-2 p-2.5">
+                      <div
+                        class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-base-300 font-semibold text-base-content"
+                      >
+                        น
+                      </div>
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center justify-between gap-1">
+                          <span class="truncate font-medium text-base-content">น้องมายด์</span>
+                          <span class="badge badge-primary badge-xs">2</span>
+                        </div>
+                        <p class="truncate text-[11px] text-base-content/60">ส่งสติกเกอร์ให้แล้วนะ</p>
+                      </div>
+                    </div>
+
+                    <!-- Normal Chat -->
+                    <div class="flex items-start gap-2 p-2.5">
+                      <div
+                        class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-base-300 font-semibold text-base-content"
+                      >
+                        ป
+                      </div>
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center justify-between gap-1">
+                          <span class="truncate font-medium text-base-content">ปรีชา (Ubuntu)</span>
+                          <span class="text-[10px] text-base-content/55">เมื่อวาน</span>
+                        </div>
+                        <p class="truncate text-[11px] text-base-content/60">ลองพิมพ์ภาษาไทยบน Wayland ลื่นเลย</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Pane 3: Conversation Area -->
+                <div class="col-span-6 flex flex-col bg-base-100 sm:col-span-7">
+                  <!-- Multi-tab bar -->
+                  <div class="flex items-center gap-1 border-b border-base-300 bg-base-200/70 px-2 pt-1.5">
+                    <div
+                      class="flex items-center gap-1.5 rounded-t-md border-x border-t border-base-300 bg-base-100 px-2.5 py-1 text-[11px] font-medium"
+                    >
+                      <span class="h-1.5 w-1.5 rounded-full bg-primary"></span>
+                      <span class="truncate">ทีมพัฒนา Linux</span>
+                    </div>
+                    <div class="hidden items-center gap-1 rounded-t-md px-2 py-1 text-[11px] text-base-content/60 sm:flex">
+                      <span>น้องมายด์</span>
+                    </div>
+                  </div>
+
+                  <!-- Chat Header -->
+                  <div class="flex items-center justify-between border-b border-base-300 px-3 py-2">
+                    <div class="min-w-0">
+                      <p class="truncate font-semibold text-base-content">ทีมพัฒนา Linux (4)</p>
+                    </div>
+                    <span class="badge badge-success badge-soft badge-xs gap-1">
+                      <svg class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          d="M16.5 10.5V6.75a4.5 4.5 0 1 0-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 0 0 2.25-2.25v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75a2.25 2.25 0 0 0-2.25 2.25v6.75a2.25 2.25 0 0 0 2.25 2.25Z"
+                        />
+                      </svg>
+                      E2EE
+                    </span>
+                  </div>
+
+                  <!-- Messages -->
+                  <div class="flex-1 space-y-2.5 bg-base-200/35 p-3">
+                    <div class="flex flex-col items-start gap-1">
+                      <span class="text-[10px] text-base-content/55">สมชาย • 10:40</span>
+                      <div class="max-w-[88%] rounded-2xl rounded-tl-sm border border-base-300 bg-base-100 px-3 py-1.5 text-base-content">
+                        แพ็กเกจ <code class="font-semibold">line-nux_0.1.0_amd64.deb</code> รันบน Ubuntu 24.04 ลื่นมาก!
+                      </div>
+                    </div>
+
+                    <div class="flex flex-col items-end gap-1">
+                      <div class="max-w-[88%] rounded-2xl rounded-tr-sm bg-primary px-3 py-1.5 text-primary-content">
+                        ใช่ครับ กิน RAM น้อยกว่าแอป Electron เยอะเลย รองรับแคปหน้าจอ Ctrl+Shift+S ด้วย
+                      </div>
+                      <span class="text-[10px] text-base-content/55">อ่านแล้ว 3 • 10:41</span>
+                    </div>
+
+                    <div class="flex flex-col items-start gap-1">
+                      <span class="text-[10px] text-base-content/55">สมชาย • 10:42</span>
+                      <div class="max-w-[88%] rounded-2xl rounded-tl-sm border border-base-300 bg-base-100 px-3 py-1.5 text-base-content">
+                        ติดตั้ง .deb ผ่านแล้วครับ เร็วมาก!
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Composer -->
+                  <div class="flex items-center gap-2 border-t border-base-300 bg-base-100 px-2.5 py-2">
+                    <div
+                      class="flex-1 rounded-lg border border-base-300 bg-base-200/60 px-2.5 py-1.5 text-[11px] text-base-content/55"
+                    >
+                      พิมพ์ข้อความภาษาไทย...
+                    </div>
+                    <span class="btn btn-primary btn-xs">ส่ง</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Linux .deb Only Highlights Strip -->
+      <section class="border-y border-base-300 bg-base-200/60">
+        <div class="mx-auto max-w-6xl px-4 py-8">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div class="card card-border bg-base-100">
+              <div class="card-body p-4">
+                <p class="text-xs font-medium text-primary">สถาปัตยกรรมเนทีฟ</p>
+                <h2 class="text-base font-bold">Native Rust + egui</h2>
+                <p class="text-xs text-base-content/70">ไม่ใช้ Electron/WebView เปิดไว ประหยัด RAM</p>
+              </div>
+            </div>
+
+            <div class="card card-border bg-base-100">
+              <div class="card-body p-4">
+                <p class="text-xs font-medium text-primary">ติดตั้งง่ายด้วย apt</p>
+                <h2 class="text-base font-bold">แพ็กเกจ .deb ~11 MB</h2>
+                <p class="text-xs text-base-content/70">ไบนารีเดี่ยวพร้อม Desktop Entry และไอคอน</p>
+              </div>
+            </div>
+
+            <div class="card card-border bg-base-100">
+              <div class="card-body p-4">
+                <p class="text-xs font-medium text-primary">ออกแบบเพื่อผู้ใช้ไทย</p>
+                <h2 class="text-base font-bold">Wayland &amp; X11 + ภาษาไทย</h2>
+                <p class="text-xs text-base-content/70">พิมพ์ภาษาไทยต่อเนื่อง + อีโมจิสีจริงจากระบบ</p>
+              </div>
+            </div>
+
+            <div class="card card-border bg-base-100">
+              <div class="card-body p-4">
+                <p class="text-xs font-medium text-primary">แพลตฟอร์มเป้าหมาย</p>
+                <h2 class="text-base font-bold">เฉพาะ Linux Debian/Ubuntu</h2>
+                <p class="text-xs text-base-content/70">รองรับ Linux .deb (amd64) เท่านั้น</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Features Grid -->
+      <section id="features" class="mx-auto max-w-6xl px-4 py-16">
+        <div class="mx-auto mb-10 max-w-2xl text-center">
+          <span class="badge badge-soft badge-primary mb-3">ฟีเจอร์หลัก</span>
+          <h2 class="text-3xl font-bold tracking-tight">ออกแบบมาเพื่อประสบการณ์เดสก์ท็อป Linux โดยเฉพาะ</h2>
+          <p class="mt-2 text-sm text-base-content/70 sm:text-base">
+            ครบทุกฟังก์ชันที่จำเป็นสำหรับการแชทบน Linux โดยไม่ต้องแลกด้วยการใช้หน่วยความจำมหาศาล
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+          <!-- Feature 1 -->
+          <article class="card card-border bg-base-100">
+            <div class="card-body gap-3">
+              <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z"
+                  />
+                </svg>
+              </div>
+              <h3 class="card-title text-lg">Rust + egui 0.31 เนทีฟ 100%</h3>
+              <p class="text-sm leading-relaxed text-base-content/75">
+                คอมไพล์เป็นไบนารีเนทีฟโดยตรง ไม่พึ่งพา Chromium หรือ Electron กิน RAM น้อย ตอบสนองไว และมีขนาดแพ็กเกจ .deb เพียง ~11 MB
+              </p>
+            </div>
+          </article>
+
+          <!-- Feature 2 -->
+          <article class="card card-border bg-base-100">
+            <div class="card-body gap-3">
+              <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M3.75 6A2.25 2.25 0 0 1 6 3.75h2.25A2.25 2.25 0 0 1 10.5 6v2.25a2.25 2.25 0 0 1-2.25 2.25H6a2.25 2.25 0 0 1-2.25-2.25V6ZM3.75 15.75A2.25 2.25 0 0 1 6 13.5h2.25a2.25 2.25 0 0 1 2.25 2.25V18a2.25 2.25 0 0 1-2.25 2.25H6A2.25 2.25 0 0 1 3.75 18v-2.25ZM13.5 6a2.25 2.25 0 0 1 2.25-2.25H18A2.25 2.25 0 0 1 20.25 6v2.25A2.25 2.25 0 0 1 18 10.5h-2.25a2.25 2.25 0 0 1-2.25-2.25V6ZM13.5 15.75a2.25 2.25 0 0 1 2.25-2.25H18a2.25 2.25 0 0 1 2.25 2.25V18A2.25 2.25 0 0 1 18 20.25h-2.25A2.25 2.25 0 0 1 13.5 18v-2.25Z"
+                  />
+                </svg>
+              </div>
+              <h3 class="card-title text-lg">Multi-Tab Chat &amp; Quick Switcher</h3>
+              <p class="text-sm leading-relaxed text-base-content/75">
+                เปิดหลายห้องแชทพร้อมกันในรูปแบบแท็บพร้อมปักหมุด สลับห้องทันใจด้วย <kbd class="kbd kbd-xs">Ctrl+K</kbd> กรองแชทตามหมวดหมู่ ปรับขนาดรายการแชทได้พร้อมแผงแกลเลอรีสื่อ
+              </p>
+            </div>
+          </article>
+
+          <!-- Feature 3 -->
+          <article class="card card-border bg-base-100">
+            <div class="card-body gap-3">
+              <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z"
+                  />
+                </svg>
+              </div>
+              <h3 class="card-title text-lg">Letter Sealing E2EE &amp; สิทธิ์ 0o600</h3>
+              <p class="text-sm leading-relaxed text-base-content/75">
+                เข้าสู่ระบบผ่าน QR Code + ยืนยันรหัส PIN บนมือถือ รองรับการเข้ารหัสข้อความ Letter Sealing และล็อกสิทธิ์ไฟล์เซสชันในเครื่องเป็น <code>0o600</code>
+              </p>
+            </div>
+          </article>
+
+          <!-- Feature 4 -->
+          <article class="card card-border bg-base-100">
+            <div class="card-body gap-3">
+              <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M15.182 15.182a4.5 4.5 0 0 1-6.364 0M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9.75 9.75c0 .414-.168.75-.375.75S9 10.164 9 9.75 9.168 9 9.375 9s.375.336.375.75Zm-.375 0h.008v.015h-.008V9.75Zm5.625 0c0 .414-.168.75-.375.75s-.375-.336-.375-.75.168-.75.375-.75.375.336.375.75Zm-.375 0h.008v.015h-.008V9.75Z"
+                  />
+                </svg>
+              </div>
+              <h3 class="card-title text-lg">อีโมจิสีจริง สติกเกอร์ &amp; Flex Message</h3>
+              <p class="text-sm leading-relaxed text-base-content/75">
+                แสดงอีโมจิสีจริงจาก <code>NotoColorEmoji.ttf</code> (swash), Emoji Picker, สติกเกอร์มาตรฐานและชุดที่บัญชีเป็นเจ้าของ (<code>ShopService</code>), ไฟล์, วิดีโอ, เสียง, พิกัด และ Flex Message
+              </p>
+            </div>
+          </article>
+
+          <!-- Feature 5 -->
+          <article class="card card-border bg-base-100">
+            <div class="card-body gap-3">
+              <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M6.827 6.175A2.31 2.31 0 0 1 5.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 0 0-1.134-.175 2.31 2.31 0 0 1-1.64-1.055l-.822-1.316a2.192 2.192 0 0 0-1.736-1.039 48.774 48.774 0 0 0-5.232 0 2.192 2.192 0 0 0-1.736 1.039l-.821 1.316Z"
+                  />
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M16.5 12.75a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM18.75 10.5h.008v.008h-.008V10.5Z"
+                  />
+                </svg>
+              </div>
+              <h3 class="card-title text-lg">ครอปแคปหน้าจอ &amp; วางภาพจาก Clipboard</h3>
+              <p class="text-sm leading-relaxed text-base-content/75">
+                กด <kbd class="kbd kbd-xs">Ctrl+Shift+S</kbd> ครอปแคปหน้าจอผ่าน XDG Desktop Portal (<code>ashpd</code>) หรือวางรูปจาก Clipboard ด้วย <kbd class="kbd kbd-xs">Ctrl+V</kbd> พร้อมพรีวิวซูมและบันทึกภาพ
+              </p>
+            </div>
+          </article>
+
+          <!-- Feature 6 -->
+          <article class="card card-border bg-base-100">
+            <div class="card-body gap-3">
+              <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"
+                  />
+                </svg>
+              </div>
+              <h3 class="card-title text-lg">SQLite FTS5, Wayland IME &amp; ธีมครบ</h3>
+              <p class="text-sm leading-relaxed text-base-content/75">
+                ค้นหาข้อความภาษาไทยในเครื่องด้วย SQLite FTS5 รองรับ Wayland <code>zwp_text_input_v3</code> + IBus และปรับธีม สว่าง/มืด/ตามระบบ สี Accent และตั้งค่า 8 หมวดหมู่
+              </p>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Linux .deb Installation Section -->
+      <section id="install" class="border-t border-base-300 bg-base-200/50 py-16">
+        <div class="mx-auto max-w-6xl px-4">
+          <div class="mb-8 flex flex-col justify-between gap-4 md:flex-row md:items-end">
+            <div>
+              <span class="badge badge-soft badge-primary mb-3">ติดตั้งบน Linux (.deb Only)</span>
+              <h2 class="text-3xl font-bold tracking-tight">ติดตั้งไฟล์ .deb ด้วยคำสั่งเดียว</h2>
+              <p class="mt-2 text-sm text-base-content/70 sm:text-base">
+                รองรับเฉพาะระบบปฏิบัติการ Linux ตระกูล Debian/Ubuntu สถาปัตยกรรม <code>amd64</code> (<code>x86_64</code>) เท่านั้น
+              </p>
+            </div>
+            <a
+              href="https://github.com/pksofttech/LINE_NUX/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-primary btn-sm self-start md:self-auto"
+            >
+              ดาวน์โหลด line-nux_0.1.0_amd64.deb
+            </a>
+          </div>
+
+          <!-- Supported Distros -->
+          <div class="mb-6 flex flex-wrap items-center gap-2">
+            <span class="text-sm font-semibold text-base-content/80">ดิสโทรที่รองรับ:</span>
+            <span class="badge badge-outline">Ubuntu 24.04+</span>
+            <span class="badge badge-outline">Debian 12/13+</span>
+            <span class="badge badge-outline">Zorin OS 18+</span>
+            <span class="badge badge-outline">Linux Mint 22+</span>
+            <span class="badge badge-outline">Pop!_OS 24.04+</span>
+          </div>
+
+          <div role="alert" class="alert alert-info alert-soft mb-6">
+            <svg class="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="m11.25 11.25.041-.02a.75.75 0 0 1 1.063.852l-.708 2.836a.75.75 0 0 0 1.063.853l.041-.021M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9-3.75h.008v.008H12V8.25Z"
+              />
+            </svg>
+            <span class="text-sm">
+              <strong>Linux .deb (amd64) Only:</strong> รุ่นนี้จัดทำแพ็กเกจเฉพาะ <code>.deb</code> สำหรับ Linux เท่านั้น
+              (ไม่รองรับ Windows, macOS, RPM, Snap หรือ Flatpak) • Runtime Depends: <code>libc6 (&gt;= 2.39)</code>,
+              <code>libgcc-s1 (&gt;= 4.2)</code>
+            </span>
+          </div>
+
+          <div class="grid grid-cols-1 gap-6 lg:grid-cols-12">
+            <!-- Install / Mock / Remove commands -->
+            <div class="space-y-4 lg:col-span-7">
+              <div class="card card-border bg-base-100">
+                <div class="card-body gap-3 p-5">
+                  <div class="flex items-center justify-between gap-2">
+                    <h3 class="font-semibold">1. ติดตั้งไฟล์แพ็กเกจ .deb</h3>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs copy-btn"
+                      data-copy="sudo apt install ./line-nux_0.1.0_amd64.deb"
+                    >
+                      คัดลอก
+                    </button>
+                  </div>
+                  <div class="mockup-code text-xs sm:text-sm">
+                    <pre data-prefix="$"><code>sudo apt install ./line-nux_0.1.0_amd64.deb</code></pre>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card card-border bg-base-100">
+                <div class="card-body gap-3 p-5">
+                  <div class="flex items-center justify-between gap-2">
+                    <h3 class="font-semibold">2. เปิดใช้งาน หรือทดลองโหมดออฟไลน์ (Mock Mode)</h3>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs copy-btn"
+                      data-copy="line-nux --mock"
+                    >
+                      คัดลอก
+                    </button>
+                  </div>
+                  <div class="mockup-code text-xs sm:text-sm">
+                    <pre data-prefix="$"><code>line-nux</code></pre>
+                    <pre data-prefix="#"><code>หรือทดลองดูหน้าตาโปรแกรมแบบออฟไลน์ไม่ต้องล็อกอิน</code></pre>
+                    <pre data-prefix="$"><code>line-nux --mock</code></pre>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card card-border bg-base-100">
+                <div class="card-body gap-3 p-5">
+                  <div class="flex items-center justify-between gap-2">
+                    <h3 class="font-semibold">3. ถอนการติดตั้ง</h3>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs copy-btn"
+                      data-copy="sudo apt remove line-nux"
+                    >
+                      คัดลอก
+                    </button>
+                  </div>
+                  <div class="mockup-code text-xs sm:text-sm">
+                    <pre data-prefix="$"><code>sudo apt remove line-nux</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Recommended Linux packages -->
+            <div class="lg:col-span-5">
+              <div class="card card-border h-full bg-base-100">
+                <div class="card-body p-5">
+                  <h3 class="card-title text-lg">แพ็กเกจแนะนำบน Linux (Recommends)</h3>
+                  <p class="text-xs text-base-content/70 sm:text-sm">
+                    ติดตั้งแพ็กเกจเหล่านี้เพื่อให้ภาษาไทย อีโมจิสี การวางรูปจากคลิปบอร์ด และแคปหน้าจอทำงานได้ครบทุกฟังก์ชัน
+                  </p>
+                  <div class="mt-2 overflow-x-auto">
+                    <table class="table table-sm">
+                      <thead>
+                        <tr>
+                          <th>แพ็กเกจ</th>
+                          <th>หน้าที่</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td><code class="font-semibold">fonts-noto-core</code></td>
+                          <td>แสดงอักษรภาษาไทยและละตินคมชัด</td>
+                        </tr>
+                        <tr>
+                          <td><code class="font-semibold">fonts-noto-color-emoji</code></td>
+                          <td>แสดงอีโมจิสีจริงในแชทและ Emoji Picker</td>
+                        </tr>
+                        <tr>
+                          <td><code class="font-semibold">xdg-desktop-portal</code></td>
+                          <td>รองรับแคปหน้าจอและเลือกไฟล์เนทีฟ (Wayland/X11)</td>
+                        </tr>
+                        <tr>
+                          <td><code class="font-semibold">wl-clipboard | xclip</code></td>
+                          <td>วางรูปภาพจาก Clipboard (Wayland / X11)</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div class="mt-4 space-y-2 border-t border-base-300 pt-4 text-xs text-base-content/75">
+                    <p class="font-semibold text-base-content">ตำแหน่งไฟล์ข้อมูลตามมาตรฐาน XDG:</p>
+                    <p>• ข้อมูล &amp; เซสชัน (<code>0o600</code>): <code>~/.local/share/line-nux/</code></p>
+                    <p>• แคชรูปภาพและสติกเกอร์: <code>~/.cache/line-nux/</code></p>
+                    <p>• การตั้งค่าโปรแกรม: <code>~/.config/line-nux/</code></p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Build .deb From Source Section -->
+      <section id="build" class="mx-auto max-w-6xl px-4 py-16">
+        <div class="grid grid-cols-1 items-center gap-8 lg:grid-cols-12">
+          <div class="space-y-4 lg:col-span-5">
+            <span class="badge badge-soft badge-primary">Build From Source</span>
+            <h2 class="text-3xl font-bold tracking-tight">คอมไพล์เป็นไฟล์ .deb เอง</h2>
+            <p class="text-sm leading-relaxed text-base-content/75 sm:text-base">
+              หากต้องการตรวจสอบโค้ดและสร้างแพ็กเกจ <code>.deb</code> ด้วยตนเอง เพียงมี Rust toolchain (<code>cargo</code>,
+              <code>rustc</code>) และ <code>dpkg-deb</code> / <code>dpkg-dev</code> บนเครื่อง Linux
+            </p>
+            <p class="text-xs text-base-content/70 sm:text-sm">
+              ไฟล์แพ็กเกจที่สร้างเสร็จจะถูกเก็บไว้ที่
+              <code class="font-semibold text-base-content">target/debian/line-nux_0.1.0_amd64.deb</code>
+            </p>
+          </div>
+
+          <div class="lg:col-span-7">
+            <div class="card card-border bg-base-100">
+              <div class="card-body gap-3 p-5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-sm font-semibold">สร้างแพ็กเกจ .deb จากซอร์สโค้ด</span>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs copy-btn"
+                    data-copy="git clone https://github.com/pksofttech/LINE_NUX.git && cd LINE_NUX && ./packaging/build-deb.sh"
+                  >
+                    คัดลอก
+                  </button>
+                </div>
+                <div class="mockup-code text-xs sm:text-sm">
+                  <pre data-prefix="$"><code>git clone https://github.com/pksofttech/LINE_NUX.git</code></pre>
+                  <pre data-prefix="$"><code>cd LINE_NUX</code></pre>
+                  <pre data-prefix="$"><code>./packaging/build-deb.sh</code></pre>
+                  <pre data-prefix=">"><code>target/debian/line-nux_0.1.0_amd64.deb</code></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Keyboard Shortcuts Section -->
+      <section id="shortcuts" class="border-t border-base-300 bg-base-200/50 py-16">
+        <div class="mx-auto max-w-6xl px-4">
+          <div class="mb-8 max-w-2xl">
+            <span class="badge badge-soft badge-primary mb-3">Productivity</span>
+            <h2 class="text-3xl font-bold tracking-tight">คีย์ลัดสำหรับใช้งานได้ไวกว่าเดิม</h2>
+            <p class="mt-2 text-sm text-base-content/70 sm:text-base">
+              ควบคุมการสลับห้องแชท ค้นหาข้อความ และส่งภาพหน้าจอได้ทันทีจากคีย์บอร์ด
+            </p>
+          </div>
+
+          <div class="card card-border bg-base-100">
+            <div class="overflow-x-auto">
+              <table class="table table-zebra">
+                <thead>
+                  <tr>
+                    <th class="w-56">คีย์ลัด</th>
+                    <th>การทำงาน</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>
+                      <kbd class="kbd kbd-sm">Ctrl</kbd> + <kbd class="kbd kbd-sm">K</kbd>
+                    </td>
+                    <td>เปิด Quick Switcher เพื่อค้นหาและสลับห้องแชทอย่างรวดเร็ว</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <kbd class="kbd kbd-sm">Ctrl</kbd> + <kbd class="kbd kbd-sm">F</kbd>
+                    </td>
+                    <td>โฟกัสช่องค้นหาแชทและข้อความทั้งหมด (SQLite FTS5)</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <kbd class="kbd kbd-sm">Ctrl</kbd> + <kbd class="kbd kbd-sm">Tab</kbd>
+                    </td>
+                    <td>สลับไปยังแท็บห้องแชทถัดไป</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <kbd class="kbd kbd-sm">Ctrl</kbd> + <kbd class="kbd kbd-sm">Shift</kbd> +
+                      <kbd class="kbd kbd-sm">Tab</kbd>
+                    </td>
+                    <td>สลับไปยังแท็บห้องแชทก่อนหน้า</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <kbd class="kbd kbd-sm">Ctrl</kbd> + <kbd class="kbd kbd-sm">W</kbd>
+                    </td>
+                    <td>ปิดแท็บห้องแชทที่เปิดอยู่</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <kbd class="kbd kbd-sm">Alt</kbd> + <kbd class="kbd kbd-sm">↑</kbd> /
+                      <kbd class="kbd kbd-sm">↓</kbd>
+                    </td>
+                    <td>เลื่อนเปลี่ยนห้องแชทก่อนหน้า / ถัดไปในรายการ</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <kbd class="kbd kbd-sm">Ctrl</kbd> + <kbd class="kbd kbd-sm">Shift</kbd> +
+                      <kbd class="kbd kbd-sm">S</kbd>
+                    </td>
+                    <td>ครอปแคปหน้าจอเพื่อส่งรูปภาพในห้องแชท</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <kbd class="kbd kbd-sm">Ctrl</kbd> + <kbd class="kbd kbd-sm">V</kbd>
+                    </td>
+                    <td>วางรูปภาพหรือข้อความจาก Clipboard ลงช่องพิมพ์</td>
+                  </tr>
+                  <tr>
+                    <td><kbd class="kbd kbd-sm">Enter</kbd></td>
+                    <td>ส่งข้อความ</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <kbd class="kbd kbd-sm">Shift</kbd> + <kbd class="kbd kbd-sm">Enter</kbd>
+                    </td>
+                    <td>ขึ้นบรรทัดใหม่ในช่องพิมพ์ข้อความ</td>
+                  </tr>
+                  <tr>
+                    <td><kbd class="kbd kbd-sm">Esc</kbd></td>
+                    <td>ปิดหน้าต่างย่อย / ยกเลิกการค้นหาหรือพรีวิว</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Disclaimer Alert -->
+      <section class="mx-auto max-w-6xl px-4 py-12">
+        <div role="alert" class="alert alert-warning alert-soft">
+          <svg
+            class="h-6 w-6 shrink-0"
+            xmlns="http://www.w3.org/2000/svg"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke-width="1.8"
+            stroke="currentColor"
+            aria-hidden="true"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z"
+            />
+          </svg>
+          <div>
+            <h3 class="font-bold">คำเตือนการใช้งาน (Unofficial Client)</h3>
+            <p class="text-sm">
+              <strong>LINE_NUX</strong> เป็นไคลเอนต์แบบไม่เป็นทางการที่เชื่อมต่อผ่านไลบรารี <code>line-rs</code>
+              และไม่ได้เกี่ยวข้องกับ LINE Corporation แนะนำให้ทดลองใช้งานกับบัญชีทดสอบเพื่อความปลอดภัยของบัญชีหลักของคุณ
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Footer -->
+    <footer class="border-t border-base-300 bg-base-200 text-base-content">
+      <div class="footer sm:footer-horizontal mx-auto max-w-6xl px-4 py-10">
+        <aside class="space-y-2">
+          <div class="flex items-center gap-2.5">
+            <img src="./favicon.svg" alt="LINE_NUX" width="28" height="28" class="h-7 w-7 rounded-md" />
+            <span class="text-base font-bold">LINE_NUX</span>
+            <span class="badge badge-soft badge-primary badge-xs">Linux .deb Only</span>
+          </div>
+          <p class="max-w-sm text-sm text-base-content/70">
+            LINE Desktop เนทีฟสำหรับระบบปฏิบัติการ Linux ตระกูล Debian/Ubuntu สร้างด้วย Rust + egui 0.31
+          </p>
+        </aside>
+
+        <nav>
+          <h6 class="footer-title">ลิงก์โครงการ</h6>
+          <a
+            href="https://github.com/pksofttech/LINE_NUX"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="link link-hover text-sm"
+          >
+            GitHub Repository
+          </a>
+          <a
+            href="https://github.com/pksofttech/LINE_NUX/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="link link-hover text-sm"
+          >
+            ดาวน์โหลด Releases (.deb)
+          </a>
+          <a href="#install" class="link link-hover text-sm">วิธีติดตั้งด้วย apt</a>
+          <a href="#build" class="link link-hover text-sm">คอมไพล์จาก Source</a>
+        </nav>
+
+        <nav>
+          <h6 class="footer-title">ข้อมูลแพ็กเกจ</h6>
+          <span class="text-sm text-base-content/75">แพ็กเกจ: <code>line-nux</code> (v0.1.0)</span>
+          <span class="text-sm text-base-content/75">สถาปัตยกรรม: <code>amd64</code> (<code>x86_64</code>)</span>
+          <span class="text-sm text-base-content/75">รูปแบบ: Linux <code>.deb</code> Only</span>
+        </nav>
+      </div>
+    </footer>
+
+    <script>
+      (function () {
+        const html = document.documentElement;
+        const toggle = document.getElementById('theme-toggle');
+
+        if (toggle) {
+          const isDark = html.getAttribute('data-theme') === 'dark';
+          toggle.checked = isDark;
+
+          toggle.addEventListener('change', function () {
+            const nextTheme = toggle.checked ? 'dark' : 'light';
+            html.setAttribute('data-theme', nextTheme);
+            try {
+              localStorage.setItem('line-nux-theme', nextTheme);
+            } catch (_) {
+              // Ignore storage access errors.
+            }
+          });
+        }
+
+        const copyButtons = document.querySelectorAll('.copy-btn');
+        copyButtons.forEach(function (button) {
+          button.addEventListener('click', async function () {
+            const text = button.getAttribute('data-copy');
+            if (!text) return;
+
+            const originalLabel = button.textContent;
+            let copied = false;
+
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              try {
+                await navigator.clipboard.writeText(text);
+                copied = true;
+              } catch (_) {
+                copied = false;
+              }
+            }
+
+            if (!copied) {
+              const textarea = document.createElement('textarea');
+              textarea.value = text;
+              textarea.setAttribute('readonly', '');
+              textarea.style.position = 'fixed';
+              textarea.style.opacity = '0';
+              document.body.appendChild(textarea);
+              textarea.select();
+              try {
+                copied = document.execCommand('copy');
+              } catch (_) {
+                copied = false;
+              }
+              document.body.removeChild(textarea);
+            }
+
+            if (copied) {
+              button.textContent = 'คัดลอกแล้ว!';
+              button.classList.add('text-success');
+              window.setTimeout(function () {
+                button.textContent = originalLabel;
+                button.classList.remove('text-success');
+              }, 1800);
+            }
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>
