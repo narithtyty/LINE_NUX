@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::domain::{
     extract_flex_plain_text, format_call_label, ChatMessage, ChatSummary, ChatType, MessageContent,
-    SearchHit,
+    MessageReaction, ReactionKind, ReadReceipt, SearchHit,
 };
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
@@ -48,8 +48,43 @@ impl SqliteStore {
             .execute_batch(SCHEMA_SQL)
             .context("failed to initialize SQLite schema")?;
 
-        // Idempotent migration for existing databases created before `extra_json` existed.
+        // Idempotent migrations for existing databases created before newer columns existed.
+        let mut has_chat_muted = false;
+        let mut has_chat_favorite = false;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("PRAGMA table_info(chats)")
+                .context("failed to inspect chats table schema")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in rows {
+                match col?.as_str() {
+                    "is_muted" => has_chat_muted = true,
+                    "is_favorite" => has_chat_favorite = true,
+                    _ => {}
+                }
+            }
+        }
+        if !has_chat_muted {
+            self.conn
+                .execute(
+                    "ALTER TABLE chats ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .context("failed to migrate chats table with is_muted column")?;
+        }
+        if !has_chat_favorite {
+            self.conn
+                .execute(
+                    "ALTER TABLE chats ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .context("failed to migrate chats table with is_favorite column")?;
+        }
+
         let mut has_extra_json = false;
+        let mut has_reply_to = false;
+        let mut has_is_unsent = false;
         {
             let mut stmt = self
                 .conn
@@ -57,9 +92,11 @@ impl SqliteStore {
                 .context("failed to inspect messages table schema")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
             for col in rows {
-                if col? == "extra_json" {
-                    has_extra_json = true;
-                    break;
+                match col?.as_str() {
+                    "extra_json" => has_extra_json = true,
+                    "reply_to_message_id" => has_reply_to = true,
+                    "is_unsent" => has_is_unsent = true,
+                    _ => {}
                 }
             }
         }
@@ -67,6 +104,22 @@ impl SqliteStore {
             self.conn
                 .execute("ALTER TABLE messages ADD COLUMN extra_json TEXT", [])
                 .context("failed to migrate messages table with extra_json column")?;
+        }
+        if !has_reply_to {
+            self.conn
+                .execute(
+                    "ALTER TABLE messages ADD COLUMN reply_to_message_id TEXT",
+                    [],
+                )
+                .context("failed to migrate messages table with reply_to_message_id column")?;
+        }
+        if !has_is_unsent {
+            self.conn
+                .execute(
+                    "ALTER TABLE messages ADD COLUMN is_unsent INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .context("failed to migrate messages table with is_unsent column")?;
         }
 
         Ok(())
@@ -87,39 +140,57 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Return all chats ordered by most recent message timestamp descending.
+    /// Return all chats ordered with favorite/pinned chats first, then most recent timestamp descending.
     pub fn list_chats(&self) -> Result<Vec<ChatSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT chat_mid, name, chat_type, avatar_url, avatar_local_path,
-                    last_message_preview, last_message_at, unread_count, is_e2ee_enabled
+                    last_message_preview, last_message_at, unread_count, is_e2ee_enabled,
+                    is_muted, is_favorite
              FROM chats
-             ORDER BY last_message_at DESC, chat_mid ASC",
+             ORDER BY is_favorite DESC, last_message_at DESC, chat_mid ASC",
         )?;
 
-        let rows = stmt.query_map([], |row| {
-            let chat_type_raw: String = row.get(2)?;
-            let avatar_local_raw: Option<String> = row.get(4)?;
-            let unread_raw: i64 = row.get(7)?;
-            let e2ee_raw: i64 = row.get(8)?;
-
-            Ok(ChatSummary {
-                chat_mid: row.get(0)?,
-                name: row.get(1)?,
-                chat_type: ChatType::from_str_lossy(&chat_type_raw),
-                avatar_url: row.get(3)?,
-                avatar_local_path: avatar_local_raw.map(PathBuf::from),
-                last_message_preview: row.get(5)?,
-                last_message_at: row.get(6)?,
-                unread_count: u32::try_from(unread_raw.max(0)).unwrap_or(u32::MAX),
-                is_e2ee_enabled: e2ee_raw != 0,
-            })
-        })?;
+        let rows = stmt.query_map([], map_chat_row)?;
 
         let mut chats = Vec::new();
         for row in rows {
             chats.push(row?);
         }
         Ok(chats)
+    }
+
+    /// Look up a single chat summary by `chat_mid`.
+    pub fn get_chat(&self, chat_mid: &str) -> Result<Option<ChatSummary>> {
+        self.conn
+            .query_row(
+                "SELECT chat_mid, name, chat_type, avatar_url, avatar_local_path,
+                        last_message_preview, last_message_at, unread_count, is_e2ee_enabled,
+                        is_muted, is_favorite
+                 FROM chats
+                 WHERE chat_mid = ?1",
+                params![chat_mid],
+                map_chat_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Update the local muted notification flag for `chat_mid`.
+    pub fn set_chat_muted(&self, chat_mid: &str, muted: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET is_muted = ?1 WHERE chat_mid = ?2",
+            params![i64::from(muted), chat_mid],
+        )?;
+        Ok(())
+    }
+
+    /// Update the local favorite/pinned flag for `chat_mid`.
+    pub fn set_chat_favorite(&self, chat_mid: &str, favorite: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET is_favorite = ?1 WHERE chat_mid = ?2",
+            params![i64::from(favorite), chat_mid],
+        )?;
+        Ok(())
     }
 
     /// Increment unread count for a chat by 1.
@@ -140,6 +211,85 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Look up the display name for a stored chat by `chat_mid`.
+    pub fn get_chat_name(&self, chat_mid: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT NULLIF(name, '') FROM chats WHERE chat_mid = ?1",
+                params![chat_mid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+            .map(Option::flatten)
+    }
+
+    /// Return `(unread_count, latest_message_id)` for a stored chat.
+    pub fn get_chat_unread_and_latest_message_id(
+        &self,
+        chat_mid: &str,
+    ) -> Result<(u32, Option<String>)> {
+        let unread_raw: i64 = self
+            .conn
+            .query_row(
+                "SELECT unread_count FROM chats WHERE chat_mid = ?1",
+                params![chat_mid],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let latest_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages WHERE chat_mid = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                params![chat_mid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok((
+            u32::try_from(unread_raw.max(0)).unwrap_or(u32::MAX),
+            latest_id,
+        ))
+    }
+
+    /// Insert or update a single read receipt watermark for `(chat_mid, reader_mid)`.
+    pub fn upsert_read_receipt(&self, receipt: &ReadReceipt) -> Result<()> {
+        upsert_read_receipt_with_conn(&self.conn, receipt)
+    }
+
+    /// Insert or update a batch of read receipts atomically.
+    pub fn upsert_read_receipts(&mut self, receipts: &[ReadReceipt]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for receipt in receipts {
+            upsert_read_receipt_with_conn(&tx, receipt)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return all persisted read receipts for `chat_mid`, ordered by `reader_mid`.
+    pub fn list_read_receipts(&self, chat_mid: &str) -> Result<Vec<ReadReceipt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chat_mid, reader_mid, last_read_message_id, read_at
+             FROM read_receipts
+             WHERE chat_mid = ?1
+             ORDER BY reader_mid ASC",
+        )?;
+        let rows = stmt.query_map(params![chat_mid], |row| {
+            Ok(ReadReceipt {
+                chat_mid: row.get(0)?,
+                reader_mid: row.get(1)?,
+                last_read_message_id: row.get(2)?,
+                read_at: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Insert or update a single message (idempotent on `id`).
     pub fn upsert_message(&self, msg: &ChatMessage) -> Result<()> {
         upsert_message_with_conn(&self.conn, msg)
@@ -157,18 +307,137 @@ impl SqliteStore {
 
     /// Look up a single stored message by its primary `id`.
     pub fn get_message_by_id(&self, message_id: &str) -> Result<Option<ChatMessage>> {
-        self.conn
+        let mut msg = self
+            .conn
             .query_row(
                 "SELECT id, chat_mid, sender_mid, sender_name, is_outgoing,
                         content_type, text_body, media_local_path,
-                        sticker_package_id, sticker_id, created_at, is_e2ee, extra_json
+                        sticker_package_id, sticker_id, created_at, is_e2ee, extra_json,
+                        reply_to_message_id, is_unsent
                  FROM messages
                  WHERE id = ?1",
                 params![message_id],
                 map_message_row,
             )
+            .optional()?;
+        if let Some(m) = msg.as_mut() {
+            m.reactions = self.list_message_reactions(&m.id)?;
+        }
+        Ok(msg)
+    }
+
+    /// Look up the parent `chat_mid` for a stored message by `message_id`.
+    pub fn get_message_chat_mid(&self, message_id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT chat_mid FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Mark a message as unsent, stripping its searchable text/extra payload and reactions,
+    /// and updating the parent chat's preview if it was the latest message in that chat.
+    ///
+    /// Returns the parent `chat_mid` if the message existed locally.
+    pub fn mark_message_unsent(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(chat_mid) = self.get_message_chat_mid(message_id)? else {
+            return Ok(None);
+        };
+
+        self.conn.execute(
+            "UPDATE messages
+             SET is_unsent = 1, text_body = '', extra_json = NULL
+             WHERE id = ?1",
+            params![message_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM message_reactions WHERE message_id = ?1",
+            params![message_id],
+        )?;
+
+        let latest_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages
+                 WHERE chat_mid = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                params![chat_mid],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if latest_id.as_deref() == Some(message_id) {
+            self.conn.execute(
+                "UPDATE chats
+                 SET last_message_preview = 'ยกเลิกข้อความแล้ว'
+                 WHERE chat_mid = ?1",
+                params![chat_mid],
+            )?;
+        }
+
+        Ok(Some(chat_mid))
+    }
+
+    /// Insert or update a user's reaction on `message_id`.
+    pub fn upsert_message_reaction(
+        &self,
+        message_id: &str,
+        reactor_mid: &str,
+        kind: ReactionKind,
+        updated_at: i64,
+    ) -> Result<()> {
+        if message_id.trim().is_empty() || reactor_mid.trim().is_empty() {
+            return Ok(());
+        }
+        // Only persist if the target message exists (respecting foreign key constraint).
+        if self.get_message_chat_mid(message_id)?.is_none() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO message_reactions (message_id, reactor_mid, reaction_type, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(message_id, reactor_mid) DO UPDATE SET
+                 reaction_type = excluded.reaction_type,
+                 updated_at = excluded.updated_at",
+            params![message_id, reactor_mid, kind.as_str(), updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a user's reaction from `message_id`.
+    pub fn remove_message_reaction(&self, message_id: &str, reactor_mid: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM message_reactions WHERE message_id = ?1 AND reactor_mid = ?2",
+            params![message_id, reactor_mid],
+        )?;
+        Ok(())
+    }
+
+    /// Return all persisted reactions for `message_id`.
+    pub fn list_message_reactions(&self, message_id: &str) -> Result<Vec<MessageReaction>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT reactor_mid, reaction_type
+             FROM message_reactions
+             WHERE message_id = ?1
+             ORDER BY updated_at ASC, reactor_mid ASC",
+        )?;
+        let rows = stmt.query_map(params![message_id], |row| {
+            let reactor_mid: String = row.get(0)?;
+            let raw_kind: String = row.get(1)?;
+            Ok((reactor_mid, raw_kind))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (reactor_mid, raw_kind) = row?;
+            if let Some(kind) = ReactionKind::from_str_lossy(&raw_kind) {
+                out.push(MessageReaction { reactor_mid, kind });
+            }
+        }
+        Ok(out)
     }
 
     /// Fetch up to `limit` messages for `chat_mid` older than `before_ts` (if given),
@@ -189,7 +458,8 @@ impl SqliteStore {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, chat_mid, sender_mid, sender_name, is_outgoing,
                             content_type, text_body, media_local_path,
-                            sticker_package_id, sticker_id, created_at, is_e2ee, extra_json
+                            sticker_package_id, sticker_id, created_at, is_e2ee, extra_json,
+                            reply_to_message_id, is_unsent
                      FROM messages
                      WHERE chat_mid = ?1 AND created_at < ?2
                      ORDER BY created_at DESC, id DESC
@@ -206,7 +476,8 @@ impl SqliteStore {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, chat_mid, sender_mid, sender_name, is_outgoing,
                             content_type, text_body, media_local_path,
-                            sticker_package_id, sticker_id, created_at, is_e2ee, extra_json
+                            sticker_package_id, sticker_id, created_at, is_e2ee, extra_json,
+                            reply_to_message_id, is_unsent
                      FROM messages
                      WHERE chat_mid = ?1
                      ORDER BY created_at DESC, id DESC
@@ -222,6 +493,9 @@ impl SqliteStore {
         };
 
         messages.reverse();
+        for msg in &mut messages {
+            msg.reactions = self.list_message_reactions(&msg.id)?;
+        }
         Ok(messages)
     }
 
@@ -398,6 +672,8 @@ impl SqliteStore {
     /// Delete all persisted application data (used on logout).
     pub fn clear_all(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM message_reactions", [])?;
+        tx.execute("DELETE FROM read_receipts", [])?;
         tx.execute("DELETE FROM messages", [])?;
         tx.execute("DELETE FROM chats", [])?;
         tx.execute("DELETE FROM contacts", [])?;
@@ -405,6 +681,60 @@ impl SqliteStore {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn upsert_read_receipt_with_conn(conn: &Connection, receipt: &ReadReceipt) -> Result<()> {
+    if receipt.chat_mid.trim().is_empty()
+        || receipt.reader_mid.trim().is_empty()
+        || receipt.last_read_message_id.trim().is_empty()
+    {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO chats (
+             chat_mid, name, chat_type, last_message_preview, last_message_at,
+             unread_count, is_e2ee_enabled
+         )
+         VALUES (?1, ?1, 'user', '', 0, 0, 0)",
+        params![receipt.chat_mid],
+    )?;
+    conn.execute(
+        "INSERT INTO read_receipts (chat_mid, reader_mid, last_read_message_id, read_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(chat_mid, reader_mid) DO UPDATE SET
+             last_read_message_id = excluded.last_read_message_id,
+             read_at = excluded.read_at",
+        params![
+            receipt.chat_mid,
+            receipt.reader_mid,
+            receipt.last_read_message_id,
+            receipt.read_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn map_chat_row(row: &Row<'_>) -> rusqlite::Result<ChatSummary> {
+    let chat_type_raw: String = row.get(2)?;
+    let avatar_local_raw: Option<String> = row.get(4)?;
+    let unread_raw: i64 = row.get(7)?;
+    let e2ee_raw: i64 = row.get(8)?;
+    let muted_raw: i64 = row.get(9)?;
+    let favorite_raw: i64 = row.get(10)?;
+
+    Ok(ChatSummary {
+        chat_mid: row.get(0)?,
+        name: row.get(1)?,
+        chat_type: ChatType::from_str_lossy(&chat_type_raw),
+        avatar_url: row.get(3)?,
+        avatar_local_path: avatar_local_raw.map(PathBuf::from),
+        last_message_preview: row.get(5)?,
+        last_message_at: row.get(6)?,
+        unread_count: u32::try_from(unread_raw.max(0)).unwrap_or(u32::MAX),
+        is_e2ee_enabled: e2ee_raw != 0,
+        is_muted: muted_raw != 0,
+        is_favorite: favorite_raw != 0,
+    })
 }
 
 fn upsert_chat_with_conn(conn: &Connection, chat: &ChatSummary) -> Result<()> {
@@ -415,9 +745,10 @@ fn upsert_chat_with_conn(conn: &Connection, chat: &ChatSummary) -> Result<()> {
     conn.execute(
         "INSERT INTO chats (
              chat_mid, name, chat_type, avatar_url, avatar_local_path,
-             last_message_preview, last_message_at, unread_count, is_e2ee_enabled
+             last_message_preview, last_message_at, unread_count, is_e2ee_enabled,
+             is_muted, is_favorite
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(chat_mid) DO UPDATE SET
              name = CASE
                  WHEN excluded.name != '' AND excluded.name != excluded.chat_mid THEN excluded.name
@@ -434,7 +765,9 @@ fn upsert_chat_with_conn(conn: &Connection, chat: &ChatSummary) -> Result<()> {
              END,
              last_message_at = MAX(chats.last_message_at, excluded.last_message_at),
              unread_count = excluded.unread_count,
-             is_e2ee_enabled = excluded.is_e2ee_enabled",
+             is_e2ee_enabled = excluded.is_e2ee_enabled,
+             is_muted = excluded.is_muted,
+             is_favorite = excluded.is_favorite",
         params![
             chat.chat_mid,
             chat.name,
@@ -445,6 +778,8 @@ fn upsert_chat_with_conn(conn: &Connection, chat: &ChatSummary) -> Result<()> {
             chat.last_message_at,
             i64::from(chat.unread_count),
             i64::from(chat.is_e2ee_enabled),
+            i64::from(chat.is_muted),
+            i64::from(chat.is_favorite),
         ],
     )?;
     Ok(())
@@ -611,13 +946,26 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
         MessageContent::Unsupported(desc) => (desc.clone(), None, None, None, None),
     };
 
+    let effective_text_body = if msg.is_unsent {
+        String::new()
+    } else {
+        text_body
+    };
+    let effective_extra_json = if msg.is_unsent { None } else { extra_json };
+    let effective_preview = if msg.is_unsent {
+        "ยกเลิกข้อความแล้ว".to_string()
+    } else {
+        preview
+    };
+
     conn.execute(
         "INSERT INTO messages (
              id, chat_mid, sender_mid, sender_name, is_outgoing,
              content_type, text_body, media_local_path,
-             sticker_package_id, sticker_id, extra_json, created_at, is_e2ee
+             sticker_package_id, sticker_id, extra_json,
+             reply_to_message_id, is_unsent, created_at, is_e2ee
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(id) DO UPDATE SET
              chat_mid = excluded.chat_mid,
              sender_mid = excluded.sender_mid,
@@ -629,6 +977,7 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
                  ELSE excluded.content_type
              END,
              text_body = CASE
+                 WHEN messages.is_unsent != 0 OR excluded.is_unsent != 0 THEN ''
                  WHEN excluded.content_type = 'unsupported' AND messages.content_type != 'unsupported'
                  THEN messages.text_body
                  ELSE excluded.text_body
@@ -645,10 +994,13 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
                  ELSE excluded.sticker_id
              END,
              extra_json = CASE
+                 WHEN messages.is_unsent != 0 OR excluded.is_unsent != 0 THEN NULL
                  WHEN excluded.content_type = 'unsupported' AND messages.content_type != 'unsupported'
                  THEN messages.extra_json
                  ELSE COALESCE(excluded.extra_json, messages.extra_json)
              END,
+             reply_to_message_id = COALESCE(excluded.reply_to_message_id, messages.reply_to_message_id),
+             is_unsent = MAX(messages.is_unsent, excluded.is_unsent),
              created_at = excluded.created_at,
              is_e2ee = excluded.is_e2ee",
         params![
@@ -658,15 +1010,37 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
             msg.sender_name,
             i64::from(msg.is_outgoing),
             content_type,
-            text_body,
+            effective_text_body,
             media_local_path,
             sticker_package_id,
             sticker_id,
-            extra_json,
+            effective_extra_json,
+            msg.reply_to_message_id,
+            i64::from(msg.is_unsent),
             msg.created_at,
             i64::from(msg.is_e2ee),
         ],
     )?;
+
+    if !msg.is_unsent && !msg.reactions.is_empty() {
+        for reaction in &msg.reactions {
+            if !reaction.reactor_mid.trim().is_empty() {
+                conn.execute(
+                    "INSERT INTO message_reactions (message_id, reactor_mid, reaction_type, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(message_id, reactor_mid) DO UPDATE SET
+                         reaction_type = excluded.reaction_type,
+                         updated_at = excluded.updated_at",
+                    params![
+                        msg.id,
+                        reaction.reactor_mid,
+                        reaction.kind.as_str(),
+                        msg.created_at,
+                    ],
+                )?;
+            }
+        }
+    }
 
     conn.execute(
         "UPDATE chats
@@ -679,7 +1053,7 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
              is_e2ee_enabled = CASE WHEN ?3 != 0 THEN 1 ELSE is_e2ee_enabled END
          WHERE chat_mid = ?4 AND last_message_at <= ?2",
         params![
-            preview,
+            effective_preview,
             msg.created_at,
             i64::from(msg.is_e2ee),
             msg.chat_mid,
@@ -724,6 +1098,8 @@ fn map_message_row(row: &Row<'_>) -> rusqlite::Result<ChatMessage> {
     let created_at: i64 = row.get(10)?;
     let is_e2ee: i64 = row.get(11)?;
     let extra_json: Option<String> = row.get(12)?;
+    let reply_to_message_id: Option<String> = row.get(13)?;
+    let is_unsent: i64 = row.get(14)?;
 
     let extra_val = extra_json
         .as_deref()
@@ -892,6 +1268,9 @@ fn map_message_row(row: &Row<'_>) -> rusqlite::Result<ChatMessage> {
         content,
         created_at,
         is_e2ee: is_e2ee != 0,
+        reply_to_message_id,
+        is_unsent: is_unsent != 0,
+        reactions: Vec::new(),
     })
 }
 
@@ -955,6 +1334,8 @@ mod tests {
             last_message_at: last_at,
             unread_count: 0,
             is_e2ee_enabled: true,
+            is_muted: false,
+            is_favorite: false,
         }
     }
 
@@ -968,6 +1349,9 @@ mod tests {
             content: MessageContent::Text(text.to_string()),
             created_at,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         }
     }
 
@@ -1096,6 +1480,9 @@ mod tests {
             },
             created_at: 100,
             is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         })?;
 
         let cached_path = PathBuf::from("/tmp/cache/images/img_1.jpg");
@@ -1257,6 +1644,9 @@ mod tests {
                 },
                 created_at: 100,
                 is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
             },
             ChatMessage {
                 id: "m_aud".to_string(),
@@ -1271,6 +1661,9 @@ mod tests {
                 },
                 created_at: 200,
                 is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
             },
             ChatMessage {
                 id: "m_file".to_string(),
@@ -1286,6 +1679,9 @@ mod tests {
                 },
                 created_at: 300,
                 is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
             },
             ChatMessage {
                 id: "m_loc".to_string(),
@@ -1301,6 +1697,9 @@ mod tests {
                 },
                 created_at: 400,
                 is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
             },
             ChatMessage {
                 id: "m_flex".to_string(),
@@ -1314,6 +1713,9 @@ mod tests {
                 },
                 created_at: 500,
                 is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
             },
         ];
 
@@ -1420,6 +1822,9 @@ mod tests {
             },
             created_at: 200,
             is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         })?;
 
         let all = store.list_messages_paged("c1", None, 10)?;
@@ -1449,6 +1854,9 @@ mod tests {
                 },
                 created_at: 100,
                 is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
             },
             ChatMessage {
                 id: "m_call_missed".to_string(),
@@ -1464,6 +1872,9 @@ mod tests {
                 },
                 created_at: 200,
                 is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
             },
             ChatMessage {
                 id: "m_contact".to_string(),
@@ -1477,6 +1888,9 @@ mod tests {
                 },
                 created_at: 300,
                 is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
             },
             ChatMessage {
                 id: "m_chatevent".to_string(),
@@ -1489,6 +1903,9 @@ mod tests {
                 },
                 created_at: 400,
                 is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
             },
         ];
 
@@ -1527,6 +1944,9 @@ mod tests {
             content: MessageContent::Text("ข้อความลับที่ส่งออกไปแล้ว".to_string()),
             created_at: 500,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         };
         store.upsert_message(&real_text)?;
 
@@ -1540,6 +1960,9 @@ mod tests {
             content: MessageContent::Unsupported("Encrypted message".to_string()),
             created_at: 500,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         };
         store.upsert_message(&undecrypted_echo)?;
 
@@ -1569,6 +1992,9 @@ mod tests {
             },
             created_at: 600,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         };
         store.upsert_message(&real_file)?;
 
@@ -1581,6 +2007,9 @@ mod tests {
             content: MessageContent::Unsupported("Encrypted message".to_string()),
             created_at: 600,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         };
         store.upsert_message(&file_echo)?;
 
@@ -1599,6 +2028,9 @@ mod tests {
             content: MessageContent::Unsupported("Encrypted message".to_string()),
             created_at: 700,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         };
         store.upsert_message(&initial_unsupported)?;
 
@@ -1614,6 +2046,213 @@ mod tests {
             loaded_upgraded.content,
             MessageContent::Text("ถอดรหัสสำเร็จแล้ว".to_string())
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_receipts_upsert_overwrite_cascade_and_clear_work() -> Result<()> {
+        let mut store = SqliteStore::open_in_memory()?;
+        store.upsert_chat(&ChatSummary {
+            chat_mid: "c_group".to_string(),
+            name: "Rust Group".to_string(),
+            chat_type: ChatType::Group,
+            avatar_url: None,
+            avatar_local_path: None,
+            last_message_preview: String::new(),
+            last_message_at: 100,
+            unread_count: 0,
+            is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
+        })?;
+        store.upsert_chat(&ChatSummary {
+            chat_mid: "u_other".to_string(),
+            name: "Other".to_string(),
+            chat_type: ChatType::User,
+            avatar_url: None,
+            avatar_local_path: None,
+            last_message_preview: String::new(),
+            last_message_at: 100,
+            unread_count: 0,
+            is_e2ee_enabled: true,
+            is_muted: false,
+            is_favorite: false,
+        })?;
+
+        let r1 = ReadReceipt {
+            chat_mid: "c_group".to_string(),
+            reader_mid: "u_alice".to_string(),
+            last_read_message_id: "100".to_string(),
+            read_at: 1000,
+        };
+        let r2 = ReadReceipt {
+            chat_mid: "c_group".to_string(),
+            reader_mid: "u_bob".to_string(),
+            last_read_message_id: "120".to_string(),
+            read_at: 1200,
+        };
+        store.upsert_read_receipts(&[r1, r2])?;
+        assert_eq!(store.list_read_receipts("c_group")?.len(), 2);
+
+        // Overwrite existing (chat_mid, reader_mid)
+        let r1_updated = ReadReceipt {
+            chat_mid: "c_group".to_string(),
+            reader_mid: "u_alice".to_string(),
+            last_read_message_id: "250".to_string(),
+            read_at: 2500,
+        };
+        store.upsert_read_receipt(&r1_updated)?;
+        let listed = store.list_read_receipts("c_group")?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0], r1_updated);
+        assert_eq!(listed[1].reader_mid, "u_bob");
+
+        // Foreign key ON DELETE CASCADE when parent chat is removed
+        store.upsert_read_receipt(&ReadReceipt {
+            chat_mid: "u_other".to_string(),
+            reader_mid: "u_other".to_string(),
+            last_read_message_id: "50".to_string(),
+            read_at: 500,
+        })?;
+        assert_eq!(store.list_read_receipts("u_other")?.len(), 1);
+        store
+            .conn
+            .execute("DELETE FROM chats WHERE chat_mid = ?1", params!["u_other"])?;
+        assert!(store.list_read_receipts("u_other")?.is_empty());
+
+        // clear_all wipes remaining read_receipts
+        store.clear_all()?;
+        assert!(store.list_read_receipts("c_group")?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn reply_reactions_and_unsend_persist_and_scrub_fts_index() -> Result<()> {
+        let mut store = SqliteStore::open_in_memory()?;
+        store.upsert_chat(&sample_chat("c1", "น้องมิ้นท์", 100))?;
+
+        let orig = sample_text_msg("m1", "c1", "ไปกินชาเขียวกันไหม", 100);
+        let mut reply = sample_text_msg("m2", "c1", "ความลับสุดยอดที่จะยกเลิก", 200);
+        reply.is_outgoing = true;
+        reply.reply_to_message_id = Some("m1".to_string());
+
+        store.upsert_message(&orig)?;
+        store.upsert_message(&reply)?;
+
+        // Reply target persists and is preserved across a later upsert without reply_to_message_id.
+        let mut reply_resync = reply.clone();
+        reply_resync.reply_to_message_id = None;
+        store.upsert_message(&reply_resync)?;
+        let loaded_reply = store
+            .get_message_by_id("m2")?
+            .context("m2 should exist")?;
+        assert_eq!(loaded_reply.reply_to_message_id.as_deref(), Some("m1"));
+        assert!(!loaded_reply.is_unsent);
+
+        // Reactions upsert, overwrite, hydrate in list_messages_paged, and remove cleanly.
+        store.upsert_message_reaction("m1", "u_alice", ReactionKind::Nice, 300)?;
+        store.upsert_message_reaction("m1", "u_bob", ReactionKind::Love, 310)?;
+        store.upsert_message_reaction("m1", "u_alice", ReactionKind::Fun, 320)?;
+        let m1_loaded = store
+            .get_message_by_id("m1")?
+            .context("m1 should exist")?;
+        assert_eq!(
+            m1_loaded.reactions,
+            vec![
+                MessageReaction {
+                    reactor_mid: "u_bob".to_string(),
+                    kind: ReactionKind::Love,
+                },
+                MessageReaction {
+                    reactor_mid: "u_alice".to_string(),
+                    kind: ReactionKind::Fun,
+                },
+            ]
+        );
+        store.remove_message_reaction("m1", "u_bob")?;
+        assert_eq!(store.list_message_reactions("m1")?.len(), 1);
+
+        // Verify FTS finds m2 before unsend.
+        assert_eq!(store.search_messages("ความลับสุดยอด", 10)?.len(), 1);
+
+        // Attach a reaction to m2, then unsend m2.
+        store.upsert_message_reaction("m2", "u_alice", ReactionKind::Nice, 350)?;
+        let chat_mid = store.mark_message_unsent("m2")?;
+        assert_eq!(chat_mid.as_deref(), Some("c1"));
+
+        // Unsent message must have is_unsent = true, cleared reactions, empty FTS hit, and updated chat preview.
+        let after_unsend = store
+            .get_message_by_id("m2")?
+            .context("m2 should remain as unsent tombstone")?;
+        assert!(after_unsend.is_unsent);
+        assert!(after_unsend.reactions.is_empty());
+        assert!(store.search_messages("ความลับสุดยอด", 10)?.is_empty());
+
+        let chats = store.list_chats()?;
+        assert_eq!(chats[0].last_message_preview, "ยกเลิกข้อความแล้ว");
+
+        // A stale server sync must NEVER resurrect an unsent message.
+        store.upsert_message(&reply)?;
+        let still_unsent = store
+            .get_message_by_id("m2")?
+            .context("m2 should stay unsent")?;
+        assert!(still_unsent.is_unsent);
+        assert!(store.search_messages("ความลับสุดยอด", 10)?.is_empty());
+
+        // clear_all wipes reactions too.
+        store.clear_all()?;
+        assert!(store.list_message_reactions("m1")?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn favorite_sorts_to_top_and_muted_persists_with_legacy_migration() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("legacy_chats.db");
+
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE chats (
+                    chat_mid TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    chat_type TEXT NOT NULL DEFAULT 'user',
+                    avatar_url TEXT,
+                    avatar_local_path TEXT,
+                    last_message_preview TEXT NOT NULL DEFAULT '',
+                    last_message_at INTEGER NOT NULL DEFAULT 0,
+                    unread_count INTEGER NOT NULL DEFAULT 0,
+                    is_e2ee_enabled INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO chats (chat_mid, name, last_message_at) VALUES ('c_old', 'Old Chat', 100);
+                INSERT INTO chats (chat_mid, name, last_message_at) VALUES ('c_new', 'New Chat', 500);",
+            )?;
+        }
+
+        let store = SqliteStore::open(&db_path)?;
+        let initial = store.list_chats()?;
+        assert_eq!(initial[0].chat_mid, "c_new");
+        assert_eq!(initial[1].chat_mid, "c_old");
+        assert!(!initial[0].is_favorite);
+        assert!(!initial[0].is_muted);
+
+        // Favorite c_old -> sorts ahead of c_new despite older timestamp
+        store.set_chat_favorite("c_old", true)?;
+        store.set_chat_muted("c_new", true)?;
+
+        let ordered = store.list_chats()?;
+        assert_eq!(ordered[0].chat_mid, "c_old");
+        assert!(ordered[0].is_favorite);
+        assert!(!ordered[0].is_muted);
+        assert_eq!(ordered[1].chat_mid, "c_new");
+        assert!(!ordered[1].is_favorite);
+        assert!(ordered[1].is_muted);
+
+        let single = store.get_chat("c_new")?.context("c_new should exist")?;
+        assert!(single.is_muted);
 
         Ok(())
     }

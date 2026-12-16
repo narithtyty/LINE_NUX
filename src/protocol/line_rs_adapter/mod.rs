@@ -1,3 +1,6 @@
+mod mapper;
+mod stickers;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,7 +11,7 @@ use async_trait::async_trait;
 use line_rs::base::ClientEvent as BaseEvent;
 use line_rs::client::{
     ClientEvent as HighLevelEvent, InitOptions, ListenHandle, ListenOptions, MessageInput,
-    SentMedia, TalkMessage,
+    SentMedia, TalkEvent, TalkMessage,
 };
 use line_rs::obs::{MediaOptions, ObjType, ObsFile};
 use line_rs::service::talk::{GetChatsOptions, MessageBoxQuery};
@@ -19,9 +22,20 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
 use crate::config::set_private_permissions;
-use crate::domain::{ChatMessage, ChatSummary, ChatType, MessageContent, StickerPack};
+use crate::domain::{
+    ChatAnnouncement, ChatMessage, ChatSummary, ChatType, ConnectionState, MessageContent,
+    ReactionKind, ReadReceipt, StickerPack,
+};
 use crate::media::avatar_cdn_url;
-use crate::protocol::{LineBackend, LoginProfile};
+use crate::protocol::{LineBackend, LoginProfile, ProtocolEvent};
+
+pub use mapper::reconnect_backoff_secs;
+use mapper::{
+    chunk_contact_mids, collect_chatevent_mids, extract_contact_flags, extract_contact_info,
+    extract_room_display_name, map_line_reaction, map_talk_message_with_caches, non_empty_trimmed,
+    parse_announcements_response, parse_chat_type, parse_read_range_response, ResolvedContact,
+};
+use stickers::{extract_shop_pack_candidates, merge_pack_candidates, parse_product_info_meta};
 
 const AUTH_TOKEN_KEY: &str = "line_nux_auth_token";
 
@@ -193,34 +207,28 @@ impl LineRsAdapter {
         }
     }
 
-    /// Resolve a batch of user MIDs (`u...`) into `(display_name, avatar_url)` using
-    /// `TalkService` (`getContactsV2` -> `getContacts` -> `getContact` fallback) and
-    /// cache all resolved names in `self.contact_names`.
+    /// Resolve a batch of user MIDs (`u...`) into [`ResolvedContact`] metadata using
+    /// strictly `<= 100`-MID chunks against `TalkService` (`getContactsV2` -> `getContacts` ->
+    /// `getContact` fallback) and cache all resolved names in `self.contact_names`.
     async fn resolve_contacts_batch(
         &self,
         client: &Client,
         mids: &[String],
-    ) -> HashMap<String, (String, Option<String>)> {
+    ) -> HashMap<String, ResolvedContact> {
         const CHUNK_SIZE: usize = 100;
         const MAX_SINGLE_LOOKUPS: usize = 15;
 
-        let mut seen = HashSet::new();
-        let unique_mids: Vec<String> = mids
-            .iter()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty() && m.starts_with('u') && seen.insert(m.clone()))
-            .collect();
-
-        if unique_mids.is_empty() {
+        let chunks = chunk_contact_mids(mids, CHUNK_SIZE);
+        if chunks.is_empty() {
             return HashMap::new();
         }
 
-        let mut resolved: HashMap<String, (String, Option<String>)> = HashMap::new();
+        let mut resolved: HashMap<String, ResolvedContact> = HashMap::new();
         let mut single_lookups = 0usize;
 
-        for chunk in unique_mids.chunks(CHUNK_SIZE) {
+        for chunk in chunks {
             // 1. Try getContactsV2 (returns GetContactsV2Response { contacts: map<mid, ContactEntry> })
-            match client.base.talk().get_contacts_v2(chunk).await {
+            match client.base.talk().get_contacts_v2(&chunk).await {
                 Ok(res) => {
                     for (mid, entry) in res["contacts"].entries() {
                         if mid.is_empty() {
@@ -228,8 +236,17 @@ impl LineRsAdapter {
                         }
                         let (name_opt, pic_opt) = extract_contact_info(entry);
                         if let Some(name) = name_opt {
+                            let (is_muted, is_favorite) = extract_contact_flags(entry);
                             let avatar_url = pic_opt.map(|p| avatar_cdn_url(&p));
-                            resolved.insert(mid, (name, avatar_url));
+                            resolved.insert(
+                                mid,
+                                ResolvedContact {
+                                    name,
+                                    avatar_url,
+                                    is_muted,
+                                    is_favorite,
+                                },
+                            );
                         }
                     }
                 }
@@ -256,8 +273,17 @@ impl LineRsAdapter {
                             };
                             let (name_opt, pic_opt) = extract_contact_info(item);
                             if let Some(name) = name_opt {
+                                let (is_muted, is_favorite) = extract_contact_flags(item);
                                 let avatar_url = pic_opt.map(|p| avatar_cdn_url(&p));
-                                resolved.insert(mid, (name, avatar_url));
+                                resolved.insert(
+                                    mid,
+                                    ResolvedContact {
+                                        name,
+                                        avatar_url,
+                                        is_muted,
+                                        is_favorite,
+                                    },
+                                );
                             }
                         }
                     }
@@ -271,7 +297,7 @@ impl LineRsAdapter {
             }
 
             // 3. For any still-unresolved MIDs, try getContact one-by-one (capped to avoid rate limits)
-            for mid in chunk {
+            for mid in &chunk {
                 if resolved.contains_key(mid.as_str()) {
                     continue;
                 }
@@ -283,8 +309,17 @@ impl LineRsAdapter {
                     Ok(val) => {
                         let (name_opt, pic_opt) = extract_contact_info(&val);
                         if let Some(name) = name_opt {
+                            let (is_muted, is_favorite) = extract_contact_flags(&val);
                             let avatar_url = pic_opt.map(|p| avatar_cdn_url(&p));
-                            resolved.insert(mid.clone(), (name, avatar_url));
+                            resolved.insert(
+                                mid.clone(),
+                                ResolvedContact {
+                                    name,
+                                    avatar_url,
+                                    is_muted,
+                                    is_favorite,
+                                },
+                            );
                         }
                     }
                     Err(err) => {
@@ -296,8 +331,8 @@ impl LineRsAdapter {
 
         if !resolved.is_empty() {
             let mut names = self.contact_names.write().await;
-            for (mid, (name, _)) in &resolved {
-                names.insert(mid.clone(), name.clone());
+            for (mid, contact) in &resolved {
+                names.insert(mid.clone(), contact.name.clone());
             }
         }
 
@@ -407,51 +442,27 @@ impl LineBackend for LineRsAdapter {
         let client = self.active_client().await?;
         let mut by_mid: HashMap<String, ChatSummary> = HashMap::new();
 
-        // 1. Fetch contacts / friends
-        let mut resolved_user_names = 0usize;
-        match client.fetch_users().await {
-            Ok(users) => {
-                let mut names = self.contact_names.write().await;
-                for user in users {
-                    let mid = if !user.mid().is_empty() {
-                        user.mid().to_string()
-                    } else if let Some(m) = non_empty_trimmed(&user.raw["mid"])
-                        .or_else(|| non_empty_trimmed(&user.raw["contact"]["mid"]))
-                    {
-                        m
-                    } else {
-                        continue;
-                    };
-
-                    let (name_opt, pic_opt) = extract_contact_info(&user.raw);
-                    let display_name = if let Some(name) = name_opt {
-                        resolved_user_names += 1;
-                        names.insert(mid.clone(), name.clone());
-                        name
-                    } else {
-                        mid.clone()
-                    };
-
-                    let avatar_url = pic_opt.map(|p| avatar_cdn_url(&p));
-                    by_mid.entry(mid.clone()).or_insert_with(|| ChatSummary {
-                        chat_mid: mid,
-                        name: display_name,
-                        chat_type: ChatType::User,
-                        avatar_url,
-                        avatar_local_path: None,
-                        last_message_preview: String::new(),
-                        last_message_at: 0,
-                        unread_count: 0,
-                        is_e2ee_enabled: false,
-                    });
-                }
-            }
+        // 1. Fetch contacts / friends using strictly chunked <=100-MID contact RPCs
+        // (avoids LINE's INVALID_LENGTH LIMIT=100 rejection on accounts with >100 friends).
+        let mut friend_mids: Vec<String> = match client
+            .base
+            .relation()
+            .call("getUserFriendIds", tv!({"request": {"blockStatus": "ALL"}}))
+            .await
+        {
+            Ok(res) => res["userFriendMids"]
+                .as_list()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(non_empty_trimmed)
+                .collect(),
             Err(err) => {
-                warn!("fetch_users failed during chat list refresh: {err}");
+                debug!("getUserFriendIds failed; falling back to get_all_contact_ids: {err}");
+                Vec::new()
             }
-        }
+        };
 
-        if resolved_user_names == 0 {
+        if friend_mids.is_empty() {
             match client
                 .base
                 .talk()
@@ -459,40 +470,47 @@ impl LineBackend for LineRsAdapter {
                 .await
             {
                 Ok(res) => {
-                    let all_mids: Vec<String> = res
+                    friend_mids = res
                         .as_list()
                         .unwrap_or_default()
                         .iter()
                         .filter_map(non_empty_trimmed)
                         .collect();
-                    let resolved = self.resolve_contacts_batch(&client, &all_mids).await;
-                    for (mid, (name, avatar_url)) in resolved {
-                        by_mid
-                            .entry(mid.clone())
-                            .and_modify(|existing| {
-                                if existing.name.is_empty() || existing.name == existing.chat_mid {
-                                    existing.name = name.clone();
-                                }
-                                if existing.avatar_url.is_none() && avatar_url.is_some() {
-                                    existing.avatar_url = avatar_url.clone();
-                                }
-                            })
-                            .or_insert_with(|| ChatSummary {
-                                chat_mid: mid,
-                                name,
-                                chat_type: ChatType::User,
-                                avatar_url,
-                                avatar_local_path: None,
-                                last_message_preview: String::new(),
-                                last_message_at: 0,
-                                unread_count: 0,
-                                is_e2ee_enabled: false,
-                            });
-                    }
                 }
                 Err(err) => {
                     warn!("get_all_contact_ids fallback failed during chat list refresh: {err}");
                 }
+            }
+        }
+
+        if !friend_mids.is_empty() {
+            let resolved = self.resolve_contacts_batch(&client, &friend_mids).await;
+            for (mid, contact) in resolved {
+                by_mid
+                    .entry(mid.clone())
+                    .and_modify(|existing| {
+                        if existing.name.is_empty() || existing.name == existing.chat_mid {
+                            existing.name = contact.name.clone();
+                        }
+                        if existing.avatar_url.is_none() && contact.avatar_url.is_some() {
+                            existing.avatar_url = contact.avatar_url.clone();
+                        }
+                        existing.is_muted = contact.is_muted;
+                        existing.is_favorite = contact.is_favorite;
+                    })
+                    .or_insert_with(|| ChatSummary {
+                        chat_mid: mid,
+                        name: contact.name,
+                        chat_type: ChatType::User,
+                        avatar_url: contact.avatar_url,
+                        avatar_local_path: None,
+                        last_message_preview: String::new(),
+                        last_message_at: 0,
+                        unread_count: 0,
+                        is_e2ee_enabled: false,
+                        is_muted: contact.is_muted,
+                        is_favorite: contact.is_favorite,
+                    });
             }
         }
 
@@ -518,6 +536,10 @@ impl LineBackend for LineRsAdapter {
                     };
                     let avatar_url =
                         non_empty_trimmed(&group.raw["picturePath"]).map(|p| avatar_cdn_url(&p));
+                    let is_muted = group.raw["notificationDisabled"].as_bool().unwrap_or(false);
+                    let is_favorite = group.raw["favoriteTimestamp"]
+                        .as_i64()
+                        .is_some_and(|ts| ts > 0);
 
                     by_mid
                         .entry(mid.clone())
@@ -529,6 +551,8 @@ impl LineBackend for LineRsAdapter {
                             if avatar_url.is_some() {
                                 existing.avatar_url = avatar_url.clone();
                             }
+                            existing.is_muted = is_muted;
+                            existing.is_favorite = is_favorite;
                         })
                         .or_insert_with(|| ChatSummary {
                             chat_mid: mid,
@@ -540,6 +564,8 @@ impl LineBackend for LineRsAdapter {
                             last_message_at: 0,
                             unread_count: 0,
                             is_e2ee_enabled: false,
+                            is_muted,
+                            is_favorite,
                         });
                 }
             }
@@ -628,6 +654,8 @@ impl LineBackend for LineRsAdapter {
                                 last_message_at: last_ts,
                                 unread_count,
                                 is_e2ee_enabled: is_e2ee,
+                                is_muted: false,
+                                is_favorite: false,
                             }
                         });
                 }
@@ -657,12 +685,14 @@ impl LineBackend for LineRsAdapter {
 
         if !unresolved_users.is_empty() {
             let resolved = self.resolve_contacts_batch(&client, &unresolved_users).await;
-            for (mid, (name, avatar_url)) in resolved {
+            for (mid, contact) in resolved {
                 if let Some(chat) = by_mid.get_mut(&mid) {
-                    chat.name = name;
-                    if chat.avatar_url.is_none() && avatar_url.is_some() {
-                        chat.avatar_url = avatar_url;
+                    chat.name = contact.name;
+                    if chat.avatar_url.is_none() && contact.avatar_url.is_some() {
+                        chat.avatar_url = contact.avatar_url;
                     }
+                    chat.is_muted = contact.is_muted;
+                    chat.is_favorite = contact.is_favorite;
                 }
             }
         }
@@ -878,16 +908,30 @@ impl LineBackend for LineRsAdapter {
         Ok(messages)
     }
 
-    async fn send_text(&self, chat_mid: &str, text: &str) -> Result<ChatMessage> {
+    async fn send_text(
+        &self,
+        chat_mid: &str,
+        text: &str,
+        reply_to_message_id: Option<&str>,
+    ) -> Result<ChatMessage> {
         let client = self.active_client().await?;
+        let reply_id = reply_to_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut input = MessageInput::text(text);
+        input.related_message_id = reply_id.clone();
         let sent = client
-            .send_message(chat_mid, text)
+            .send_message(chat_mid, input)
             .await
             .with_context(|| format!("send_text failed for {chat_mid}"))?;
         let mut mapped = self.map_talk_message(&sent, Some(chat_mid)).await;
         mapped.chat_mid = chat_mid.to_string();
         mapped.is_outgoing = true;
         mapped.content = MessageContent::Text(text.to_string());
+        if mapped.reply_to_message_id.is_none() {
+            mapped.reply_to_message_id = reply_id;
+        }
         if mapped.created_at <= 0 {
             mapped.created_at = now_ms();
         }
@@ -965,6 +1009,9 @@ impl LineBackend for LineRsAdapter {
                     },
                     created_at: now_ms(),
                     is_e2ee: false,
+                    reply_to_message_id: None,
+                    is_unsent: false,
+                    reactions: Vec::new(),
                 })
             }
         }
@@ -1044,6 +1091,9 @@ impl LineBackend for LineRsAdapter {
                     },
                     created_at: now_ms(),
                     is_e2ee: false,
+                    reply_to_message_id: None,
+                    is_unsent: false,
+                    reactions: Vec::new(),
                 })
             }
         }
@@ -1148,9 +1198,17 @@ impl LineBackend for LineRsAdapter {
                     );
                     let resp = match http.get(&url).send().await {
                         Ok(r) => r,
-                        Err(err) => {
-                            debug!("Failed to fetch productInfo.meta for pack {pkg_id}: {err}");
-                            return (idx, None);
+                        Err(first_err) => {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            match http.get(&url).send().await {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    debug!(
+                                        "Failed to fetch productInfo.meta for pack {pkg_id} after retry (first={first_err}): {err}"
+                                    );
+                                    return (idx, None);
+                                }
+                            }
                         }
                     };
                     if !resp.status().is_success() {
@@ -1235,7 +1293,303 @@ impl LineBackend for LineRsAdapter {
         Ok(file.data.to_vec())
     }
 
-    async fn start_listening(&self, event_tx: mpsc::UnboundedSender<ChatMessage>) -> Result<()> {
+    async fn mark_chat_read(&self, chat_mid: &str, last_message_id: &str) -> Result<()> {
+        if chat_mid.trim().is_empty() || last_message_id.trim().is_empty() {
+            return Ok(());
+        }
+        let client = self.active_client().await?;
+        let seq = client
+            .base
+            .get_reqseq("talk")
+            .await
+            .context("failed to get talk reqseq for sendChatChecked")?;
+        client
+            .base
+            .talk()
+            .call(
+                "sendChatChecked",
+                tv!({
+                    "seq": seq,
+                    "chatMid": chat_mid,
+                    "lastMessageId": last_message_id,
+                    "sessionId": 0
+                }),
+            )
+            .await
+            .with_context(|| format!("sendChatChecked failed for {chat_mid}"))?;
+        Ok(())
+    }
+
+    async fn fetch_read_range(&self, chat_mid: &str) -> Result<Vec<ReadReceipt>> {
+        if chat_mid.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.active_client().await?;
+        let raw = client
+            .base
+            .talk()
+            .call(
+                "getMessageReadRange",
+                tv!({
+                    "chatIds": [chat_mid],
+                    "syncReason": "INTERNAL"
+                }),
+            )
+            .await
+            .with_context(|| format!("getMessageReadRange failed for {chat_mid}"))?;
+        Ok(parse_read_range_response(chat_mid, &raw))
+    }
+
+    async fn react_message(
+        &self,
+        _chat_mid: &str,
+        message_id: &str,
+        reaction: Option<ReactionKind>,
+    ) -> Result<()> {
+        let client = self.active_client().await?;
+        let req_seq = client
+            .base
+            .get_reqseq("talk")
+            .await
+            .context("failed to get talk reqseq for reaction")?;
+        match reaction {
+            Some(kind) => {
+                client
+                    .base
+                    .talk()
+                    .call(
+                        "react",
+                        tv!({
+                            "reactRequest": {
+                                "reqSeq": req_seq,
+                                "messageId": message_id,
+                                "reactionType": {
+                                    "predefinedReactionType": kind.as_str()
+                                }
+                            }
+                        }),
+                    )
+                    .await
+                    .with_context(|| format!("react failed for message {message_id}"))?;
+            }
+            None => {
+                let numeric_id: i64 = message_id.trim().parse().map_err(|_| {
+                    anyhow!(
+                        "cancelReaction requires a numeric LINE message id, got '{message_id}'"
+                    )
+                })?;
+                client
+                    .base
+                    .talk()
+                    .call(
+                        "cancelReaction",
+                        tv!({
+                            "cancelReactionRequest": {
+                                "reqSeq": req_seq,
+                                "messageId": numeric_id
+                            }
+                        }),
+                    )
+                    .await
+                    .with_context(|| format!("cancelReaction failed for message {message_id}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn unsend_message(&self, _chat_mid: &str, message_id: &str) -> Result<()> {
+        let client = self.active_client().await?;
+        let seq = client
+            .base
+            .get_reqseq("talk")
+            .await
+            .context("failed to get talk reqseq for unsendMessage")?;
+        client
+            .base
+            .talk()
+            .call(
+                "unsendMessage",
+                tv!({
+                    "seq": seq,
+                    "messageId": message_id
+                }),
+            )
+            .await
+            .with_context(|| format!("unsendMessage failed for message {message_id}"))?;
+        Ok(())
+    }
+
+    async fn set_chat_muted(
+        &self,
+        chat_mid: &str,
+        chat_type: ChatType,
+        muted: bool,
+    ) -> Result<()> {
+        let client = self.active_client().await?;
+        match chat_type {
+            ChatType::User => {
+                client
+                    .base
+                    .talk()
+                    .update_notification_setting(chat_mid, muted)
+                    .await
+                    .with_context(|| format!("update_notification_setting failed for {chat_mid}"))?;
+            }
+            ChatType::Group | ChatType::Room => {
+                let seq = client
+                    .base
+                    .get_reqseq("talk")
+                    .await
+                    .context("failed to get talk reqseq for updateChat mute")?;
+                client
+                    .base
+                    .talk()
+                    .call(
+                        "updateChat",
+                        tv!({
+                            "request": {
+                                "reqSeq": seq,
+                                "updatedAttribute": "NOTIFICATION_SETTING",
+                                "chat": {
+                                    "chatMid": chat_mid,
+                                    "notificationDisabled": muted
+                                }
+                            }
+                        }),
+                    )
+                    .await
+                    .with_context(|| format!("updateChat(NOTIFICATION_SETTING) failed for {chat_mid}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_chat_favorite(
+        &self,
+        chat_mid: &str,
+        chat_type: ChatType,
+        favorite: bool,
+    ) -> Result<()> {
+        let client = self.active_client().await?;
+        let seq = client
+            .base
+            .get_reqseq("talk")
+            .await
+            .context("failed to get talk reqseq for favorite update")?;
+        match chat_type {
+            ChatType::User => {
+                let val = if favorite { "true" } else { "false" };
+                client
+                    .base
+                    .talk()
+                    .call(
+                        "updateContactSetting",
+                        tv!({
+                            "reqSeq": seq,
+                            "mid": chat_mid,
+                            "flag": "CONTACT_SETTING_FAVORITE",
+                            "value": val
+                        }),
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("updateContactSetting(FAVORITE) failed for {chat_mid}")
+                    })?;
+            }
+            ChatType::Group | ChatType::Room => {
+                let ts = if favorite { now_ms() } else { 0 };
+                client
+                    .base
+                    .talk()
+                    .call(
+                        "updateChat",
+                        tv!({
+                            "request": {
+                                "reqSeq": seq,
+                                "updatedAttribute": "FAVORITE_TIMESTAMP",
+                                "chat": {
+                                    "chatMid": chat_mid,
+                                    "favoriteTimestamp": ts
+                                }
+                            }
+                        }),
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("updateChat(FAVORITE_TIMESTAMP) failed for {chat_mid}")
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn fetch_announcements(&self, chat_mid: &str) -> Result<Vec<ChatAnnouncement>> {
+        if chat_mid.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.active_client().await?;
+        let raw = client
+            .base
+            .talk()
+            .call("getChatRoomAnnouncements", tv!({"chatRoomMid": chat_mid}))
+            .await
+            .with_context(|| format!("getChatRoomAnnouncements failed for {chat_mid}"))?;
+        Ok(parse_announcements_response(chat_mid, &raw))
+    }
+
+    async fn announce_message(&self, chat_mid: &str, message_id: &str, text: &str) -> Result<()> {
+        let client = self.active_client().await?;
+        let seq = client
+            .base
+            .get_reqseq("talk")
+            .await
+            .context("failed to get talk reqseq for createChatRoomAnnouncement")?;
+        let link = format!("line://nv/chatMsg?chatId={chat_mid}&messageId={message_id}");
+        client
+            .base
+            .talk()
+            .call(
+                "createChatRoomAnnouncement",
+                tv!({
+                    "reqSeq": seq,
+                    "chatRoomMid": chat_mid,
+                    "type": "MESSAGE",
+                    "contents": {
+                        "displayFields": 5,
+                        "text": text,
+                        "link": link
+                    }
+                }),
+            )
+            .await
+            .with_context(|| format!("createChatRoomAnnouncement failed for {chat_mid}"))?;
+        Ok(())
+    }
+
+    async fn remove_announcement(&self, chat_mid: &str, announcement_seq: i64) -> Result<()> {
+        let client = self.active_client().await?;
+        let seq = client
+            .base
+            .get_reqseq("talk")
+            .await
+            .context("failed to get talk reqseq for removeChatRoomAnnouncement")?;
+        client
+            .base
+            .talk()
+            .call(
+                "removeChatRoomAnnouncement",
+                tv!({
+                    "reqSeq": seq,
+                    "chatRoomMid": chat_mid,
+                    "announcementSeq": announcement_seq
+                }),
+            )
+            .await
+            .with_context(|| format!("removeChatRoomAnnouncement failed for {chat_mid}"))?;
+        Ok(())
+    }
+
+    async fn start_listening(&self, event_tx: mpsc::UnboundedSender<ProtocolEvent>) -> Result<()> {
         let client = self.active_client().await?;
         self.stop_listening().await;
 
@@ -1252,15 +1606,21 @@ impl LineBackend for LineRsAdapter {
             *guard = Some(handle);
         }
 
+        let _ = event_tx.send(ProtocolEvent::ConnectionState(ConnectionState::Connected));
+
         let raw_messages = Arc::clone(&self.raw_messages);
         let contact_names = Arc::clone(&self.contact_names);
+        let client_slot = Arc::clone(&self.client);
+        let listen_handle_slot = Arc::clone(&self.listen_handle);
         let session_path = self.session_path.clone();
-        let client_for_msgs = client.clone();
+        let mut client_for_msgs = client.clone();
 
         let msg_task = tokio::spawn(async move {
+            let mut reconnect_attempt: u32 = 0;
             loop {
                 match talk_rx.recv().await {
                     Ok(HighLevelEvent::Message(talk_msg)) => {
+                        reconnect_attempt = 0;
                         let mut mapped = map_talk_message_with_caches(
                             &talk_msg,
                             None,
@@ -1296,15 +1656,103 @@ impl LineBackend for LineRsAdapter {
                                 }
                             }
                         }
-                        if event_tx.send(mapped).is_err() {
+                        if event_tx.send(ProtocolEvent::Message(mapped)).is_err() {
                             break;
+                        }
+                    }
+                    Ok(HighLevelEvent::Talk(talk_ev)) => {
+                        reconnect_attempt = 0;
+                        let proto_ev = match talk_ev {
+                            TalkEvent::Read {
+                                chat_mid,
+                                reader_mid,
+                                message_id,
+                            } => Some(ProtocolEvent::ReadReceipt(ReadReceipt {
+                                chat_mid,
+                                reader_mid,
+                                last_read_message_id: message_id,
+                                read_at: now_ms(),
+                            })),
+                            TalkEvent::ChatChecked {
+                                chat_mid,
+                                message_id,
+                            } => Some(ProtocolEvent::ChatChecked {
+                                chat_mid,
+                                message_id,
+                            }),
+                            TalkEvent::Unsend {
+                                chat_mid,
+                                message_id,
+                            } => Some(ProtocolEvent::MessageUnsent {
+                                chat_mid,
+                                message_id,
+                            }),
+                            TalkEvent::Reaction(ev) => Some(ProtocolEvent::MessageReaction {
+                                chat_mid: ev.chat_mid,
+                                message_id: ev.message_id,
+                                reactor_mid: ev.reactor_mid,
+                                reaction: map_line_reaction(ev.reaction),
+                            }),
+                            _ => None,
+                        };
+                        if let Some(ev) = proto_ev {
+                            if event_tx.send(ev).is_err() {
+                                break;
+                            }
                         }
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!("LINE event listener lagged by {skipped} events");
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let Some(active_client) = client_slot.read().await.clone() else {
+                            let _ = event_tx.send(ProtocolEvent::ConnectionState(
+                                ConnectionState::Disconnected("ไม่ได้เข้าสู่ระบบ".to_string()),
+                            ));
+                            break;
+                        };
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        if event_tx
+                            .send(ProtocolEvent::ConnectionState(
+                                ConnectionState::Reconnecting {
+                                    attempt: reconnect_attempt,
+                                },
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let wait_secs = reconnect_backoff_secs(reconnect_attempt);
+                        warn!(
+                            "LINE event stream closed; reconnecting (attempt #{reconnect_attempt}) in {wait_secs}s"
+                        );
+                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+
+                        if client_slot.read().await.is_none() {
+                            break;
+                        }
+                        talk_rx = active_client.subscribe();
+                        let new_handle = active_client.listen(ListenOptions {
+                            talk: true,
+                            square: false,
+                            polling: false,
+                        });
+                        {
+                            let mut guard = listen_handle_slot.lock().await;
+                            if let Some(old) = guard.take() {
+                                old.abort();
+                            }
+                            *guard = Some(new_handle);
+                        }
+                        client_for_msgs = active_client;
+                        if event_tx
+                            .send(ProtocolEvent::ConnectionState(ConnectionState::Connected))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -1365,738 +1813,6 @@ impl LineBackend for LineRsAdapter {
     }
 }
 
-async fn map_talk_message_with_caches(
-    msg: &TalkMessage,
-    chat_mid_override: Option<&str>,
-    raw_messages: &RwLock<HashMap<String, Value>>,
-    contact_names: &RwLock<HashMap<String, String>>,
-) -> ChatMessage {
-    let id = msg.id().to_string();
-    let computed_chat_mid = msg.chat_mid();
-    let chat_mid = match chat_mid_override {
-        Some(override_mid) if !override_mid.is_empty() => override_mid.to_string(),
-        _ if !computed_chat_mid.is_empty() => computed_chat_mid,
-        _ => msg.to().id,
-    };
-    let sender_mid = msg.from().id;
-    let is_outgoing = msg.is_my_message();
-    let sender_name = contact_names.read().await.get(&sender_mid).cloned();
-
-    let created_at = msg.raw["createdTime"]
-        .as_i64()
-        .filter(|t| *t > 0)
-        .or_else(|| msg.raw["deliveredTime"].as_i64().filter(|t| *t > 0))
-        .unwrap_or_else(now_ms);
-
-    let is_e2ee = msg.raw["chunks"].as_list().is_some_and(|c| !c.is_empty())
-        || msg.raw["contentMetadata"].get("e2eeVersion").is_some();
-
-    let content_type = msg.content_type();
-    let content = match content_type.as_str() {
-        "NONE" | "" => {
-            if msg.text().is_empty() && line_rs::e2ee::is_undecrypted(&msg.raw) {
-                MessageContent::Unsupported("Encrypted message".to_string())
-            } else {
-                MessageContent::Text(msg.text().to_string())
-            }
-        }
-        "IMAGE" => {
-            if !id.is_empty() {
-                raw_messages.write().await.insert(id.clone(), msg.raw.clone());
-            }
-            MessageContent::Image {
-                message_id: id.clone(),
-                local_path: None,
-            }
-        }
-        "STICKER" => {
-            let meta = msg.content_metadata();
-            MessageContent::Sticker {
-                package_id: meta.get("STKPKGID").cloned().unwrap_or_default(),
-                sticker_id: meta.get("STKID").cloned().unwrap_or_default(),
-                local_path: None,
-            }
-        }
-        "VIDEO" => {
-            if !id.is_empty() {
-                raw_messages.write().await.insert(id.clone(), msg.raw.clone());
-            }
-            let meta = msg.content_metadata();
-            let duration_ms = meta
-                .get("DURATION")
-                .or_else(|| meta.get("VIDLEN"))
-                .and_then(|v| v.trim().parse::<u64>().ok());
-            MessageContent::Video {
-                message_id: id.clone(),
-                duration_ms,
-                preview_local_path: None,
-                local_path: None,
-            }
-        }
-        "AUDIO" => {
-            if !id.is_empty() {
-                raw_messages.write().await.insert(id.clone(), msg.raw.clone());
-            }
-            let meta = msg.content_metadata();
-            let duration_ms = meta
-                .get("DURATION")
-                .and_then(|v| v.trim().parse::<u64>().ok());
-            MessageContent::Audio {
-                message_id: id.clone(),
-                duration_ms,
-                local_path: None,
-            }
-        }
-        "FILE" => {
-            if !id.is_empty() {
-                raw_messages.write().await.insert(id.clone(), msg.raw.clone());
-            }
-            let (file_name, file_size) = match msg.file_info() {
-                Ok(info) => (
-                    info.name,
-                    u64::try_from(info.size.max(0)).unwrap_or(0),
-                ),
-                Err(_) => {
-                    let meta = msg.content_metadata();
-                    let name = meta.get("FILE_NAME").cloned().unwrap_or_default();
-                    let size = meta
-                        .get("FILE_SIZE")
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .unwrap_or(0);
-                    (name, size)
-                }
-            };
-            MessageContent::File {
-                message_id: id.clone(),
-                file_name,
-                file_size,
-                local_path: None,
-            }
-        }
-        "LOCATION" => {
-            let loc = &msg.raw["location"];
-            let title = loc["title"].as_str().unwrap_or_default().to_string();
-            let address = loc["address"].as_str().unwrap_or_default().to_string();
-            let latitude = loc["latitude"].as_f64().unwrap_or(0.0);
-            let longitude = loc["longitude"].as_f64().unwrap_or(0.0);
-            MessageContent::Location {
-                title,
-                address,
-                latitude,
-                longitude,
-            }
-        }
-        "FLEX" => {
-            let (alt_text, flex_json) = match msg.flex() {
-                Ok(flex_meta) => {
-                    let json_str = match flex_meta.flex_json {
-                        serde_json::Value::String(raw) => raw,
-                        other => serde_json::to_string(&other).unwrap_or_default(),
-                    };
-                    (flex_meta.alt_text, json_str)
-                }
-                Err(_) => {
-                    let meta = msg.content_metadata();
-                    (
-                        meta.get("ALT_TEXT").cloned().unwrap_or_default(),
-                        meta.get("FLEX_JSON").cloned().unwrap_or_default(),
-                    )
-                }
-            };
-            MessageContent::Flex {
-                alt_text,
-                flex_json,
-            }
-        }
-        "CALL" => match msg.call() {
-            Ok(info) => {
-                let is_group = info.is_group_call();
-                let is_video = if is_group {
-                    matches!(info.group_media_type.as_deref(), Some("VIDEO" | "LIVE"))
-                } else {
-                    info.kind.as_deref() == Some("V")
-                };
-                let status = if is_group {
-                    match info.group_event.as_deref() {
-                        Some("S") => "GROUP_STARTED".to_string(),
-                        Some("E") => "GROUP_ENDED".to_string(),
-                        _ => "GROUP".to_string(),
-                    }
-                } else {
-                    info.result
-                        .unwrap_or_else(|| "NORMAL".to_string())
-                        .to_ascii_uppercase()
-                };
-                let duration_ms = info
-                    .duration_ms
-                    .and_then(|d| u64::try_from(d).ok())
-                    .filter(|d| *d > 0);
-                MessageContent::Call {
-                    is_video,
-                    is_group,
-                    status,
-                    duration_ms,
-                }
-            }
-            Err(_) => MessageContent::Call {
-                is_video: false,
-                is_group: false,
-                status: "NORMAL".to_string(),
-                duration_ms: None,
-            },
-        },
-        "CONTACT" => {
-            let (mid, mut display_name) = match msg.shared_contact() {
-                Ok(info) => (info.mid, info.display_name),
-                Err(_) => {
-                    let meta = msg.content_metadata();
-                    (
-                        meta.get("mid").cloned().unwrap_or_default(),
-                        meta.get("displayName").cloned().unwrap_or_default(),
-                    )
-                }
-            };
-            if display_name.trim().is_empty() && !mid.is_empty() {
-                if let Some(cached) = contact_names.read().await.get(&mid) {
-                    display_name = cached.clone();
-                }
-            }
-            MessageContent::Contact { mid, display_name }
-        }
-        "CHATEVENT" => {
-            let names_snapshot = contact_names.read().await.clone();
-            let (loc_key, raw_args) = match msg.chat_event() {
-                Ok(info) => (info.loc_key, info.loc_args),
-                Err(_) => {
-                    let meta = msg.content_metadata();
-                    let args = meta
-                        .get("LOC_ARGS")
-                        .map(|a| a.split('\u{1e}').map(str::to_string).collect())
-                        .unwrap_or_default();
-                    (meta.get("LOC_KEY").cloned(), args)
-                }
-            };
-            let resolved_args: Vec<String> = raw_args
-                .iter()
-                .map(|arg| resolve_chat_event_arg(arg, &names_snapshot))
-                .filter(|s| !s.is_empty())
-                .collect();
-            MessageContent::ChatEvent {
-                summary: format_chat_event_summary(loc_key.as_deref(), &resolved_args),
-            }
-        }
-        other => MessageContent::Unsupported(other.to_string()),
-    };
-
-    ChatMessage {
-        id,
-        chat_mid,
-        sender_mid,
-        sender_name,
-        is_outgoing,
-        content,
-        created_at,
-        is_e2ee,
-    }
-}
-
-fn is_user_mid_token(token: &str) -> bool {
-    let trimmed = token.trim();
-    trimmed.starts_with('u')
-        && trimmed.len() >= 2
-        && !trimmed.chars().any(char::is_whitespace)
-}
-
-fn collect_chatevent_mids(loc_args: &[String], out: &mut Vec<String>) {
-    for arg in loc_args {
-        let trimmed = arg.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.contains(',') {
-            let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-            if !parts.is_empty() && parts.iter().all(|p| is_user_mid_token(p)) {
-                for p in parts {
-                    out.push(p.to_string());
-                }
-                continue;
-            }
-        }
-        if is_user_mid_token(trimmed) {
-            out.push(trimmed.to_string());
-        }
-    }
-}
-
-fn resolve_chat_event_arg(arg: &str, contact_names: &HashMap<String, String>) -> String {
-    let trimmed = arg.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.contains(',') {
-        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-        if !parts.is_empty() && parts.iter().all(|p| is_user_mid_token(p)) {
-            let resolved: Vec<String> = parts
-                .into_iter()
-                .map(|p| {
-                    contact_names
-                        .get(p)
-                        .cloned()
-                        .unwrap_or_else(|| p.to_string())
-                })
-                .collect();
-            return resolved.join(", ");
-        }
-    }
-    if is_user_mid_token(trimmed) {
-        if let Some(name) = contact_names.get(trimmed) {
-            return name.clone();
-        }
-    }
-    trimmed.to_string()
-}
-
-/// Map LINE `CHATEVENT` localization keys (`LOC_KEY`) and resolved arguments into natural Thai.
-fn format_chat_event_summary(loc_key: Option<&str>, resolved_args: &[String]) -> String {
-    let args: Vec<&str> = resolved_args
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    match loc_key.map(str::trim) {
-        Some("C_MI" | "B_MI") => {
-            if args.len() >= 2 {
-                format!("{} เชิญ {} เข้ากลุ่ม", args[0], args[1])
-            } else if args.len() == 1 {
-                format!("{} เข้าร่วมกลุ่ม", args[0])
-            } else {
-                "มีการเชิญสมาชิกเข้ากลุ่ม".to_string()
-            }
-        }
-        Some("C_MJ" | "B_MJ") => {
-            if !args.is_empty() {
-                format!("{} เข้าร่วมกลุ่ม", args[0])
-            } else {
-                "มีสมาชิกเข้าร่วมกลุ่ม".to_string()
-            }
-        }
-        Some("C_ML" | "B_ML") => {
-            if !args.is_empty() {
-                format!("{} ออกจากกลุ่ม", args[0])
-            } else {
-                "มีสมาชิกออกจากกลุ่ม".to_string()
-            }
-        }
-        Some("C_MK" | "B_MK") => {
-            if args.len() >= 2 {
-                format!("{} ลบ {} ออกจากกลุ่ม", args[0], args[1])
-            } else {
-                "มีการลบสมาชิกออกจากกลุ่ม".to_string()
-            }
-        }
-        Some("C_MC" | "B_MC") => {
-            if args.len() >= 2 {
-                format!("{} ยกเลิกคำเชิญ {}", args[0], args[1])
-            } else {
-                "มีการยกเลิกคำเชิญ".to_string()
-            }
-        }
-        Some("C_MR" | "B_MR") => {
-            if args.len() >= 2 {
-                format!("{} เปลี่ยนชื่อกลุ่มเป็น \"{}\"", args[0], args[1])
-            } else {
-                "มีการเปลี่ยนชื่อกลุ่ม".to_string()
-            }
-        }
-        Some("C_GI" | "B_GI") => {
-            if !args.is_empty() {
-                format!("{} เปลี่ยนรูปโปรไฟล์กลุ่ม", args[0])
-            } else {
-                "มีการเปลี่ยนรูปโปรไฟล์กลุ่ม".to_string()
-            }
-        }
-        Some("C_PN") => {
-            if !args.is_empty() {
-                format!("{} ปักหมุดข้อความ", args[0])
-            } else {
-                "มีการปักหมุดข้อความ".to_string()
-            }
-        }
-        Some("C_PD") => {
-            if !args.is_empty() {
-                format!("{} ยกเลิกปักหมุดข้อความ", args[0])
-            } else {
-                "มีการยกเลิกปักหมุดข้อความ".to_string()
-            }
-        }
-        _ => {
-            if !args.is_empty() {
-                format!("เหตุการณ์ในแชท: {}", args.join(", "))
-            } else {
-                format!("เหตุการณ์ในแชท ({})", loc_key.unwrap_or("SYSTEM"))
-            }
-        }
-    }
-}
-
-fn non_empty_trimmed(val: &Value) -> Option<String> {
-    val.as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// Extract `(display_name, picture_path)` across all LINE contact/user response shapes:
-/// - `getContactsV3` (`GetContactV3Response`: `friendDetail.user.overriddenName`, `targetProfileDetail`)
-/// - `getContactsV2` (`ContactEntry`: nested `contact.displayNameOverridden`, `contact.displayName`, `contact.picturePath`)
-/// - `getContacts` / `getContact` (flat `Contact`: `displayNameOverridden`, `displayName`, `picturePath`, `thumbnailUrl`)
-fn extract_contact_info(raw: &Value) -> (Option<String>, Option<String>) {
-    let display_name = non_empty_trimmed(&raw["friendDetail"]["user"]["overriddenName"])
-        .or_else(|| non_empty_trimmed(&raw["contact"]["displayNameOverridden"]))
-        .or_else(|| non_empty_trimmed(&raw["displayNameOverridden"]))
-        .or_else(|| non_empty_trimmed(&raw["targetProfileDetail"]["profileName"]))
-        .or_else(|| non_empty_trimmed(&raw["contact"]["displayName"]))
-        .or_else(|| non_empty_trimmed(&raw["displayName"]))
-        .or_else(|| non_empty_trimmed(&raw["profileName"]));
-
-    let picture_path = non_empty_trimmed(&raw["targetProfileDetail"]["picturePath"])
-        .or_else(|| non_empty_trimmed(&raw["contact"]["picturePath"]))
-        .or_else(|| non_empty_trimmed(&raw["contact"]["thumbnailUrl"]))
-        .or_else(|| non_empty_trimmed(&raw["picturePath"]))
-        .or_else(|| non_empty_trimmed(&raw["thumbnailUrl"]));
-
-    (display_name, picture_path)
-}
-
-/// Build a readable display name for an unnamed LINE multi-user Room (`r...`)
-/// from its `contacts` list or `memberMids` mapped through `contact_names`,
-/// excluding `my_mid`, joining up to 4 names with `", "` and appending ` (+N)` for extra members.
-fn extract_room_display_name(
-    room: &Value,
-    my_mid: Option<&str>,
-    contact_names: &HashMap<String, String>,
-) -> Option<String> {
-    let mut names = Vec::new();
-
-    if let Some(contacts) = room["contacts"].as_list() {
-        for contact in contacts {
-            let cmid = non_empty_trimmed(&contact["mid"])
-                .or_else(|| non_empty_trimmed(&contact["targetUserMid"]));
-            if let (Some(me), Some(mid)) = (my_mid, cmid.as_deref()) {
-                if mid == me {
-                    continue;
-                }
-            }
-            let (name_opt, _) = extract_contact_info(contact);
-            if let Some(name) = name_opt.or_else(|| {
-                cmid.as_deref()
-                    .and_then(|m| contact_names.get(m))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            }) {
-                names.push(name);
-            }
-        }
-    }
-
-    if names.is_empty() {
-        if let Some(member_mids) = room["memberMids"].as_list() {
-            for mid_val in member_mids {
-                let Some(mid) = non_empty_trimmed(mid_val) else {
-                    continue;
-                };
-                if my_mid == Some(mid.as_str()) {
-                    continue;
-                }
-                if let Some(name) = contact_names
-                    .get(&mid)
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    names.push(name.to_string());
-                }
-            }
-        }
-    }
-
-    if names.is_empty() {
-        return None;
-    }
-
-    if names.len() > 4 {
-        let shown = names[..4].join(", ");
-        let remaining = names.len() - 4;
-        Some(format!("{shown} (+{remaining})"))
-    } else {
-        Some(names.join(", "))
-    }
-}
-
-fn parse_chat_type(mid_type: &Value, chat_mid: &str) -> ChatType {
-    if let Some(s) = mid_type.as_str() {
-        return match s.to_ascii_uppercase().as_str() {
-            "GROUP" => ChatType::Group,
-            "ROOM" => ChatType::Room,
-            _ => ChatType::User,
-        };
-    }
-    if let Some(n) = mid_type.as_i64() {
-        return match n {
-            1 => ChatType::Room,
-            2 => ChatType::Group,
-            _ => ChatType::User,
-        };
-    }
-    if chat_mid.starts_with('c') {
-        ChatType::Group
-    } else if chat_mid.starts_with('r') {
-        ChatType::Room
-    } else {
-        ChatType::User
-    }
-}
-
-const MAX_DISCOVERED_STICKER_PACKS: usize = 24;
-
-fn default_version_for_package(package_id: &str) -> &'static str {
-    if matches!(package_id, "1" | "2" | "3" | "4") {
-        "100"
-    } else {
-        "1"
-    }
-}
-
-fn value_to_non_empty_id(val: &Value) -> Option<String> {
-    if let Some(s) = non_empty_trimmed(val) {
-        return Some(s);
-    }
-    val.as_i64().filter(|&n| n > 0).map(|n| n.to_string())
-}
-
-fn value_to_positive_version(val: &Value) -> Option<String> {
-    if let Some(n) = val.as_i64() {
-        return (n > 0).then(|| n.to_string());
-    }
-    if let Some(s) = non_empty_trimmed(val) {
-        if let Ok(parsed) = s.parse::<i64>() {
-            return (parsed > 0).then(|| parsed.to_string());
-        }
-        return Some(s);
-    }
-    None
-}
-
-fn merge_pack_candidates(
-    out: &mut Vec<(String, String, String)>,
-    seen: &mut HashMap<String, usize>,
-    incoming: Vec<(String, String, String)>,
-) {
-    for (pkg_id, title, version) in incoming {
-        if pkg_id.is_empty() {
-            continue;
-        }
-        if let Some(&idx) = seen.get(&pkg_id) {
-            if out[idx].1.is_empty() && !title.is_empty() {
-                out[idx].1 = title;
-            }
-            if out[idx].2.is_empty() && !version.is_empty() {
-                out[idx].2 = version;
-            }
-        } else if out.len() < MAX_DISCOVERED_STICKER_PACKS {
-            let idx = out.len();
-            seen.insert(pkg_id.clone(), idx);
-            out.push((pkg_id, title, version));
-        }
-    }
-}
-
-/// Extract `(package_id, fallback_title, version)` tuples from `ShopService` responses:
-/// - `ProductSummaryList` (`productList` or raw numeric field `"1"`),
-/// - `PurchaseRecordList` (`purchaseRecords` or raw numeric `"1"` with nested `productDetail`/`"1"`).
-fn extract_shop_pack_candidates(val: &Value) -> Vec<(String, String, String)> {
-    let mut lists: Vec<&[Value]> = Vec::new();
-    if let Some(list) = val["productList"].as_list() {
-        lists.push(list);
-    }
-    if let Some(list) = val["purchaseRecords"].as_list() {
-        lists.push(list);
-    }
-    if lists.is_empty() {
-        if let Some(list) = val["1"].as_list() {
-            lists.push(list);
-        } else if let Some(list) = val.as_list() {
-            lists.push(list);
-        }
-    }
-
-    let mut raw_entries: Vec<(String, String, Option<String>)> = Vec::new();
-    for list in lists {
-        for item in list {
-            let prod = if !item["productDetail"].is_null() {
-                &item["productDetail"]
-            } else if value_to_non_empty_id(&item["id"]).is_none()
-                && value_to_non_empty_id(&item["1"]).is_none()
-                && item["1"].as_struct().is_some()
-            {
-                &item["1"]
-            } else {
-                item
-            };
-
-            let Some(pkg_id) =
-                value_to_non_empty_id(&prod["id"]).or_else(|| value_to_non_empty_id(&prod["1"]))
-            else {
-                continue;
-            };
-            let title = non_empty_trimmed(&prod["name"])
-                .or_else(|| non_empty_trimmed(&prod["11"]))
-                .unwrap_or_default();
-            let explicit_version = value_to_positive_version(&prod["latestVersion"])
-                .or_else(|| value_to_positive_version(&prod["21"]))
-                .or_else(|| value_to_positive_version(&prod["version"]))
-                .or_else(|| value_to_positive_version(&prod["23"]));
-
-            raw_entries.push((pkg_id, title, explicit_version));
-        }
-    }
-
-    let mut out: Vec<(String, String, Option<String>)> = Vec::new();
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for (pkg_id, title, ver) in raw_entries {
-        if let Some(&idx) = seen.get(&pkg_id) {
-            if out[idx].1.is_empty() && !title.is_empty() {
-                out[idx].1 = title;
-            }
-            if out[idx].2.is_none() && ver.is_some() {
-                out[idx].2 = ver;
-            }
-        } else if out.len() < MAX_DISCOVERED_STICKER_PACKS {
-            let idx = out.len();
-            seen.insert(pkg_id.clone(), idx);
-            out.push((pkg_id, title, ver));
-        }
-    }
-
-    out.into_iter()
-        .map(|(pkg_id, title, ver)| {
-            let resolved_ver =
-                ver.unwrap_or_else(|| default_version_for_package(&pkg_id).to_string());
-            (pkg_id, title, resolved_ver)
-        })
-        .collect()
-}
-
-/// Parse LINE CDN `productInfo.meta` JSON into a [`StickerPack`].
-fn parse_product_info_meta(
-    json: &str,
-    package_id: &str,
-    fallback_title: &str,
-    version: &str,
-) -> Option<StickerPack> {
-    let root: serde_json::Value = serde_json::from_str(json).ok()?;
-    let stickers_arr = root.get("stickers")?.as_array()?;
-    let mut sticker_ids: Vec<String> = Vec::with_capacity(stickers_arr.len());
-    for entry in stickers_arr {
-        let id_val = entry.get("id")?;
-        let id_str = if let Some(n) = id_val.as_u64() {
-            n.to_string()
-        } else if let Some(n) = id_val.as_i64().filter(|&v| v > 0) {
-            n.to_string()
-        } else if let Some(s) = id_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            s.to_string()
-        } else {
-            continue;
-        };
-        if !id_str.is_empty() {
-            sticker_ids.push(id_str);
-        }
-    }
-    if sticker_ids.is_empty() {
-        return None;
-    }
-
-    let title_from_meta = match root.get("title") {
-        Some(serde_json::Value::Object(map)) => map
-            .get("th")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                map.get("en")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                map.values()
-                    .filter_map(|v| v.as_str())
-                    .map(str::trim)
-                    .find(|s| !s.is_empty())
-            })
-            .map(str::to_string),
-        Some(serde_json::Value::String(s)) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        _ => None,
-    };
-
-    let title = title_from_meta
-        .or_else(|| {
-            let trimmed = fallback_title.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        .unwrap_or_else(|| format!("แพ็กเกจ #{package_id}"));
-
-    let stkopt = match root
-        .get("stickerResourceType")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_uppercase())
-        .as_deref()
-    {
-        Some("ANIMATION_SOUND" | "SOUND_ANIMATION") => Some("AS".to_string()),
-        Some("ANIMATION") => Some("A".to_string()),
-        Some("SOUND") => Some("S".to_string()),
-        Some("POPUP_SOUND") => Some("PS".to_string()),
-        Some("POPUP") => Some("P".to_string()),
-        Some("NAME_TEXT") => Some("T".to_string()),
-        Some("PER_STICKER_TEXT") => Some("CT".to_string()),
-        Some("STATIC") => None,
-        _ => {
-            let has_anim = root
-                .get("hasAnimation")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let has_sound = root
-                .get("hasSound")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            match (has_anim, has_sound) {
-                (true, true) => Some("AS".to_string()),
-                (true, false) => Some("A".to_string()),
-                (false, true) => Some("S".to_string()),
-                (false, false) => None,
-            }
-        }
-    };
-
-    let effective_version = if version.trim().is_empty() {
-        default_version_for_package(package_id).to_string()
-    } else {
-        version.trim().to_string()
-    };
-
-    Some(StickerPack {
-        package_id: package_id.to_string(),
-        title,
-        version: effective_version,
-        stkopt,
-        sticker_ids,
-    })
-}
-
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2107,6 +1823,7 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mapper::{format_chat_event_summary, resolve_chat_event_arg};
 
     #[tokio::test]
     async fn private_file_storage_enforces_0600_on_every_mutation() -> Result<()> {
@@ -2521,5 +2238,207 @@ mod tests {
         // Empty stickers returns None
         let empty_json = r#"{ "title": { "en": "Empty" }, "stickers": [] }"#;
         assert!(parse_product_info_meta(empty_json, "55", "Empty", "1").is_none());
+    }
+
+    #[test]
+    fn parse_read_range_response_handles_named_numeric_list_and_single_objects() {
+        // 1. Standard list<TMessageReadRange> with named fields and multiple entries per reader
+        let named_list = tv!([
+            {
+                "chatId": "c_other",
+                "ranges": {
+                    "u_ignore": [{ "endMessageId": 99999, "endTime": 5000 }]
+                }
+            },
+            {
+                "chatId": "c_rust",
+                "ranges": {
+                    "u_alice": [
+                        { "startMessageId": 100, "endMessageId": 150, "endTime": 1000 },
+                        { "startMessageId": 151, "endMessageId": 250, "endTime": 2000 }
+                    ],
+                    "u_bob": [
+                        { "startMessageId": 100, "endMessageId": 180, "endTime": 1500 }
+                    ]
+                }
+            }
+        ]);
+        let receipts = parse_read_range_response("c_rust", &named_list);
+        assert_eq!(
+            receipts,
+            vec![
+                ReadReceipt {
+                    chat_mid: "c_rust".to_string(),
+                    reader_mid: "u_alice".to_string(),
+                    last_read_message_id: "250".to_string(),
+                    read_at: 2000,
+                },
+                ReadReceipt {
+                    chat_mid: "c_rust".to_string(),
+                    reader_mid: "u_bob".to_string(),
+                    last_read_message_id: "180".to_string(),
+                    read_at: 1500,
+                },
+            ]
+        );
+
+        // 2. Raw Thrift numeric field IDs (`1` = startMessageId, `2` = endMessageId, `4` = endTime)
+        let numeric_list = tv!([
+            {
+                "chatId": "u_mint",
+                "ranges": {
+                    "u_mint": [
+                        { "1": 1000, "2": 2000, "3": 100, "4": 200 },
+                        { "1": 2001, "2": 3500, "3": 201, "4": 450 }
+                    ]
+                }
+            }
+        ]);
+        assert_eq!(
+            parse_read_range_response("u_mint", &numeric_list),
+            vec![ReadReceipt {
+                chat_mid: "u_mint".to_string(),
+                reader_mid: "u_mint".to_string(),
+                last_read_message_id: "3500".to_string(),
+                read_at: 450,
+            }]
+        );
+
+        // 3. Single TMessageReadRange object fallback with string message IDs
+        let single_obj = tv!({
+            "chatId": "u_alice",
+            "ranges": {
+                "u_alice": { "endMessageId": "5001", "endTime": 900 }
+            }
+        });
+        assert_eq!(
+            parse_read_range_response("u_alice", &single_obj),
+            vec![ReadReceipt {
+                chat_mid: "u_alice".to_string(),
+                reader_mid: "u_alice".to_string(),
+                last_read_message_id: "5001".to_string(),
+                read_at: 900,
+            }]
+        );
+    }
+
+    #[test]
+    fn map_line_reaction_maps_predefined_and_ignores_undo_or_all() {
+        use crate::domain::ReactionKind;
+        use line_rs::client::ReactionType;
+
+        assert_eq!(map_line_reaction(Some(ReactionType::Nice)), Some(ReactionKind::Nice));
+        assert_eq!(map_line_reaction(Some(ReactionType::Love)), Some(ReactionKind::Love));
+        assert_eq!(map_line_reaction(Some(ReactionType::Fun)), Some(ReactionKind::Fun));
+        assert_eq!(map_line_reaction(Some(ReactionType::Amazing)), Some(ReactionKind::Amazing));
+        assert_eq!(map_line_reaction(Some(ReactionType::Sad)), Some(ReactionKind::Sad));
+        assert_eq!(map_line_reaction(Some(ReactionType::Omg)), Some(ReactionKind::Omg));
+        assert_eq!(map_line_reaction(Some(ReactionType::Undo)), None);
+        assert_eq!(map_line_reaction(Some(ReactionType::All)), None);
+        assert_eq!(map_line_reaction(None), None);
+    }
+
+    #[test]
+    fn parse_announcements_response_extracts_message_id_and_sorts_newest_first() {
+        let raw = tv!([
+            {
+                "announcementSeq": 10,
+                "creatorMid": "u_alice",
+                "createdTime": 1000,
+                "contents": {
+                    "text": "ประกาศเก่า",
+                    "link": "line://nv/chatMsg?chatId=c_rust&messageId=1111"
+                }
+            },
+            {
+                "announcementSeq": 12,
+                "creatorMid": "u_somchai",
+                "createdTime": 2000,
+                "contents": {
+                    "text": "นัดเจอกันวันเสาร์ 10:00 น.",
+                    "link": "line://nv/chatMsg?chatId=c_rust&messageId=2222&foo=bar"
+                }
+            }
+        ]);
+
+        let parsed = parse_announcements_response("c_rust", &raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].seq, 12);
+        assert_eq!(parsed[0].message_id.as_deref(), Some("2222"));
+        assert_eq!(parsed[0].text, "นัดเจอกันวันเสาร์ 10:00 น.");
+        assert_eq!(parsed[0].creator_mid.as_deref(), Some("u_somchai"));
+        assert_eq!(parsed[1].seq, 10);
+        assert_eq!(parsed[1].message_id.as_deref(), Some("1111"));
+    }
+
+    #[test]
+    fn reconnect_backoff_secs_grows_exponentially_and_caps_at_30s() {
+        assert_eq!(reconnect_backoff_secs(1), 2);
+        assert_eq!(reconnect_backoff_secs(2), 4);
+        assert_eq!(reconnect_backoff_secs(3), 8);
+        assert_eq!(reconnect_backoff_secs(4), 16);
+        assert_eq!(reconnect_backoff_secs(5), 30);
+        assert_eq!(reconnect_backoff_secs(6), 30);
+        assert_eq!(reconnect_backoff_secs(100), 30);
+    }
+
+    #[test]
+    fn chunk_contact_mids_dedups_filters_non_users_and_caps_at_100() {
+        let mut input: Vec<String> = (0..255).map(|i| format!("u{i:04}")).collect();
+        // Inject duplicates, whitespace, empty strings, and group/room MIDs
+        input.push(" u0001 ".to_string());
+        input.push("u0100".to_string());
+        input.push("c_group_1".to_string());
+        input.push("r_room_1".to_string());
+        input.push("   ".to_string());
+        input.push("u".to_string());
+
+        let chunks = chunk_contact_mids(&input, 100);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 100);
+        assert_eq!(chunks[1].len(), 100);
+        assert_eq!(chunks[2].len(), 55);
+        assert!(chunks.iter().all(|c| c.len() <= 100));
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total, 255);
+        assert_eq!(chunks[0][0], "u0000");
+        assert_eq!(chunks[2][54], "u0254");
+    }
+
+    #[test]
+    fn extract_contact_flags_handles_v2_v3_nested_bool_and_timestamp_shapes() {
+        let v2_entry = tv!({
+            "contact": {
+                "displayName": "Alice",
+                "notificationDisabled": true,
+                "favoriteTime": 1_700_000_000_000_i64
+            }
+        });
+        assert_eq!(extract_contact_flags(&v2_entry), (true, true));
+
+        let v3_entry = tv!({
+            "notificationSettingEntry": {
+                "notificationSetting": {
+                    "mute": true
+                }
+            },
+            "favoriteTimestamp": 0
+        });
+        assert_eq!(extract_contact_flags(&v3_entry), (true, false));
+
+        let settings_and_bool = tv!({
+            "settings": {
+                "NOTIFICATION_DISABLE": "true"
+            },
+            "favorite": true
+        });
+        assert_eq!(extract_contact_flags(&settings_and_bool), (true, true));
+
+        let defaults = tv!({
+            "displayName": "Bob",
+            "notificationDisabled": false,
+            "favoriteTime": 0
+        });
+        assert_eq!(extract_contact_flags(&defaults), (false, false));
     }
 }

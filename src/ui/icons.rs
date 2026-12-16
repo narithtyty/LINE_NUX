@@ -50,6 +50,10 @@ pub enum IconKind {
     Check,
     CheckDouble,
     Bell,
+    BellOff,
+    Megaphone,
+    Reply,
+    Undo,
 }
 
 fn norm(rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -484,6 +488,71 @@ pub fn paint_icon(
             let clapper = arc_points(p(0.50, 0.72), s * 0.10, s * 0.10, 0.0, PI, 8);
             painter.add(Shape::line(clapper, stroke));
         }
+
+        IconKind::BellOff => {
+            let mut dome = vec![p(0.22, 0.68), p(0.26, 0.44)];
+            dome.extend(arc_points(p(0.50, 0.44), s * 0.24, s * 0.26, PI, TAU, 12));
+            dome.push(p(0.78, 0.68));
+            painter.add(Shape::line(dome, stroke));
+            painter.line_segment([p(0.16, 0.68), p(0.84, 0.68)], stroke);
+            let clapper = arc_points(p(0.50, 0.72), s * 0.10, s * 0.10, 0.0, PI, 8);
+            painter.add(Shape::line(clapper, stroke));
+            painter.line_segment([p(0.16, 0.16), p(0.84, 0.84)], stroke);
+        }
+
+        IconKind::Megaphone => {
+            let body = vec![
+                p(0.16, 0.40),
+                p(0.42, 0.40),
+                p(0.76, 0.20),
+                p(0.76, 0.72),
+                p(0.42, 0.56),
+                p(0.16, 0.56),
+            ];
+            painter.add(Shape::closed_line(body, stroke));
+            painter.add(Shape::line(
+                vec![p(0.26, 0.56), p(0.34, 0.82), p(0.46, 0.78), p(0.40, 0.56)],
+                stroke,
+            ));
+            let wave = arc_points(p(0.78, 0.46), s * 0.10, s * 0.14, -PI * 0.35, PI * 0.35, 6);
+            painter.add(Shape::line(wave, stroke));
+        }
+
+        IconKind::Reply => {
+            // Arrowhead pointing left at upper-left
+            painter.add(Shape::line(
+                vec![p(0.42, 0.24), p(0.18, 0.44), p(0.42, 0.64)],
+                stroke,
+            ));
+            // Curved stem sweeping right and down
+            let mut stem = vec![p(0.20, 0.44), p(0.56, 0.44)];
+            stem.extend(arc_points(
+                p(0.56, 0.72),
+                s * 0.28,
+                s * 0.28,
+                -PI * 0.5,
+                0.0,
+                10,
+            ));
+            painter.add(Shape::line(stem, stroke));
+        }
+
+        IconKind::Undo => {
+            // Counter-clockwise arc with arrowhead at upper-left
+            painter.add(Shape::line(
+                vec![p(0.22, 0.24), p(0.22, 0.46), p(0.44, 0.46)],
+                stroke,
+            ));
+            let arc = arc_points(
+                p(0.54, 0.56),
+                s * 0.28,
+                s * 0.28,
+                -PI * 0.85,
+                PI * 0.45,
+                14,
+            );
+            painter.add(Shape::line(arc, stroke));
+        }
     }
 }
 
@@ -583,6 +652,9 @@ pub fn circle_icon_button(
 /// monogram badge when no local image is cached.
 pub fn render_avatar(ui: &mut Ui, path: Option<&Path>, mid: &str, name: &str, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if !crate::ui::is_rect_near_viewport(rect, ui.clip_rect(), 160.0) {
+        return;
+    }
     if let Some(p) = path.filter(|p| p.exists()) {
         let radius = (size * 0.5).round().clamp(1.0, 255.0) as u8;
         Image::new(file_uri(p))

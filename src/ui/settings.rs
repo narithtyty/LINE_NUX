@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::config::AppPaths;
-use crate::domain::UiCommand;
+use crate::domain::{
+    DesktopNotificationConfig, NotificationSoundConfig, NotificationSoundPreset, UiCommand,
+};
 use crate::ui::icons::{self, IconKind};
 use crate::ui::theme::{AccentPreset, ChatDensity, FontScale, LinePalette, ThemeMode};
 use crate::ui::ToastKind;
@@ -86,6 +88,12 @@ pub struct UiSettings {
     pub animations_enabled: bool,
     pub hide_empty_chats: bool,
     pub in_app_toasts: bool,
+    pub notification_sound_enabled: bool,
+    pub notification_sound_preset: NotificationSoundPreset,
+    pub notification_sound_volume: f32,
+    pub mute_active_chat_sound: bool,
+    pub desktop_notifications_enabled: bool,
+    pub hide_notification_preview: bool,
 }
 
 impl Default for UiSettings {
@@ -101,6 +109,12 @@ impl Default for UiSettings {
             animations_enabled: true,
             hide_empty_chats: true,
             in_app_toasts: true,
+            notification_sound_enabled: true,
+            notification_sound_preset: NotificationSoundPreset::LineChime,
+            notification_sound_volume: 0.8,
+            mute_active_chat_sound: false,
+            desktop_notifications_enabled: true,
+            hide_notification_preview: false,
         }
     }
 }
@@ -124,7 +138,35 @@ impl UiSettings {
                 .sidebar_width
                 .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         }
+        if !self.notification_sound_volume.is_finite() {
+            self.notification_sound_volume = 0.8;
+        } else {
+            self.notification_sound_volume = self.notification_sound_volume.clamp(0.0, 1.0);
+        }
         self
+    }
+
+    /// Build the runtime notification sound configuration for the backend worker.
+    pub fn notification_sound_config(&self) -> NotificationSoundConfig {
+        NotificationSoundConfig {
+            enabled: self.notification_sound_enabled,
+            preset: self.notification_sound_preset,
+            volume: if self.notification_sound_volume.is_finite() {
+                self.notification_sound_volume.clamp(0.0, 1.0)
+            } else {
+                0.8
+            },
+            mute_active_chat: self.mute_active_chat_sound,
+        }
+    }
+
+    /// Build the runtime Linux OS desktop notification configuration for the backend worker.
+    pub fn desktop_notification_config(&self) -> DesktopNotificationConfig {
+        DesktopNotificationConfig {
+            enabled: self.desktop_notifications_enabled,
+            hide_preview: self.hide_notification_preview,
+            mute_active_chat: self.mute_active_chat_sound,
+        }
     }
 
     /// Load settings from `<config_dir>/ui_settings.json`, falling back to defaults on missing
@@ -544,7 +586,9 @@ pub fn render_settings_modal(
                                                 render_chats_tab(ui, settings, palette);
                                             }
                                             SettingsTab::Notifications => {
-                                                render_notifications_tab(ui, settings, palette);
+                                                render_notifications_tab(
+                                                    ui, settings, palette, on_cmd,
+                                                );
                                             }
                                             SettingsTab::Shortcuts => {
                                                 render_shortcuts_tab(ui, palette);
@@ -924,7 +968,119 @@ fn render_chats_tab(ui: &mut Ui, settings: &mut UiSettings, palette: &LinePalett
     });
 }
 
-fn render_notifications_tab(ui: &mut Ui, settings: &mut UiSettings, palette: &LinePalette) {
+fn render_notifications_tab(
+    ui: &mut Ui,
+    settings: &mut UiSettings,
+    palette: &LinePalette,
+    on_cmd: &mut dyn FnMut(UiCommand),
+) {
+    section_heading(ui, "เสียงแจ้งเตือนข้อความเข้า", palette);
+    ui.checkbox(
+        &mut settings.notification_sound_enabled,
+        "เปิดเสียงแจ้งเตือนเมื่อมีข้อความ LINE เข้า",
+    );
+    ui.add_space(8.0);
+
+    ui.add_enabled_ui(settings.notification_sound_enabled, |ui| {
+        ui.label(
+            RichText::new("รูปแบบเสียง")
+                .small()
+                .color(palette.muted_text),
+        );
+        ui.add_space(4.0);
+        let preset_opts = [
+            (
+                NotificationSoundPreset::LineChime,
+                NotificationSoundPreset::LineChime.label(),
+            ),
+            (
+                NotificationSoundPreset::SoftPop,
+                NotificationSoundPreset::SoftPop.label(),
+            ),
+            (
+                NotificationSoundPreset::ClassicBell,
+                NotificationSoundPreset::ClassicBell.label(),
+            ),
+            (
+                NotificationSoundPreset::System,
+                NotificationSoundPreset::System.label(),
+            ),
+        ];
+        render_segmented(
+            ui,
+            &mut settings.notification_sound_preset,
+            &preset_opts,
+            palette,
+        );
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("ระดับเสียงแจ้งเตือน")
+                .small()
+                .color(palette.muted_text),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut vol_pct =
+                (settings.notification_sound_volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+            if ui
+                .add(Slider::new(&mut vol_pct, 0..=100).suffix("%"))
+                .changed()
+            {
+                settings.notification_sound_volume = vol_pct as f32 / 100.0;
+            }
+            if ui
+                .add(
+                    Button::new(RichText::new("ทดสอบเสียง").color(palette.primary_text))
+                        .fill(palette.surface_subtle)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                on_cmd(UiCommand::PlayTestNotificationSound {
+                    preset: settings.notification_sound_preset,
+                    volume: settings.notification_sound_volume,
+                });
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut settings.mute_active_chat_sound,
+            "ปิดเสียงสำหรับห้องแชทที่กำลังเปิดดูอยู่",
+        );
+    });
+
+    ui.add_space(16.0);
+    section_heading(ui, "การแจ้งเตือนเดสก์ท็อป (Linux)", palette);
+    ui.checkbox(
+        &mut settings.desktop_notifications_enabled,
+        "แสดงการแจ้งเตือนบนเดสก์ท็อปเมื่อมีข้อความเข้า",
+    );
+    ui.add_space(6.0);
+    ui.add_enabled_ui(settings.desktop_notifications_enabled, |ui| {
+        ui.checkbox(
+            &mut settings.hide_notification_preview,
+            "ซ่อนเนื้อหาข้อความในการแจ้งเตือนเดสก์ท็อป (แสดงเฉพาะ \"มีข้อความใหม่\")",
+        );
+        ui.add_space(8.0);
+        if ui
+            .add(
+                Button::new(
+                    RichText::new("ทดสอบแจ้งเตือนเดสก์ท็อป").color(palette.primary_text),
+                )
+                .fill(palette.surface_subtle)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(CornerRadius::same(8)),
+            )
+            .clicked()
+        {
+            on_cmd(UiCommand::PlayTestDesktopNotification);
+        }
+    });
+
+    ui.add_space(16.0);
     section_heading(ui, "การแจ้งเตือนภายในแอป", palette);
     ui.checkbox(
         &mut settings.in_app_toasts,
@@ -1246,6 +1402,12 @@ mod tests {
             animations_enabled: false,
             hide_empty_chats: false,
             in_app_toasts: false,
+            notification_sound_enabled: false,
+            notification_sound_preset: NotificationSoundPreset::ClassicBell,
+            notification_sound_volume: 1.75,
+            mute_active_chat_sound: true,
+            desktop_notifications_enabled: false,
+            hide_notification_preview: true,
         };
         cfg.save(tmp.path())?;
 
@@ -1260,20 +1422,37 @@ mod tests {
         assert!(!loaded.animations_enabled);
         assert!(!loaded.hide_empty_chats);
         assert!(!loaded.in_app_toasts);
+        assert!(!loaded.notification_sound_enabled);
+        assert_eq!(
+            loaded.notification_sound_preset,
+            NotificationSoundPreset::ClassicBell
+        );
+        assert_eq!(loaded.notification_sound_volume, 1.0);
+        assert!(loaded.mute_active_chat_sound);
+
+        let sound_cfg = loaded.notification_sound_config();
+        assert!(!sound_cfg.enabled);
+        assert_eq!(sound_cfg.preset, NotificationSoundPreset::ClassicBell);
+        assert_eq!(sound_cfg.volume, 1.0);
+        assert!(sound_cfg.mute_active_chat);
 
         let too_small = UiSettings {
             sidebar_width: 40.0,
+            notification_sound_volume: -0.5,
             ..Default::default()
         }
         .sanitized();
         assert_eq!(too_small.sidebar_width, MIN_SIDEBAR_WIDTH);
+        assert_eq!(too_small.notification_sound_volume, 0.0);
 
         let nan_width = UiSettings {
             sidebar_width: f32::NAN,
+            notification_sound_volume: f32::NAN,
             ..Default::default()
         }
         .sanitized();
         assert_eq!(nan_width.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+        assert_eq!(nan_width.notification_sound_volume, 0.8);
 
         // Missing directory/file returns default cleanly
         let missing = UiSettings::load(&tmp.path().join("nonexistent"));
@@ -1474,6 +1653,23 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_desktop_notification_fields() -> Result<()> {
+        let legacy_json = r#"{
+            "theme_mode": "Dark",
+            "sidebar_width": 340.0,
+            "notification_sound_enabled": true
+        }"#;
+        let parsed: UiSettings = serde_json::from_str(legacy_json)?;
+        assert!(parsed.desktop_notifications_enabled);
+        assert!(!parsed.hide_notification_preview);
+        let cfg = parsed.desktop_notification_config();
+        assert!(cfg.enabled);
+        assert!(!cfg.hide_preview);
+        assert!(!cfg.mute_active_chat);
         Ok(())
     }
 }

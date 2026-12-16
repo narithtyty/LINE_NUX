@@ -1,18 +1,33 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use tokio::sync::mpsc;
-use tracing::warn;
+use tokio::sync::{mpsc, Semaphore};
+use tracing::{debug, warn};
 
 use crate::config::AppPaths;
 use crate::domain::{
-    AuthState, BackendEvent, ChatMessage, ChatSummary, MediaKind, MessageContent, UiCommand,
+    AuthState, BackendEvent, ChatMessage, ChatSummary, ChatType, DesktopNotificationConfig,
+    MediaKind, MessageContent, NotificationSoundConfig, UiCommand,
 };
+use crate::media::notify::{send_desktop_notification, DesktopNotifier};
+use crate::media::sound::NotificationSoundPlayer;
 use crate::media::MediaCacheManager;
-use crate::protocol::LineBackend;
+use crate::protocol::{LineBackend, ProtocolEvent};
 use crate::storage::SqliteStore;
 
 const OPEN_TABS_META_KEY: &str = "open_tabs_v1";
+
+/// Number of newest messages in an opened chat whose images/stickers/video previews
+/// are eagerly prefetched over the network; older messages load lazily on viewport scroll.
+pub const LAZY_TAIL_PREFETCH_COUNT: usize = 8;
+
+/// Return the trailing slice of up to `limit` newest messages eligible for eager network prefetch.
+pub fn select_tail_for_prefetch(messages: &[ChatMessage], limit: usize) -> &[ChatMessage] {
+    let start = messages.len().saturating_sub(limit);
+    &messages[start..]
+}
 
 /// Thread-safe handle held by the `egui` UI thread to dispatch commands to the Tokio backend
 /// and drain resulting events on repaint.
@@ -44,12 +59,43 @@ struct WorkerCtx {
     backend: Arc<dyn LineBackend>,
     store: Arc<StdMutex<SqliteStore>>,
     media: MediaCacheManager,
+    sound_player: Arc<NotificationSoundPlayer>,
+    sound_config: Arc<StdMutex<NotificationSoundConfig>>,
+    desktop_notifier: Arc<DesktopNotifier>,
+    desktop_notify_config: Arc<StdMutex<DesktopNotificationConfig>>,
+    window_focused: Arc<AtomicBool>,
+    my_mid: Arc<StdMutex<Option<String>>>,
+    avatar_download_sem: Arc<Semaphore>,
+    media_download_sem: Arc<Semaphore>,
+    refresh_in_flight: Arc<AtomicBool>,
     evt_tx: std::sync::mpsc::Sender<BackendEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
-    incoming_tx: mpsc::UnboundedSender<ChatMessage>,
+    incoming_tx: mpsc::UnboundedSender<ProtocolEvent>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl WorkerCtx {
+    fn set_my_mid(&self, mid: Option<String>) {
+        let mut guard = match self.my_mid.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = mid;
+    }
+
+    fn my_mid(&self) -> Option<String> {
+        let guard = match self.my_mid.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
     fn emit(&self, event: BackendEvent) {
         if self.evt_tx.send(event).is_ok() {
             (self.repaint)();
@@ -104,42 +150,122 @@ impl WorkerCtx {
         });
     }
 
-    async fn refresh_chats(&self) {
-        // 1. Emit cached SQLite chats immediately for instant UI responsiveness.
-        self.emit_cached_chats().await;
-
-        // 2. Fetch fresh chats from the LINE backend and upsert into SQLite.
-        match self.backend.fetch_chats().await {
-            Ok(fresh_chats) => {
-                let to_persist = fresh_chats.clone();
-                if let Err(err) = self
-                    .with_store(move |s| s.upsert_chats(&to_persist))
-                    .await
-                {
-                    self.emit(BackendEvent::ErrorToast(format!(
-                        "Failed to save chats locally: {err}"
-                    )));
-                    return;
-                }
-
-                match self.with_store(|s| s.list_chats()).await {
-                    Ok(updated) => {
-                        self.spawn_avatar_downloads(&updated);
-                        self.emit(BackendEvent::ChatsLoaded(updated));
-                    }
-                    Err(err) => {
-                        self.emit(BackendEvent::ErrorToast(format!(
-                            "Failed to read updated chats: {err}"
-                        )));
-                    }
-                }
-            }
-            Err(err) => {
-                self.emit(BackendEvent::ErrorToast(format!(
-                    "Failed to refresh chats: {err}"
-                )));
-            }
+    fn spawn_mark_chat_read(&self, chat_mid: String, last_message_id: String) {
+        if chat_mid.trim().is_empty() || last_message_id.trim().is_empty() {
+            return;
         }
+        let backend = Arc::clone(&self.backend);
+        tokio::spawn(async move {
+            if let Err(err) = backend.mark_chat_read(&chat_mid, &last_message_id).await {
+                debug!("mark_chat_read({chat_mid}, {last_message_id}) failed: {err}");
+            }
+        });
+    }
+
+    fn spawn_fetch_read_range(&self, chat_mid: String) {
+        if chat_mid.trim().is_empty() {
+            return;
+        }
+        let worker = self.clone();
+        tokio::spawn(async move {
+            match worker.backend.fetch_read_range(&chat_mid).await {
+                Ok(receipts) => {
+                    if !receipts.is_empty() {
+                        let to_save = receipts.clone();
+                        if let Err(err) = worker
+                            .with_store(move |s| s.upsert_read_receipts(&to_save))
+                            .await
+                        {
+                            warn!("Failed to persist read receipts for {chat_mid}: {err}");
+                        }
+                    }
+                    let mid_for_list = chat_mid.clone();
+                    match worker
+                        .with_store(move |s| s.list_read_receipts(&mid_for_list))
+                        .await
+                    {
+                        Ok(all_receipts) => {
+                            worker.emit(BackendEvent::ReadReceiptsUpdated {
+                                chat_mid,
+                                receipts: all_receipts,
+                            });
+                        }
+                        Err(err) => {
+                            warn!("Failed to list persisted read receipts for {chat_mid}: {err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    debug!("fetch_read_range({chat_mid}) failed: {err}");
+                }
+            }
+        });
+    }
+
+    fn spawn_fetch_announcements(&self, chat_mid: String) {
+        if chat_mid.trim().is_empty() {
+            return;
+        }
+        let worker = self.clone();
+        tokio::spawn(async move {
+            match worker.backend.fetch_announcements(&chat_mid).await {
+                Ok(announcements) => {
+                    worker.emit(BackendEvent::AnnouncementsLoaded {
+                        chat_mid,
+                        announcements,
+                    });
+                }
+                Err(err) => {
+                    debug!("fetch_announcements({chat_mid}) failed: {err}");
+                }
+            }
+        });
+    }
+
+    fn spawn_refresh_chats(&self) {
+        if self
+            .refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            debug!("Skipping overlapping chat list refresh (already in flight)");
+            return;
+        }
+        let worker = self.clone();
+        tokio::spawn(async move {
+            let _guard = ResetFlagGuard(Arc::clone(&worker.refresh_in_flight));
+            match worker.backend.fetch_chats().await {
+                Ok(fresh_chats) => {
+                    let to_persist = fresh_chats.clone();
+                    if let Err(err) = worker
+                        .with_store(move |s| s.upsert_chats(&to_persist))
+                        .await
+                    {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "Failed to save chats locally: {err}"
+                        )));
+                        return;
+                    }
+
+                    match worker.with_store(|s| s.list_chats()).await {
+                        Ok(updated) => {
+                            worker.spawn_avatar_downloads(&updated);
+                            worker.emit(BackendEvent::ChatsLoaded(updated));
+                        }
+                        Err(err) => {
+                            worker.emit(BackendEvent::ErrorToast(format!(
+                                "Failed to read updated chats: {err}"
+                            )));
+                        }
+                    }
+                }
+                Err(err) => {
+                    worker.emit(BackendEvent::ErrorToast(format!(
+                        "Failed to refresh chats: {err}"
+                    )));
+                }
+            }
+        });
     }
 
     fn spawn_avatar_downloads(&self, chats: &[ChatSummary]) {
@@ -158,6 +284,9 @@ impl WorkerCtx {
             let chat_mid = chat.chat_mid.clone();
             tokio::spawn(async move {
                 let _guard = ClaimGuard::new(ctx.media.clone(), key.clone());
+                let Ok(_permit) = ctx.avatar_download_sem.acquire().await else {
+                    return;
+                };
                 match ctx.media.ensure_avatar(&chat_mid, &url).await {
                     Ok(local_path) => {
                         let mid_clone = chat_mid.clone();
@@ -176,6 +305,116 @@ impl WorkerCtx {
                 }
             });
         }
+    }
+
+    fn hydrate_cached_media_paths_from_disk(&self, messages: &[ChatMessage]) {
+        let mut img_updates: Vec<(String, String, std::path::PathBuf)> = Vec::new();
+        let mut vprev_updates: Vec<(String, String, std::path::PathBuf)> = Vec::new();
+        let mut sticker_updates: Vec<(String, String, std::path::PathBuf)> = Vec::new();
+
+        for msg in messages {
+            match &msg.content {
+                MessageContent::Image {
+                    message_id,
+                    local_path: None,
+                } => {
+                    let media_id = if message_id.is_empty() {
+                        msg.id.as_str()
+                    } else {
+                        message_id.as_str()
+                    };
+                    if !media_id.is_empty() {
+                        if let Some(path) = self.media.existing_image_path(media_id) {
+                            img_updates.push((
+                                msg.id.clone(),
+                                format!("img:{media_id}"),
+                                path,
+                            ));
+                        }
+                    }
+                }
+                MessageContent::Video {
+                    message_id,
+                    preview_local_path: None,
+                    ..
+                } => {
+                    let media_id = if message_id.is_empty() {
+                        msg.id.as_str()
+                    } else {
+                        message_id.as_str()
+                    };
+                    if !media_id.is_empty() {
+                        if let Some(path) = self.media.existing_video_preview_path(media_id) {
+                            vprev_updates.push((
+                                msg.id.clone(),
+                                format!("vprev:{media_id}"),
+                                path,
+                            ));
+                        }
+                    }
+                }
+                MessageContent::Sticker {
+                    sticker_id,
+                    local_path: None,
+                    ..
+                } if !sticker_id.is_empty() => {
+                    if let Some(path) = self.media.existing_sticker_path(sticker_id) {
+                        sticker_updates.push((
+                            msg.id.clone(),
+                            format!("sticker:{sticker_id}"),
+                            path,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if img_updates.is_empty() && vprev_updates.is_empty() && sticker_updates.is_empty() {
+            return;
+        }
+
+        let worker = self.clone();
+        tokio::spawn(async move {
+            let db_imgs: Vec<(String, std::path::PathBuf)> = img_updates
+                .iter()
+                .map(|(id, _, p)| (id.clone(), p.clone()))
+                .collect();
+            let db_vprevs: Vec<(String, std::path::PathBuf)> = vprev_updates
+                .iter()
+                .map(|(id, _, p)| (id.clone(), p.clone()))
+                .collect();
+            let db_stickers: Vec<(String, std::path::PathBuf)> = sticker_updates
+                .iter()
+                .map(|(id, _, p)| (id.clone(), p.clone()))
+                .collect();
+
+            if let Err(err) = worker
+                .with_store(move |s| {
+                    for (id, p) in &db_imgs {
+                        s.update_media_local_path(id, p)?;
+                    }
+                    for (id, p) in &db_vprevs {
+                        s.update_video_preview_path(id, p)?;
+                    }
+                    for (id, p) in &db_stickers {
+                        s.update_media_local_path(id, p)?;
+                    }
+                    Ok(())
+                })
+                .await
+            {
+                warn!("Failed to hydrate disk-cached media paths in SQLite: {err}");
+            }
+
+            for (_, key, local_path) in img_updates
+                .into_iter()
+                .chain(vprev_updates)
+                .chain(sticker_updates)
+            {
+                worker.emit(BackendEvent::MediaReady { key, local_path });
+            }
+        });
     }
 
     fn spawn_media_downloads_for_messages(&self, messages: &[ChatMessage]) {
@@ -209,6 +448,9 @@ impl WorkerCtx {
                     let path_res = if let Some(existing) = ctx.media.existing_image_path(&msg_id) {
                         Ok(existing)
                     } else {
+                        let Ok(_permit) = ctx.media_download_sem.acquire().await else {
+                            return;
+                        };
                         match ctx.backend.download_image(&msg_id).await {
                             Ok(bytes) => ctx.media.save_image_bytes(&msg_id, &bytes).await,
                             Err(err) => Err(err),
@@ -250,7 +492,16 @@ impl WorkerCtx {
                 let db_msg_id = msg.id.clone();
                 tokio::spawn(async move {
                     let _guard = ClaimGuard::new(ctx.media.clone(), key.clone());
-                    match ctx.media.ensure_sticker(&sticker_id_owned).await {
+                    let path_res =
+                        if let Some(existing) = ctx.media.existing_sticker_path(&sticker_id_owned) {
+                            Ok(existing)
+                        } else {
+                            let Ok(_permit) = ctx.media_download_sem.acquire().await else {
+                                return;
+                            };
+                            ctx.media.ensure_sticker(&sticker_id_owned).await
+                        };
+                    match path_res {
                         Ok(local_path) => {
                             let id_clone = db_msg_id.clone();
                             let path_clone = local_path.clone();
@@ -293,6 +544,9 @@ impl WorkerCtx {
                         if let Some(existing) = ctx.media.existing_video_preview_path(&msg_id) {
                             Ok(existing)
                         } else {
+                            let Ok(_permit) = ctx.media_download_sem.acquire().await else {
+                                return;
+                            };
                             match ctx.backend.download_media(&msg_id, true).await {
                                 Ok(bytes) => ctx.media.save_video_preview(&msg_id, &bytes).await,
                                 Err(err) => Err(err),
@@ -343,6 +597,14 @@ impl Drop for ClaimGuard {
     }
 }
 
+struct ResetFlagGuard(Arc<AtomicBool>);
+
+impl Drop for ResetFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Spawn the async backend worker loop on `rt` and return a [`BridgeHandle`] for the UI thread.
 pub fn spawn_backend(
     rt: &tokio::runtime::Handle,
@@ -352,16 +614,31 @@ pub fn spawn_backend(
 ) -> Result<BridgeHandle> {
     paths.ensure_dirs()?;
     let store = SqliteStore::open(&paths.db_path)?;
+    let cache_dir = paths.cache_dir.clone();
     let media = MediaCacheManager::new(paths)?;
+    let sound_player = Arc::new(NotificationSoundPlayer::new(cache_dir));
+    let sound_config = Arc::new(StdMutex::new(NotificationSoundConfig::default()));
+    let desktop_notifier = Arc::new(DesktopNotifier::new());
+    let desktop_notify_config = Arc::new(StdMutex::new(DesktopNotificationConfig::default()));
+    let window_focused = Arc::new(AtomicBool::new(true));
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
     let (evt_tx, evt_rx) = std::sync::mpsc::channel::<BackendEvent>();
-    let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel::<ChatMessage>();
+    let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel::<ProtocolEvent>();
 
     let ctx = WorkerCtx {
         backend,
         store: Arc::new(StdMutex::new(store)),
         media,
+        sound_player,
+        sound_config,
+        desktop_notifier,
+        desktop_notify_config,
+        window_focused,
+        my_mid: Arc::new(StdMutex::new(None)),
+        avatar_download_sem: Arc::new(Semaphore::new(6)),
+        media_download_sem: Arc::new(Semaphore::new(4)),
+        refresh_in_flight: Arc::new(AtomicBool::new(false)),
         evt_tx,
         repaint,
         incoming_tx,
@@ -378,11 +655,11 @@ pub fn spawn_backend(
                     };
                     handle_command(&ctx, &mut active_chat_mid, cmd).await;
                 }
-                maybe_msg = incoming_rx.recv() => {
-                    let Some(msg) = maybe_msg else {
+                maybe_ev = incoming_rx.recv() => {
+                    let Some(ev) = maybe_ev else {
                         continue;
                     };
-                    handle_incoming_message(&ctx, active_chat_mid.as_deref(), msg).await;
+                    handle_protocol_event(&ctx, active_chat_mid.as_deref(), ev).await;
                 }
             }
         }
@@ -403,6 +680,7 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
 
             match ctx.backend.restore_session().await {
                 Ok(Some(profile)) => {
+                    ctx.set_my_mid(Some(profile.my_mid.clone()));
                     ctx.emit(BackendEvent::AuthStateChanged(AuthState::LoggedIn {
                         my_mid: profile.my_mid,
                         display_name: profile.display_name,
@@ -414,7 +692,8 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
                             "Failed to start real-time listener: {err}"
                         )));
                     }
-                    ctx.refresh_chats().await;
+                    ctx.emit_cached_chats().await;
+                    ctx.spawn_refresh_chats();
                 }
                 Ok(None) => {
                     ctx.emit(BackendEvent::AuthStateChanged(AuthState::LoggedOut));
@@ -461,6 +740,7 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
 
                 match worker.backend.login_with_qr(on_qr, on_pin).await {
                     Ok(profile) => {
+                        worker.set_my_mid(Some(profile.my_mid.clone()));
                         worker.emit(BackendEvent::AuthStateChanged(AuthState::LoggedIn {
                             my_mid: profile.my_mid,
                             display_name: profile.display_name,
@@ -476,7 +756,8 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
                                 "Failed to start real-time listener: {err}"
                             )));
                         }
-                        worker.refresh_chats().await;
+                        worker.emit_cached_chats().await;
+                        worker.spawn_refresh_chats();
                     }
                     Err(err) => {
                         let msg = err.to_string();
@@ -488,7 +769,8 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
         }
 
         UiCommand::RefreshChats => {
-            ctx.refresh_chats().await;
+            ctx.emit_cached_chats().await;
+            ctx.spawn_refresh_chats();
         }
 
         UiCommand::SelectChat { chat_mid } => {
@@ -500,13 +782,33 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
             }
             ctx.emit_cached_chats().await;
 
+            // Emit cached read receipts immediately if present.
+            let mid_for_receipts = chat_mid.clone();
+            match ctx
+                .with_store(move |s| s.list_read_receipts(&mid_for_receipts))
+                .await
+            {
+                Ok(receipts) if !receipts.is_empty() => {
+                    ctx.emit(BackendEvent::ReadReceiptsUpdated {
+                        chat_mid: chat_mid.clone(),
+                        receipts,
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!("Failed to read cached read receipts for {chat_mid}: {err}");
+                }
+            }
+
             // Emit cached messages immediately.
             let mid_for_cache = chat_mid.clone();
+            let mut cached_newest_id: Option<String> = None;
             match ctx
                 .with_store(move |s| s.list_messages_paged(&mid_for_cache, None, 50))
                 .await
             {
                 Ok(cached) => {
+                    cached_newest_id = cached.last().map(|m| m.id.clone());
                     ctx.emit(BackendEvent::MessagesLoaded {
                         chat_mid: chat_mid.clone(),
                         messages: cached,
@@ -518,47 +820,65 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
                 }
             }
 
-            // Fetch fresh messages from backend, persist, emit, and hydrate media.
-            match ctx.backend.fetch_recent_messages(&chat_mid, 50).await {
-                Ok(fresh) => {
-                    let to_upsert = fresh.clone();
-                    if let Err(err) = ctx
-                        .with_store(move |s| s.upsert_messages(&to_upsert))
-                        .await
-                    {
-                        ctx.emit(BackendEvent::ErrorToast(format!(
-                            "Failed to cache messages locally: {err}"
-                        )));
-                        return;
-                    }
-
-                    let mid_for_reload = chat_mid.clone();
-                    match ctx
-                        .with_store(move |s| s.list_messages_paged(&mid_for_reload, None, 50))
-                        .await
-                    {
-                        Ok(updated) => {
-                            ctx.spawn_media_downloads_for_messages(&updated);
-                            ctx.emit(BackendEvent::MessagesLoaded {
-                                chat_mid,
-                                messages: updated,
-                                prepend: false,
-                            });
-                            ctx.emit_cached_chats().await;
-                        }
-                        Err(err) => {
-                            ctx.emit(BackendEvent::ErrorToast(format!(
-                                "Failed to reload cached messages: {err}"
+            // Fetch fresh messages from backend asynchronously so slow RPCs never block other UiCommands.
+            let worker = ctx.clone();
+            let mid_for_fetch = chat_mid.clone();
+            tokio::spawn(async move {
+                let mut newest_msg_id = cached_newest_id;
+                match worker.backend.fetch_recent_messages(&mid_for_fetch, 50).await {
+                    Ok(fresh) => {
+                        let to_upsert = fresh.clone();
+                        if let Err(err) = worker
+                            .with_store(move |s| s.upsert_messages(&to_upsert))
+                            .await
+                        {
+                            worker.emit(BackendEvent::ErrorToast(format!(
+                                "Failed to cache messages locally: {err}"
                             )));
+                            return;
+                        }
+
+                        let mid_for_reload = mid_for_fetch.clone();
+                        match worker
+                            .with_store(move |s| s.list_messages_paged(&mid_for_reload, None, 50))
+                            .await
+                        {
+                            Ok(updated) => {
+                                if let Some(last_id) = updated.last().map(|m| m.id.clone()) {
+                                    newest_msg_id = Some(last_id);
+                                }
+                                worker.hydrate_cached_media_paths_from_disk(&updated);
+                                worker.spawn_media_downloads_for_messages(
+                                    select_tail_for_prefetch(&updated, LAZY_TAIL_PREFETCH_COUNT),
+                                );
+                                worker.emit(BackendEvent::MessagesLoaded {
+                                    chat_mid: mid_for_fetch.clone(),
+                                    messages: updated,
+                                    prepend: false,
+                                });
+                                worker.emit_cached_chats().await;
+                            }
+                            Err(err) => {
+                                worker.emit(BackendEvent::ErrorToast(format!(
+                                    "Failed to reload cached messages: {err}"
+                                )));
+                            }
                         }
                     }
+                    Err(err) => {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "Failed to fetch recent messages: {err}"
+                        )));
+                    }
                 }
-                Err(err) => {
-                    ctx.emit(BackendEvent::ErrorToast(format!(
-                        "Failed to fetch recent messages: {err}"
-                    )));
+
+                if let Some(last_id) = newest_msg_id {
+                    worker.spawn_mark_chat_read(mid_for_fetch, last_id);
                 }
-            }
+            });
+
+            ctx.spawn_fetch_read_range(chat_mid.clone());
+            ctx.spawn_fetch_announcements(chat_mid);
         }
 
         UiCommand::ClearActiveChat => {
@@ -584,7 +904,7 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
                 .await
             {
                 Ok(older) => {
-                    ctx.spawn_media_downloads_for_messages(&older);
+                    ctx.hydrate_cached_media_paths_from_disk(&older);
                     ctx.emit(BackendEvent::MessagesLoaded {
                         chat_mid,
                         messages: older,
@@ -599,10 +919,18 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
             }
         }
 
-        UiCommand::SendText { chat_mid, text } => {
+        UiCommand::SendText {
+            chat_mid,
+            text,
+            reply_to_message_id,
+        } => {
             let worker = ctx.clone();
             tokio::spawn(async move {
-                match worker.backend.send_text(&chat_mid, &text).await {
+                match worker
+                    .backend
+                    .send_text(&chat_mid, &text, reply_to_message_id.as_deref())
+                    .await
+                {
                     Ok(msg) => {
                         let to_save = msg.clone();
                         if let Err(err) = worker.with_store(move |s| s.upsert_message(&to_save)).await
@@ -615,6 +943,90 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
                     Err(err) => {
                         worker.emit(BackendEvent::ErrorToast(format!(
                             "Failed to send text: {err}"
+                        )));
+                    }
+                }
+            });
+        }
+
+        UiCommand::ReactMessage {
+            chat_mid,
+            message_id,
+            reaction,
+        } => {
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                match worker
+                    .backend
+                    .react_message(&chat_mid, &message_id, reaction)
+                    .await
+                {
+                    Ok(()) => {
+                        let reactor_mid = worker.my_mid().unwrap_or_else(|| "me".to_string());
+                        let msg_id_for_db = message_id.clone();
+                        let updated_at = now_ms();
+                        match worker
+                            .with_store(move |s| {
+                                match reaction {
+                                    Some(kind) => s.upsert_message_reaction(
+                                        &msg_id_for_db,
+                                        &reactor_mid,
+                                        kind,
+                                        updated_at,
+                                    )?,
+                                    None => {
+                                        s.remove_message_reaction(&msg_id_for_db, &reactor_mid)?
+                                    }
+                                }
+                                s.list_message_reactions(&msg_id_for_db)
+                            })
+                            .await
+                        {
+                            Ok(reactions) => {
+                                worker.emit(BackendEvent::MessageReactionsUpdated {
+                                    chat_mid,
+                                    message_id,
+                                    reactions,
+                                });
+                            }
+                            Err(err) => {
+                                warn!("Failed to persist reaction for {message_id}: {err}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "ส่งรีแอคชันไม่สำเร็จ: {err}"
+                        )));
+                    }
+                }
+            });
+        }
+
+        UiCommand::UnsendMessage {
+            chat_mid,
+            message_id,
+        } => {
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                match worker.backend.unsend_message(&chat_mid, &message_id).await {
+                    Ok(()) => {
+                        let msg_id_for_db = message_id.clone();
+                        if let Err(err) = worker
+                            .with_store(move |s| s.mark_message_unsent(&msg_id_for_db).map(|_| ()))
+                            .await
+                        {
+                            warn!("Failed to mark message {message_id} unsent locally: {err}");
+                        }
+                        worker.emit(BackendEvent::MessageUnsent {
+                            chat_mid,
+                            message_id,
+                        });
+                        worker.emit_cached_chats().await;
+                    }
+                    Err(err) => {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "ยกเลิกข้อความไม่สำเร็จ: {err}"
                         )));
                     }
                 }
@@ -866,12 +1278,129 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
             let worker = ctx.clone();
             tokio::spawn(async move {
                 let _guard = ClaimGuard::new(worker.media.clone(), key.clone());
+                let Ok(_permit) = worker.media_download_sem.acquire().await else {
+                    return;
+                };
                 match worker.media.ensure_sticker(&sticker_id).await {
                     Ok(local_path) => {
                         worker.emit(BackendEvent::MediaReady { key, local_path });
                     }
                     Err(err) => {
                         warn!("Failed to prefetch sticker {sticker_id}: {err}");
+                    }
+                }
+            });
+        }
+
+        UiCommand::PrefetchMedia { message_id, kind } => {
+            if message_id.trim().is_empty() {
+                return;
+            }
+            let (key, existing) = match kind {
+                MediaKind::Image => (
+                    format!("img:{message_id}"),
+                    ctx.media.existing_image_path(&message_id),
+                ),
+                MediaKind::VideoPreview => (
+                    format!("vprev:{message_id}"),
+                    ctx.media.existing_video_preview_path(&message_id),
+                ),
+                _ => return,
+            };
+
+            if let Some(local_path) = existing {
+                let worker = ctx.clone();
+                let id_for_db = message_id.clone();
+                let path_for_db = local_path.clone();
+                tokio::spawn(async move {
+                    let res = match kind {
+                        MediaKind::Image => {
+                            worker
+                                .with_store(move |s| {
+                                    s.update_media_local_path(&id_for_db, &path_for_db)
+                                })
+                                .await
+                        }
+                        MediaKind::VideoPreview => {
+                            worker
+                                .with_store(move |s| {
+                                    s.update_video_preview_path(&id_for_db, &path_for_db)
+                                })
+                                .await
+                        }
+                        _ => Ok(()),
+                    };
+                    if let Err(err) = res {
+                        warn!("Failed to persist prefetched cached media path for {message_id}: {err}");
+                    }
+                    worker.emit(BackendEvent::MediaReady { key, local_path });
+                });
+                return;
+            }
+
+            if !ctx.media.try_claim(&key) {
+                return;
+            }
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                let _guard = ClaimGuard::new(worker.media.clone(), key.clone());
+                let Ok(_permit) = worker.media_download_sem.acquire().await else {
+                    return;
+                };
+                let path_res = match kind {
+                    MediaKind::Image => {
+                        if let Some(p) = worker.media.existing_image_path(&message_id) {
+                            Ok(p)
+                        } else {
+                            match worker.backend.download_image(&message_id).await {
+                                Ok(bytes) => worker.media.save_image_bytes(&message_id, &bytes).await,
+                                Err(err) => Err(err),
+                            }
+                        }
+                    }
+                    MediaKind::VideoPreview => {
+                        if let Some(p) = worker.media.existing_video_preview_path(&message_id) {
+                            Ok(p)
+                        } else {
+                            match worker.backend.download_media(&message_id, true).await {
+                                Ok(bytes) => {
+                                    worker.media.save_video_preview(&message_id, &bytes).await
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                    }
+                    _ => return,
+                };
+
+                match path_res {
+                    Ok(local_path) => {
+                        let id_for_db = message_id.clone();
+                        let path_for_db = local_path.clone();
+                        let db_res = match kind {
+                            MediaKind::Image => {
+                                worker
+                                    .with_store(move |s| {
+                                        s.update_media_local_path(&id_for_db, &path_for_db)
+                                    })
+                                    .await
+                            }
+                            MediaKind::VideoPreview => {
+                                worker
+                                    .with_store(move |s| {
+                                        s.update_video_preview_path(&id_for_db, &path_for_db)
+                                    })
+                                    .await
+                            }
+                            _ => Ok(()),
+                        };
+                        if let Err(err) = db_res {
+                            warn!("Failed to persist prefetched media path for {message_id}: {err}");
+                        }
+                        worker.emit(BackendEvent::MediaReady { key, local_path });
+                    }
+                    Err(err) => {
+                        warn!("Failed to prefetch {kind:?} for {message_id}: {err}");
                     }
                 }
             });
@@ -966,8 +1495,281 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
             }
         }
 
+        UiCommand::UpdateNotificationSound(mut cfg) => {
+            cfg.volume = cfg.clamped_volume();
+            let mut guard = match ctx.sound_config.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = cfg;
+        }
+
+        UiCommand::PlayTestNotificationSound { preset, volume } => {
+            ctx.sound_player.play_test(preset, volume);
+        }
+
+        UiCommand::UpdateDesktopNotification(cfg) => {
+            let mut guard = match ctx.desktop_notify_config.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = cfg;
+        }
+
+        UiCommand::PlayTestDesktopNotification => {
+            let hide_preview = match ctx.desktop_notify_config.lock() {
+                Ok(g) => g.hide_preview,
+                Err(poisoned) => poisoned.into_inner().hide_preview,
+            };
+            let body = if hide_preview {
+                "มีข้อความใหม่"
+            } else {
+                "การแจ้งเตือนเดสก์ท็อปพร้อมใช้งานแล้ว"
+            };
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                match send_desktop_notification("LINE_NUX", body, None).await {
+                    Ok(()) => {
+                        worker.emit(BackendEvent::InfoToast(
+                            "ส่งการแจ้งเตือนเดสก์ท็อปทดสอบแล้ว".to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "ส่งการแจ้งเตือนเดสก์ท็อปไม่สำเร็จ: {err}"
+                        )));
+                    }
+                }
+            });
+        }
+
+        UiCommand::WindowFocusChanged(focused) => {
+            ctx.window_focused.store(focused, Ordering::Relaxed);
+            if focused {
+                if let Some(mid) = active_chat_mid.clone() {
+                    let mid_for_db = mid.clone();
+                    match ctx
+                        .with_store(move |s| {
+                            let (unread, latest_id) =
+                                s.get_chat_unread_and_latest_message_id(&mid_for_db)?;
+                            if unread > 0 {
+                                s.mark_chat_read(&mid_for_db)?;
+                            }
+                            Ok((unread, latest_id))
+                        })
+                        .await
+                    {
+                        Ok((unread, latest_id)) if unread > 0 => {
+                            if let Some(last_id) = latest_id {
+                                ctx.spawn_mark_chat_read(mid, last_id);
+                            }
+                            ctx.emit_cached_chats().await;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!("Failed to clear unread on window focus for {mid}: {err}");
+                        }
+                    }
+                }
+            }
+        }
+
+        UiCommand::SetChatMuted { chat_mid, muted } => {
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                let mid_for_type = chat_mid.clone();
+                let chat_type = worker
+                    .with_store(move |s| {
+                        Ok(s.get_chat(&mid_for_type)?
+                            .map(|c| c.chat_type)
+                            .unwrap_or_else(|| {
+                                if mid_for_type.starts_with('c') {
+                                    ChatType::Group
+                                } else if mid_for_type.starts_with('r') {
+                                    ChatType::Room
+                                } else {
+                                    ChatType::User
+                                }
+                            }))
+                    })
+                    .await
+                    .unwrap_or(ChatType::User);
+
+                match worker
+                    .backend
+                    .set_chat_muted(&chat_mid, chat_type, muted)
+                    .await
+                {
+                    Ok(()) => {
+                        let mid_for_db = chat_mid.clone();
+                        if let Err(err) = worker
+                            .with_store(move |s| s.set_chat_muted(&mid_for_db, muted))
+                            .await
+                        {
+                            warn!("Failed to persist muted state for {chat_mid}: {err}");
+                        }
+                        worker.emit_cached_chats().await;
+                        worker.emit(BackendEvent::InfoToast(if muted {
+                            "ปิดเสียงแจ้งเตือนแชทนี้แล้ว".to_string()
+                        } else {
+                            "เปิดเสียงแจ้งเตือนแชทนี้แล้ว".to_string()
+                        }));
+                    }
+                    Err(err) => {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "ตั้งค่าเสียงแจ้งเตือนไม่สำเร็จ: {err}"
+                        )));
+                    }
+                }
+            });
+        }
+
+        UiCommand::SetChatFavorite { chat_mid, favorite } => {
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                let mid_for_type = chat_mid.clone();
+                let chat_type = worker
+                    .with_store(move |s| {
+                        Ok(s.get_chat(&mid_for_type)?
+                            .map(|c| c.chat_type)
+                            .unwrap_or_else(|| {
+                                if mid_for_type.starts_with('c') {
+                                    ChatType::Group
+                                } else if mid_for_type.starts_with('r') {
+                                    ChatType::Room
+                                } else {
+                                    ChatType::User
+                                }
+                            }))
+                    })
+                    .await
+                    .unwrap_or(ChatType::User);
+
+                match worker
+                    .backend
+                    .set_chat_favorite(&chat_mid, chat_type, favorite)
+                    .await
+                {
+                    Ok(()) => {
+                        let mid_for_db = chat_mid.clone();
+                        if let Err(err) = worker
+                            .with_store(move |s| s.set_chat_favorite(&mid_for_db, favorite))
+                            .await
+                        {
+                            warn!("Failed to persist favorite state for {chat_mid}: {err}");
+                        }
+                        worker.emit_cached_chats().await;
+                        worker.emit(BackendEvent::InfoToast(if favorite {
+                            "ปักหมุดแชทไว้ด้านบนแล้ว".to_string()
+                        } else {
+                            "เลิกปักหมุดแชทแล้ว".to_string()
+                        }));
+                    }
+                    Err(err) => {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "ปักหมุดแชทไม่สำเร็จ: {err}"
+                        )));
+                    }
+                }
+            });
+        }
+
+        UiCommand::MarkChatRead { chat_mid } => {
+            let mid_for_db = chat_mid.clone();
+            match ctx
+                .with_store(move |s| {
+                    let (_, latest_id) = s.get_chat_unread_and_latest_message_id(&mid_for_db)?;
+                    s.mark_chat_read(&mid_for_db)?;
+                    Ok(latest_id)
+                })
+                .await
+            {
+                Ok(latest_id) => {
+                    if let Some(last_id) = latest_id {
+                        ctx.spawn_mark_chat_read(chat_mid, last_id);
+                    }
+                    ctx.emit_cached_chats().await;
+                }
+                Err(err) => {
+                    warn!("Failed to mark chat {chat_mid} read: {err}");
+                }
+            }
+        }
+
+        UiCommand::AnnounceMessage {
+            chat_mid,
+            message_id,
+            text,
+        } => {
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                match worker
+                    .backend
+                    .announce_message(&chat_mid, &message_id, &text)
+                    .await
+                {
+                    Ok(()) => {
+                        worker.spawn_fetch_announcements(chat_mid);
+                        worker.emit(BackendEvent::InfoToast("ประกาศข้อความแล้ว".to_string()));
+                    }
+                    Err(err) => {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "ประกาศข้อความไม่สำเร็จ: {err}"
+                        )));
+                    }
+                }
+            });
+        }
+
+        UiCommand::RemoveAnnouncement {
+            chat_mid,
+            announcement_seq,
+        } => {
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                match worker
+                    .backend
+                    .remove_announcement(&chat_mid, announcement_seq)
+                    .await
+                {
+                    Ok(()) => {
+                        worker.spawn_fetch_announcements(chat_mid);
+                        worker.emit(BackendEvent::InfoToast("ลบประกาศแล้ว".to_string()));
+                    }
+                    Err(err) => {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "ลบประกาศไม่สำเร็จ: {err}"
+                        )));
+                    }
+                }
+            });
+        }
+
+        UiCommand::ReconnectNow => {
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                match worker
+                    .backend
+                    .start_listening(worker.incoming_tx.clone())
+                    .await
+                {
+                    Ok(()) => {
+                        worker.emit(BackendEvent::InfoToast(
+                            "เชื่อมต่อสตรีมข้อความใหม่แล้ว".to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "เชื่อมต่อใหม่ไม่สำเร็จ: {err}"
+                        )));
+                    }
+                }
+            });
+        }
+
         UiCommand::Logout => {
             *active_chat_mid = None;
+            ctx.set_my_mid(None);
             if let Err(err) = ctx.backend.logout().await {
                 ctx.emit(BackendEvent::ErrorToast(format!(
                     "Logout warning: {err}"
@@ -984,40 +1786,205 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
     }
 }
 
+async fn handle_protocol_event(
+    ctx: &WorkerCtx,
+    active_chat_mid: Option<&str>,
+    event: ProtocolEvent,
+) {
+    match event {
+        ProtocolEvent::Message(msg) => {
+            let window_focused = ctx.window_focused.load(Ordering::Relaxed);
+            let should_send_read = active_chat_mid == Some(msg.chat_mid.as_str())
+                && window_focused
+                && !msg.is_outgoing
+                && !msg.id.is_empty();
+            let read_chat_mid = msg.chat_mid.clone();
+            let read_msg_id = msg.id.clone();
+
+            handle_incoming_message(ctx, active_chat_mid, msg).await;
+
+            if should_send_read {
+                ctx.spawn_mark_chat_read(read_chat_mid, read_msg_id);
+            }
+        }
+        ProtocolEvent::ReadReceipt(receipt) => {
+            let chat_mid = receipt.chat_mid.clone();
+            let to_save = receipt;
+            if let Err(err) = ctx
+                .with_store(move |s| s.upsert_read_receipt(&to_save))
+                .await
+            {
+                warn!("Failed to persist incoming read receipt for {chat_mid}: {err}");
+            }
+            let mid_for_list = chat_mid.clone();
+            match ctx
+                .with_store(move |s| s.list_read_receipts(&mid_for_list))
+                .await
+            {
+                Ok(receipts) => {
+                    ctx.emit(BackendEvent::ReadReceiptsUpdated { chat_mid, receipts });
+                }
+                Err(err) => {
+                    warn!("Failed to reload read receipts for {chat_mid}: {err}");
+                }
+            }
+        }
+        ProtocolEvent::ChatChecked { chat_mid, .. } => {
+            let mid_for_read = chat_mid.clone();
+            if let Err(err) = ctx
+                .with_store(move |s| s.mark_chat_read(&mid_for_read))
+                .await
+            {
+                warn!("Failed to mark chat {chat_mid} read from ChatChecked: {err}");
+            }
+            ctx.emit_cached_chats().await;
+        }
+        ProtocolEvent::ConnectionState(state) => {
+            ctx.emit(BackendEvent::ConnectionStateChanged(state));
+        }
+        ProtocolEvent::MessageUnsent {
+            chat_mid,
+            message_id,
+        } => {
+            let msg_id_for_db = message_id.clone();
+            let resolved_chat_mid = match ctx
+                .with_store(move |s| s.mark_message_unsent(&msg_id_for_db))
+                .await
+            {
+                Ok(Some(db_chat_mid)) if chat_mid.trim().is_empty() => db_chat_mid,
+                Ok(_) => chat_mid,
+                Err(err) => {
+                    warn!("Failed to mark incoming unsent message {message_id}: {err}");
+                    chat_mid
+                }
+            };
+            ctx.emit(BackendEvent::MessageUnsent {
+                chat_mid: resolved_chat_mid,
+                message_id,
+            });
+            ctx.emit_cached_chats().await;
+        }
+        ProtocolEvent::MessageReaction {
+            chat_mid,
+            message_id,
+            reactor_mid,
+            reaction,
+        } => {
+            let msg_id_for_db = message_id.clone();
+            let updated_at = now_ms();
+            match ctx
+                .with_store(move |s| {
+                    match reaction {
+                        Some(kind) => s.upsert_message_reaction(
+                            &msg_id_for_db,
+                            &reactor_mid,
+                            kind,
+                            updated_at,
+                        )?,
+                        None => s.remove_message_reaction(&msg_id_for_db, &reactor_mid)?,
+                    }
+                    let resolved_chat = match chat_mid {
+                        Some(c) if !c.trim().is_empty() => Some(c),
+                        _ => s.get_message_chat_mid(&msg_id_for_db)?,
+                    };
+                    let reactions = s.list_message_reactions(&msg_id_for_db)?;
+                    Ok((resolved_chat, reactions))
+                })
+                .await
+            {
+                Ok((Some(resolved_chat_mid), reactions)) => {
+                    ctx.emit(BackendEvent::MessageReactionsUpdated {
+                        chat_mid: resolved_chat_mid,
+                        message_id,
+                        reactions,
+                    });
+                }
+                Ok((None, _)) => {
+                    debug!("Ignoring MessageReaction for unknown message {message_id}");
+                }
+                Err(err) => {
+                    warn!("Failed to persist incoming reaction for {message_id}: {err}");
+                }
+            }
+        }
+    }
+}
+
 async fn handle_incoming_message(
     ctx: &WorkerCtx,
     active_chat_mid: Option<&str>,
     msg: ChatMessage,
 ) {
-    let should_increment_unread =
-        !msg.is_outgoing && active_chat_mid != Some(msg.chat_mid.as_str());
+    let window_focused = ctx.window_focused.load(Ordering::Relaxed);
+    let viewing_this_chat = active_chat_mid == Some(msg.chat_mid.as_str()) && window_focused;
+    let should_increment_unread = !msg.is_outgoing && !viewing_this_chat;
     let chat_mid = msg.chat_mid.clone();
     let is_incoming_unsupported = matches!(msg.content, MessageContent::Unsupported(_));
     let to_save = msg.clone();
 
-    let effective_msg = match ctx
+    let (effective_msg, existed_before, chat_name, chat_muted) = match ctx
         .with_store(move |s| {
-            let preserved = if is_incoming_unsupported && !to_save.id.is_empty() {
+            let existing = if !to_save.id.is_empty() {
                 s.get_message_by_id(&to_save.id)?
-                    .filter(|existing| !matches!(existing.content, MessageContent::Unsupported(_)))
             } else {
                 None
             };
+            let existed_before = existing.is_some();
+            let preserved = existing.filter(|existing| {
+                is_incoming_unsupported
+                    && !matches!(existing.content, MessageContent::Unsupported(_))
+            });
             s.upsert_message(&to_save)?;
             if should_increment_unread {
                 s.increment_unread(&chat_mid)?;
             }
-            Ok(preserved)
+            let chat = s.get_chat(&chat_mid)?;
+            let chat_name = chat
+                .as_ref()
+                .map(|c| c.name.clone())
+                .filter(|n| !n.trim().is_empty());
+            let chat_muted = chat.as_ref().is_some_and(|c| c.is_muted);
+            Ok((preserved, existed_before, chat_name, chat_muted))
         })
         .await
     {
-        Ok(Some(existing)) => existing,
-        Ok(None) => msg,
+        Ok((Some(existing), existed_before, chat_name, chat_muted)) => {
+            (existing, existed_before, chat_name, chat_muted)
+        }
+        Ok((None, existed_before, chat_name, chat_muted)) => {
+            (msg, existed_before, chat_name, chat_muted)
+        }
         Err(err) => {
             warn!("Failed to persist incoming message: {err}");
-            msg
+            (msg, false, None, false)
         }
     };
+
+    let sound_cfg = match ctx.sound_config.lock() {
+        Ok(g) => *g,
+        Err(poisoned) => *poisoned.into_inner(),
+    };
+    ctx.sound_player.play_incoming(
+        &sound_cfg,
+        &effective_msg,
+        active_chat_mid,
+        existed_before,
+        chat_muted,
+    );
+
+    let notify_cfg = match ctx.desktop_notify_config.lock() {
+        Ok(g) => *g,
+        Err(poisoned) => *poisoned.into_inner(),
+    };
+    ctx.desktop_notifier.notify_incoming(
+        notify_cfg,
+        chat_name,
+        &effective_msg,
+        active_chat_mid,
+        window_focused,
+        existed_before,
+        chat_muted,
+    );
 
     ctx.spawn_media_download_for_message(&effective_msg);
     ctx.emit(BackendEvent::MessageReceived(effective_msg));
@@ -1149,7 +2116,11 @@ mod tests {
             .await
         );
 
-        // Verify mock image gets downloaded and cached locally.
+        // Trigger viewport lazy-prefetch for older mock image and verify it downloads and caches locally.
+        bridge.send(UiCommand::PrefetchMedia {
+            message_id: "mock_img_1".to_string(),
+            kind: MediaKind::Image,
+        });
         assert!(
             wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
                 evts.iter().any(|e| {
@@ -1165,6 +2136,7 @@ mod tests {
         bridge.send(UiCommand::SendText {
             chat_mid: "u_mint".to_string(),
             text: "สั่งกาแฟเย็นแก้วหนึ่งครับ".to_string(),
+            reply_to_message_id: None,
         });
 
         let got_both = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
@@ -1609,6 +2581,557 @@ mod tests {
                         if package_id == "1" && sticker_id == "4"
                 )
         }));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_text_emits_read_receipts_updated_and_chat_checked_clears_unread() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = test_paths(tmp.path());
+        let mock = Arc::new(MockLineBackend::new(true));
+        let backend: Arc<dyn LineBackend> = mock.clone();
+
+        let bridge = spawn_backend(
+            &tokio::runtime::Handle::current(),
+            backend,
+            paths.clone(),
+            Arc::new(|| {}),
+        )?;
+
+        bridge.send(UiCommand::StartQrLogin);
+        let mut events = Vec::new();
+        assert!(
+            wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+                evts.iter()
+                    .any(|e| matches!(e, BackendEvent::ChatsLoaded(chats) if chats.len() == 3))
+            })
+            .await
+        );
+
+        // (a) Select u_mint, send text -> mock emits ReadReceipt before reply -> ReadReceiptsUpdated
+        events.clear();
+        bridge.send(UiCommand::SelectChat {
+            chat_mid: "u_mint".to_string(),
+        });
+        assert!(
+            wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+                evts.iter().any(|e| {
+                    matches!(
+                        e,
+                        BackendEvent::MessagesLoaded { chat_mid, .. } if chat_mid == "u_mint"
+                    )
+                })
+            })
+            .await
+        );
+
+        events.clear();
+        bridge.send(UiCommand::SendText {
+            chat_mid: "u_mint".to_string(),
+            text: "เช็คอ่านแล้วหน่อยครับ".to_string(),
+            reply_to_message_id: None,
+        });
+
+        let got_receipt = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::ReadReceiptsUpdated { chat_mid, receipts }
+                    if chat_mid == "u_mint"
+                        && receipts.iter().any(|r| {
+                            r.reader_mid == "u_mint" && r.last_read_message_id.starts_with("mock_out_")
+                        })
+                )
+            })
+        })
+        .await;
+        assert!(
+            got_receipt,
+            "expected ReadReceiptsUpdated for outgoing mock message, got {events:?}"
+        );
+
+        // Verify persisted in SQLite
+        let store = SqliteStore::open(&paths.db_path)?;
+        let saved_receipts = store.list_read_receipts("u_mint")?;
+        assert!(saved_receipts
+            .iter()
+            .any(|r| r.reader_mid == "u_mint" && r.last_read_message_id.starts_with("mock_out_")));
+
+        // (b) Inject ProtocolEvent::ChatChecked for c_rust_th (which has unread_count == 1) -> clears unread
+        events.clear();
+        mock.emit_protocol_event(ProtocolEvent::ChatChecked {
+            chat_mid: "c_rust_th".to_string(),
+            message_id: "mock_rust_event_2".to_string(),
+        });
+
+        let cleared = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::ChatsLoaded(chats)
+                    if chats.iter().any(|c| c.chat_mid == "c_rust_th" && c.unread_count == 0)
+                )
+            })
+        })
+        .await;
+        assert!(
+            cleared,
+            "expected ChatChecked to clear unread_count on c_rust_th, got {events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reply_react_and_unsend_commands_persist_and_emit_events() -> Result<()> {
+        use crate::domain::ReactionKind;
+
+        let tmp = tempfile::tempdir()?;
+        let paths = test_paths(tmp.path());
+        let backend: Arc<dyn LineBackend> = Arc::new(MockLineBackend::new(true));
+
+        let bridge = spawn_backend(
+            &tokio::runtime::Handle::current(),
+            backend,
+            paths.clone(),
+            Arc::new(|| {}),
+        )?;
+
+        bridge.send(UiCommand::StartQrLogin);
+        let mut events = Vec::new();
+        assert!(
+            wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+                evts.iter()
+                    .any(|e| matches!(e, BackendEvent::ChatsLoaded(chats) if chats.len() == 3))
+            })
+            .await
+        );
+
+        events.clear();
+        bridge.send(UiCommand::SelectChat {
+            chat_mid: "u_mint".to_string(),
+        });
+        assert!(
+            wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+                evts.iter().any(|e| {
+                    matches!(
+                        e,
+                        BackendEvent::MessagesLoaded { chat_mid, messages, .. }
+                        if chat_mid == "u_mint" && messages.len() >= 4
+                    )
+                })
+            })
+            .await
+        );
+
+        // (a) Sending a reply preserves reply_to_message_id in event and SQLite
+        events.clear();
+        bridge.send(UiCommand::SendText {
+            chat_mid: "u_mint".to_string(),
+            text: "ตอบกลับข้อความแรกครับ".to_string(),
+            reply_to_message_id: Some("mock_mint_1".to_string()),
+        });
+
+        let got_reply = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::MessageReceived(m)
+                    if m.is_outgoing && m.reply_to_message_id.as_deref() == Some("mock_mint_1")
+                )
+            })
+        })
+        .await;
+        assert!(got_reply, "expected outgoing reply with reply_to_message_id, got {events:?}");
+
+        let sent_msg_id = events
+            .iter()
+            .find_map(|e| match e {
+                BackendEvent::MessageReceived(m)
+                    if m.is_outgoing && m.reply_to_message_id.as_deref() == Some("mock_mint_1") =>
+                {
+                    Some(m.id.clone())
+                }
+                _ => None,
+            })
+            .context("sent reply message id should be present")?;
+
+        // (b) ReactMessage sets and cancels reaction
+        events.clear();
+        bridge.send(UiCommand::ReactMessage {
+            chat_mid: "u_mint".to_string(),
+            message_id: sent_msg_id.clone(),
+            reaction: Some(ReactionKind::Fun),
+        });
+        let reacted = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::MessageReactionsUpdated { chat_mid, message_id, reactions }
+                    if chat_mid == "u_mint"
+                        && message_id == &sent_msg_id
+                        && reactions.iter().any(|r| r.kind == ReactionKind::Fun)
+                )
+            })
+        })
+        .await;
+        assert!(reacted, "expected MessageReactionsUpdated with Fun, got {events:?}");
+
+        events.clear();
+        bridge.send(UiCommand::ReactMessage {
+            chat_mid: "u_mint".to_string(),
+            message_id: sent_msg_id.clone(),
+            reaction: None,
+        });
+        let canceled = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::MessageReactionsUpdated { chat_mid, message_id, reactions }
+                    if chat_mid == "u_mint" && message_id == &sent_msg_id && reactions.is_empty()
+                )
+            })
+        })
+        .await;
+        assert!(canceled, "expected MessageReactionsUpdated with empty reactions, got {events:?}");
+
+        // (c) UnsendMessage marks message unsent in SQLite and emits MessageUnsent
+        events.clear();
+        bridge.send(UiCommand::UnsendMessage {
+            chat_mid: "u_mint".to_string(),
+            message_id: sent_msg_id.clone(),
+        });
+        let unsent = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::MessageUnsent { chat_mid, message_id }
+                    if chat_mid == "u_mint" && message_id == &sent_msg_id
+                )
+            })
+        })
+        .await;
+        assert!(unsent, "expected MessageUnsent event, got {events:?}");
+
+        let store = SqliteStore::open(&paths.db_path)?;
+        let stored = store
+            .get_message_by_id(&sent_msg_id)?
+            .context("unsent message tombstone should exist")?;
+        assert!(stored.is_unsent);
+        assert_eq!(stored.reply_to_message_id.as_deref(), Some("mock_mint_1"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unfocused_window_increments_unread_on_active_chat_and_refocus_clears_it() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = test_paths(tmp.path());
+        let mock = Arc::new(MockLineBackend::new(true));
+        let backend: Arc<dyn LineBackend> = mock.clone();
+
+        let bridge = spawn_backend(
+            &tokio::runtime::Handle::current(),
+            backend,
+            paths,
+            Arc::new(|| {}),
+        )?;
+
+        // Disable OS notifications during automated test runs so no popup spawns on host desktop.
+        bridge.send(UiCommand::UpdateDesktopNotification(
+            DesktopNotificationConfig {
+                enabled: false,
+                hide_preview: false,
+                mute_active_chat: true,
+            },
+        ));
+
+        bridge.send(UiCommand::StartQrLogin);
+        let mut events = Vec::new();
+        assert!(
+            wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+                evts.iter()
+                    .any(|e| matches!(e, BackendEvent::ChatsLoaded(chats) if chats.len() == 3))
+            })
+            .await
+        );
+
+        // Select u_mint (clears unread to 0)
+        events.clear();
+        bridge.send(UiCommand::SelectChat {
+            chat_mid: "u_mint".to_string(),
+        });
+        assert!(
+            wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+                evts.iter().any(|e| {
+                    matches!(
+                        e,
+                        BackendEvent::MessagesLoaded { chat_mid, .. } if chat_mid == "u_mint"
+                    )
+                })
+            })
+            .await
+        );
+
+        // Window loses focus, then an incoming message arrives on the active chat u_mint
+        events.clear();
+        bridge.send(UiCommand::WindowFocusChanged(false));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        mock.emit_protocol_event(ProtocolEvent::Message(ChatMessage {
+            id: "unfocused_in_1".to_string(),
+            chat_mid: "u_mint".to_string(),
+            sender_mid: "u_mint".to_string(),
+            sender_name: Some("น้องมิ้นท์".to_string()),
+            is_outgoing: false,
+            content: MessageContent::Text("ข้อความตอนหน้าต่างอยู่เบื้องหลัง".to_string()),
+            created_at: now_ms(),
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
+        }));
+
+        let incremented = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::ChatsLoaded(chats)
+                    if chats.iter().any(|c| c.chat_mid == "u_mint" && c.unread_count >= 1)
+                )
+            })
+        })
+        .await;
+        assert!(
+            incremented,
+            "expected unread_count >= 1 when unfocused active chat receives message, got {events:?}"
+        );
+
+        // Window regains focus -> unread_count on active chat u_mint clears to 0
+        events.clear();
+        bridge.send(UiCommand::WindowFocusChanged(true));
+        let cleared = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::ChatsLoaded(chats)
+                    if chats.iter().any(|c| c.chat_mid == "u_mint" && c.unread_count == 0)
+                )
+            })
+        })
+        .await;
+        assert!(
+            cleared,
+            "expected WindowFocusChanged(true) to clear unread_count on active chat, got {events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mute_favorite_mark_read_and_announcements_commands_work_end_to_end() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = test_paths(tmp.path());
+        let backend: Arc<dyn LineBackend> = Arc::new(MockLineBackend::new(true));
+
+        let bridge = spawn_backend(
+            &tokio::runtime::Handle::current(),
+            backend,
+            paths,
+            Arc::new(|| {}),
+        )?;
+
+        bridge.send(UiCommand::StartQrLogin);
+        let mut events = Vec::new();
+        assert!(
+            wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+                evts.iter()
+                    .any(|e| matches!(e, BackendEvent::ChatsLoaded(chats) if chats.len() == 3))
+            })
+            .await
+        );
+
+        // 1. SetChatMuted + SetChatFavorite on u_alice
+        events.clear();
+        bridge.send(UiCommand::SetChatMuted {
+            chat_mid: "u_alice".to_string(),
+            muted: true,
+        });
+        bridge.send(UiCommand::SetChatFavorite {
+            chat_mid: "u_alice".to_string(),
+            favorite: true,
+        });
+
+        let updated = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::ChatsLoaded(chats)
+                    if chats.iter().any(|c| c.chat_mid == "u_alice" && c.is_muted && c.is_favorite)
+                )
+            })
+        })
+        .await;
+        assert!(updated, "expected u_alice to be muted and favorited, got {events:?}");
+
+        // 2. MarkChatRead clears unread_count on c_rust_th
+        events.clear();
+        bridge.send(UiCommand::MarkChatRead {
+            chat_mid: "c_rust_th".to_string(),
+        });
+        let read_ok = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::ChatsLoaded(chats)
+                    if chats.iter().any(|c| c.chat_mid == "c_rust_th" && c.unread_count == 0)
+                )
+            })
+        })
+        .await;
+        assert!(read_ok, "expected MarkChatRead to clear unread_count, got {events:?}");
+
+        // 3. AnnounceMessage adds announcement and emits AnnouncementsLoaded
+        events.clear();
+        bridge.send(UiCommand::AnnounceMessage {
+            chat_mid: "c_rust_th".to_string(),
+            message_id: "mock_rust_2".to_string(),
+            text: "ประกาศทดสอบ v0.2.0".to_string(),
+        });
+        let announced = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::AnnouncementsLoaded { chat_mid, announcements }
+                    if chat_mid == "c_rust_th"
+                        && announcements.iter().any(|a| a.text == "ประกาศทดสอบ v0.2.0")
+                )
+            })
+        })
+        .await;
+        assert!(announced, "expected AnnouncementsLoaded with new announcement, got {events:?}");
+
+        let new_seq = events
+            .iter()
+            .find_map(|e| match e {
+                BackendEvent::AnnouncementsLoaded {
+                    chat_mid,
+                    announcements,
+                } if chat_mid == "c_rust_th" => announcements
+                    .iter()
+                    .find(|a| a.text == "ประกาศทดสอบ v0.2.0")
+                    .map(|a| a.seq),
+                _ => None,
+            })
+            .context("new announcement seq should be present")?;
+
+        // 4. RemoveAnnouncement removes it and reloads
+        events.clear();
+        bridge.send(UiCommand::RemoveAnnouncement {
+            chat_mid: "c_rust_th".to_string(),
+            announcement_seq: new_seq,
+        });
+        let removed = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::AnnouncementsLoaded { chat_mid, announcements }
+                    if chat_mid == "c_rust_th"
+                        && !announcements.iter().any(|a| a.seq == new_seq)
+                )
+            })
+        })
+        .await;
+        assert!(removed, "expected RemoveAnnouncement to remove seq {new_seq}, got {events:?}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn select_tail_for_prefetch_slices_newest_messages() {
+        let empty: Vec<ChatMessage> = Vec::new();
+        assert!(select_tail_for_prefetch(&empty, 8).is_empty());
+
+        let msgs: Vec<ChatMessage> = (0..12)
+            .map(|i| ChatMessage {
+                id: format!("m_{i}"),
+                chat_mid: "c_1".to_string(),
+                sender_mid: "u_1".to_string(),
+                sender_name: None,
+                is_outgoing: false,
+                content: MessageContent::Text(format!("msg {i}")),
+                created_at: i as i64 * 1000,
+                is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
+            })
+            .collect();
+
+        assert_eq!(select_tail_for_prefetch(&msgs[..3], 8).len(), 3);
+        let tail = select_tail_for_prefetch(&msgs, LAZY_TAIL_PREFETCH_COUNT);
+        assert_eq!(tail.len(), LAZY_TAIL_PREFETCH_COUNT);
+        assert_eq!(tail[0].id, "m_4");
+        assert_eq!(tail[7].id, "m_11");
+        assert!(select_tail_for_prefetch(&msgs, 0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn prefetch_media_downloads_image_and_video_preview_on_demand() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = test_paths(tmp.path());
+        let backend: Arc<dyn LineBackend> = Arc::new(MockLineBackend::new(true));
+
+        let bridge = spawn_backend(
+            &tokio::runtime::Handle::current(),
+            backend,
+            paths,
+            Arc::new(|| {}),
+        )?;
+
+        bridge.send(UiCommand::StartQrLogin);
+        let mut events = Vec::new();
+        assert!(
+            wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+                evts.iter()
+                    .any(|e| matches!(e, BackendEvent::ChatsLoaded(chats) if !chats.is_empty()))
+            })
+            .await
+        );
+
+        events.clear();
+        bridge.send(UiCommand::PrefetchMedia {
+            message_id: "lazy_img_99".to_string(),
+            kind: MediaKind::Image,
+        });
+        bridge.send(UiCommand::PrefetchMedia {
+            message_id: "lazy_vid_99".to_string(),
+            kind: MediaKind::VideoPreview,
+        });
+
+        let ready = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+            let has_img = evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::MediaReady { key, local_path }
+                    if key == "img:lazy_img_99" && local_path.exists()
+                )
+            });
+            let has_vprev = evts.iter().any(|e| {
+                matches!(
+                    e,
+                    BackendEvent::MediaReady { key, local_path }
+                    if key == "vprev:lazy_vid_99" && local_path.exists()
+                )
+            });
+            has_img && has_vprev
+        })
+        .await;
+        assert!(
+            ready,
+            "expected MediaReady for both prefetched image and video preview, got {events:?}"
+        );
 
         Ok(())
     }

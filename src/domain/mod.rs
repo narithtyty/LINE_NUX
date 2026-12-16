@@ -1,5 +1,6 @@
 pub mod flex;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,21 @@ pub struct ChatSummary {
     pub last_message_at: i64,
     pub unread_count: u32,
     pub is_e2ee_enabled: bool,
+    #[serde(default)]
+    pub is_muted: bool,
+    #[serde(default)]
+    pub is_favorite: bool,
+}
+
+/// Pinned chat room announcement displayed in a banner below the chat header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAnnouncement {
+    pub seq: i64,
+    pub chat_mid: String,
+    pub message_id: Option<String>,
+    pub text: String,
+    pub creator_mid: Option<String>,
+    pub created_at: i64,
 }
 
 /// Kind of downloadable or cached media attachment.
@@ -289,6 +305,185 @@ pub struct ChatMessage {
     pub content: MessageContent,
     pub created_at: i64,
     pub is_e2ee: bool,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub is_unsent: bool,
+    #[serde(default)]
+    pub reactions: Vec<MessageReaction>,
+}
+
+/// A single user's reaction on a chat message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReaction {
+    pub reactor_mid: String,
+    pub kind: ReactionKind,
+}
+
+/// Predefined LINE message reaction types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReactionKind {
+    Nice,
+    Love,
+    Fun,
+    Amazing,
+    Sad,
+    Omg,
+}
+
+impl ReactionKind {
+    pub const ALL: [Self; 6] = [
+        Self::Nice,
+        Self::Love,
+        Self::Fun,
+        Self::Amazing,
+        Self::Sad,
+        Self::Omg,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nice => "NICE",
+            Self::Love => "LOVE",
+            Self::Fun => "FUN",
+            Self::Amazing => "AMAZING",
+            Self::Sad => "SAD",
+            Self::Omg => "OMG",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "nice" => Some(Self::Nice),
+            "love" => Some(Self::Love),
+            "fun" => Some(Self::Fun),
+            "amazing" => Some(Self::Amazing),
+            "sad" => Some(Self::Sad),
+            "omg" => Some(Self::Omg),
+            _ => None,
+        }
+    }
+
+    pub fn emoji(self) -> &'static str {
+        match self {
+            Self::Nice => "👍",
+            Self::Love => "❤️",
+            Self::Fun => "😂",
+            Self::Amazing => "😮",
+            Self::Sad => "😢",
+            Self::Omg => "🙏",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nice => "เยี่ยม",
+            Self::Love => "รัก",
+            Self::Fun => "ฮา",
+            Self::Amazing => "ว้าว",
+            Self::Sad => "เศร้า",
+            Self::Omg => "โอ้โห",
+        }
+    }
+}
+
+/// Per-reader high-water read marker for a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadReceipt {
+    pub chat_mid: String,
+    pub reader_mid: String,
+    pub last_read_message_id: String,
+    pub read_at: i64,
+}
+
+/// Real-time backend listener connection status.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectionState {
+    #[default]
+    Connected,
+    Reconnecting {
+        attempt: u32,
+    },
+    Disconnected(String),
+}
+
+/// Count how many distinct recipients (excluding `my_mid`) have read an outgoing `msg`.
+pub fn count_message_readers(
+    msg: &ChatMessage,
+    all_messages: &[ChatMessage],
+    receipts: &[ReadReceipt],
+    my_mid: Option<&str>,
+) -> usize {
+    if !msg.is_outgoing {
+        return 0;
+    }
+
+    let msg_num = msg.id.trim().parse::<i64>().ok();
+    let mut readers: HashSet<&str> = HashSet::new();
+
+    for receipt in receipts {
+        let reader = receipt.reader_mid.trim();
+        if reader.is_empty() || my_mid == Some(reader) {
+            continue;
+        }
+        let read_id = receipt.last_read_message_id.trim();
+        let has_read = match (msg_num, read_id.parse::<i64>().ok()) {
+            (Some(m_num), Some(r_num)) => r_num >= m_num,
+            _ => {
+                if !read_id.is_empty() && read_id == msg.id {
+                    true
+                } else if let Some(found) = all_messages
+                    .iter()
+                    .find(|m| !read_id.is_empty() && m.id == read_id)
+                {
+                    found.created_at >= msg.created_at
+                } else {
+                    receipt.read_at > 0 && receipt.read_at >= msg.created_at
+                }
+            }
+        };
+        if has_read {
+            readers.insert(reader);
+        }
+    }
+
+    readers.len()
+}
+
+/// Format a Thai read-receipt badge label for a 1:1 or group/room conversation.
+pub fn format_read_receipt_label(chat_type: ChatType, reader_count: usize) -> Option<String> {
+    if reader_count == 0 {
+        return None;
+    }
+    match chat_type {
+        ChatType::User => Some("อ่านแล้ว".to_string()),
+        ChatType::Group | ChatType::Room => Some(format!("อ่านแล้ว {reader_count}")),
+    }
+}
+
+/// Aggregate per-user message reactions in canonical [`ReactionKind::ALL`] order.
+///
+/// Returns `(kind, count, reacted_by_me)` for every reaction kind with `count > 0`.
+pub fn aggregate_reactions(
+    reactions: &[MessageReaction],
+    my_mid: Option<&str>,
+) -> Vec<(ReactionKind, usize, bool)> {
+    ReactionKind::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            let mut count = 0usize;
+            let mut reacted_by_me = false;
+            for r in reactions {
+                if r.kind == kind {
+                    count += 1;
+                    if my_mid == Some(r.reactor_mid.as_str()) {
+                        reacted_by_me = true;
+                    }
+                }
+            }
+            (count > 0).then_some((kind, count, reacted_by_me))
+        })
+        .collect()
 }
 
 /// Authentication lifecycle state reported by the backend worker.
@@ -361,6 +556,91 @@ pub struct SearchHit {
     pub created_at: i64,
 }
 
+/// Selectable incoming LINE message notification sound presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NotificationSoundPreset {
+    #[default]
+    LineChime,
+    SoftPop,
+    ClassicBell,
+    System,
+}
+
+impl NotificationSoundPreset {
+    pub const ALL: [Self; 4] = [
+        Self::LineChime,
+        Self::SoftPop,
+        Self::ClassicBell,
+        Self::System,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LineChime => "LINE Chime",
+            Self::SoftPop => "Pop",
+            Self::ClassicBell => "กระดิ่ง",
+            Self::System => "เสียงระบบ",
+        }
+    }
+
+    pub fn cache_slug(self) -> &'static str {
+        match self {
+            Self::LineChime => "line_chime",
+            Self::SoftPop => "soft_pop",
+            Self::ClassicBell => "classic_bell",
+            Self::System => "line_chime",
+        }
+    }
+}
+
+/// Runtime notification sound settings synchronized from UI to the backend worker.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NotificationSoundConfig {
+    pub enabled: bool,
+    pub preset: NotificationSoundPreset,
+    pub volume: f32,
+    pub mute_active_chat: bool,
+}
+
+impl Default for NotificationSoundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preset: NotificationSoundPreset::LineChime,
+            volume: 0.8,
+            mute_active_chat: false,
+        }
+    }
+}
+
+impl NotificationSoundConfig {
+    pub fn clamped_volume(self) -> f32 {
+        if self.volume.is_finite() {
+            self.volume.clamp(0.0, 1.0)
+        } else {
+            0.8
+        }
+    }
+}
+
+/// Runtime Linux OS desktop notification settings synchronized from UI to the backend worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopNotificationConfig {
+    pub enabled: bool,
+    pub hide_preview: bool,
+    pub mute_active_chat: bool,
+}
+
+impl Default for DesktopNotificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hide_preview: false,
+            mute_active_chat: true,
+        }
+    }
+}
+
 /// Commands dispatched from the `egui` UI thread to the async Tokio backend.
 #[derive(Debug, Clone)]
 pub enum UiCommand {
@@ -381,6 +661,16 @@ pub enum UiCommand {
     SendText {
         chat_mid: String,
         text: String,
+        reply_to_message_id: Option<String>,
+    },
+    ReactMessage {
+        chat_mid: String,
+        message_id: String,
+        reaction: Option<ReactionKind>,
+    },
+    UnsendMessage {
+        chat_mid: String,
+        message_id: String,
     },
     SendImage {
         chat_mid: String,
@@ -404,6 +694,10 @@ pub enum UiCommand {
     PrefetchSticker {
         sticker_id: String,
     },
+    PrefetchMedia {
+        message_id: String,
+        kind: MediaKind,
+    },
     DownloadMedia {
         message_id: String,
         kind: MediaKind,
@@ -413,6 +707,35 @@ pub enum UiCommand {
     SearchLocal {
         query: String,
     },
+    UpdateNotificationSound(NotificationSoundConfig),
+    PlayTestNotificationSound {
+        preset: NotificationSoundPreset,
+        volume: f32,
+    },
+    UpdateDesktopNotification(DesktopNotificationConfig),
+    PlayTestDesktopNotification,
+    WindowFocusChanged(bool),
+    SetChatMuted {
+        chat_mid: String,
+        muted: bool,
+    },
+    SetChatFavorite {
+        chat_mid: String,
+        favorite: bool,
+    },
+    MarkChatRead {
+        chat_mid: String,
+    },
+    AnnounceMessage {
+        chat_mid: String,
+        message_id: String,
+        text: String,
+    },
+    RemoveAnnouncement {
+        chat_mid: String,
+        announcement_seq: i64,
+    },
+    ReconnectNow,
     Logout,
 }
 
@@ -444,6 +767,24 @@ pub enum BackendEvent {
         chat_mid: String,
         file_path: PathBuf,
     },
+    ReadReceiptsUpdated {
+        chat_mid: String,
+        receipts: Vec<ReadReceipt>,
+    },
+    MessageUnsent {
+        chat_mid: String,
+        message_id: String,
+    },
+    MessageReactionsUpdated {
+        chat_mid: String,
+        message_id: String,
+        reactions: Vec<MessageReaction>,
+    },
+    AnnouncementsLoaded {
+        chat_mid: String,
+        announcements: Vec<ChatAnnouncement>,
+    },
+    ConnectionStateChanged(ConnectionState),
     InfoToast(String),
     ErrorToast(String),
 }
@@ -516,5 +857,147 @@ mod tests {
         };
         assert_eq!(event.content_type_str(), "chatevent");
         assert_eq!(event.preview_text(), "สมชาย เชิญ นีน่า เข้ากลุ่ม");
+    }
+
+    #[test]
+    fn reaction_kind_roundtrips_and_has_thai_labels() {
+        for kind in ReactionKind::ALL {
+            assert_eq!(ReactionKind::from_str_lossy(kind.as_str()), Some(kind));
+            assert_eq!(
+                ReactionKind::from_str_lossy(&kind.as_str().to_ascii_uppercase()),
+                Some(kind)
+            );
+            assert!(!kind.emoji().is_empty());
+            assert!(!kind.label().is_empty());
+        }
+        assert_eq!(ReactionKind::from_str_lossy("unknown"), None);
+    }
+
+    #[test]
+    fn count_message_readers_handles_numeric_string_group_and_excludes_self() {
+        let mk = |id: &str, is_outgoing: bool, created_at: i64| ChatMessage {
+            id: id.to_string(),
+            chat_mid: "c_1".to_string(),
+            sender_mid: if is_outgoing { "u_me" } else { "u_a" }.to_string(),
+            sender_name: None,
+            is_outgoing,
+            content: MessageContent::Text("hi".to_string()),
+            created_at,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
+        };
+
+        // Numeric LINE message IDs
+        let m100 = mk("1000", true, 100);
+        let m200 = mk("2000", true, 200);
+        let incoming = mk("1500", false, 150);
+        let num_msgs = vec![m100.clone(), incoming.clone(), m200.clone()];
+        let num_receipts = vec![
+            ReadReceipt {
+                chat_mid: "c_1".to_string(),
+                reader_mid: "u_me".to_string(),
+                last_read_message_id: "9999".to_string(),
+                read_at: 999,
+            },
+            ReadReceipt {
+                chat_mid: "c_1".to_string(),
+                reader_mid: "u_a".to_string(),
+                last_read_message_id: "1500".to_string(),
+                read_at: 160,
+            },
+            ReadReceipt {
+                chat_mid: "c_1".to_string(),
+                reader_mid: "u_b".to_string(),
+                last_read_message_id: "2000".to_string(),
+                read_at: 210,
+            },
+            // Duplicate reader_mid should only count once
+            ReadReceipt {
+                chat_mid: "c_1".to_string(),
+                reader_mid: "u_b".to_string(),
+                last_read_message_id: "2500".to_string(),
+                read_at: 250,
+            },
+        ];
+
+        assert_eq!(count_message_readers(&incoming, &num_msgs, &num_receipts, Some("u_me")), 0);
+        assert_eq!(count_message_readers(&m100, &num_msgs, &num_receipts, Some("u_me")), 2);
+        assert_eq!(count_message_readers(&m200, &num_msgs, &num_receipts, Some("u_me")), 1);
+
+        // Mock string message IDs (exact match + timeline timestamp fallback + read_at fallback)
+        let s1 = mk("mock_out_1", true, 1000);
+        let s2 = mk("mock_out_2", true, 2000);
+        let s3 = mk("mock_out_3", true, 3000);
+        let str_msgs = vec![s1.clone(), s2.clone(), s3.clone()];
+        let str_receipts = vec![
+            ReadReceipt {
+                chat_mid: "c_1".to_string(),
+                reader_mid: "u_a".to_string(),
+                last_read_message_id: "mock_out_2".to_string(),
+                read_at: 2100,
+            },
+            ReadReceipt {
+                chat_mid: "c_1".to_string(),
+                reader_mid: "u_b".to_string(),
+                last_read_message_id: "unknown_future_id".to_string(),
+                read_at: 2500,
+            },
+        ];
+        assert_eq!(count_message_readers(&s1, &str_msgs, &str_receipts, Some("u_me")), 2);
+        assert_eq!(count_message_readers(&s2, &str_msgs, &str_receipts, Some("u_me")), 2);
+        assert_eq!(count_message_readers(&s3, &str_msgs, &str_receipts, Some("u_me")), 0);
+    }
+
+    #[test]
+    fn format_read_receipt_label_formats_user_and_group_chats() {
+        assert_eq!(format_read_receipt_label(ChatType::User, 0), None);
+        assert_eq!(format_read_receipt_label(ChatType::Group, 0), None);
+        assert_eq!(
+            format_read_receipt_label(ChatType::User, 1).as_deref(),
+            Some("อ่านแล้ว")
+        );
+        assert_eq!(
+            format_read_receipt_label(ChatType::Group, 3).as_deref(),
+            Some("อ่านแล้ว 3")
+        );
+        assert_eq!(
+            format_read_receipt_label(ChatType::Room, 2).as_deref(),
+            Some("อ่านแล้ว 2")
+        );
+    }
+
+    #[test]
+    fn aggregate_reactions_groups_in_canonical_order_and_marks_self() {
+        let reactions = vec![
+            MessageReaction {
+                reactor_mid: "u_bob".to_string(),
+                kind: ReactionKind::Omg,
+            },
+            MessageReaction {
+                reactor_mid: "u_me".to_string(),
+                kind: ReactionKind::Love,
+            },
+            MessageReaction {
+                reactor_mid: "u_alice".to_string(),
+                kind: ReactionKind::Nice,
+            },
+            MessageReaction {
+                reactor_mid: "u_charlie".to_string(),
+                kind: ReactionKind::Love,
+            },
+        ];
+
+        let agg = aggregate_reactions(&reactions, Some("u_me"));
+        assert_eq!(
+            agg,
+            vec![
+                (ReactionKind::Nice, 1, false),
+                (ReactionKind::Love, 2, true),
+                (ReactionKind::Omg, 1, false),
+            ]
+        );
+        assert!(aggregate_reactions(&[], Some("u_me")).is_empty());
     }
 }

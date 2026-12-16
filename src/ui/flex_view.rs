@@ -1,9 +1,10 @@
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use egui::load::TexturePoll;
 use egui::{
-    vec2, Button, Color32, CornerRadius, Frame, Image, Label, Margin, RichText, ScrollArea, Stroke,
-    Ui,
+    vec2, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Image, Label, Margin, Rect,
+    RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -303,6 +304,106 @@ fn render_bubble_section(
     });
 }
 
+fn render_remote_flex_image(
+    ui: &mut Ui,
+    url: &str,
+    max_size: Vec2,
+    corner_radius: CornerRadius,
+    is_icon: bool,
+    palette: &LinePalette,
+) {
+    let trimmed = url.trim();
+    let size_id = Id::new(("lazy_flex_img_size", trimmed));
+    let remembered_size = if is_icon {
+        max_size
+    } else {
+        ui.ctx()
+            .data(|d| d.get_temp::<Vec2>(size_id))
+            .unwrap_or_else(|| vec2(max_size.x.min(220.0), max_size.y.min(130.0)))
+    };
+    let candidate_rect = Rect::from_min_size(ui.cursor().min, remembered_size);
+    if !crate::ui::is_rect_near_viewport(
+        candidate_rect,
+        ui.clip_rect(),
+        crate::ui::LAZY_IMAGE_PRELOAD_MARGIN_PX,
+    ) {
+        let (rect, _) = ui.allocate_exact_size(remembered_size, Sense::hover());
+        if !is_icon {
+            ui.painter()
+                .rect_filled(rect, corner_radius, palette.surface_subtle);
+        }
+        return;
+    }
+
+    match Image::new(trimmed).load_for_size(ui.ctx(), max_size) {
+        Ok(TexturePoll::Ready { .. }) => {
+            let widget = if is_icon {
+                Image::new(trimmed)
+                    .fit_to_exact_size(max_size)
+                    .corner_radius(corner_radius)
+            } else {
+                Image::new(trimmed)
+                    .fit_to_original_size(1.0)
+                    .max_width(max_size.x)
+                    .max_height(max_size.y)
+                    .corner_radius(corner_radius)
+            };
+            let resp = ui.add(widget);
+            if !is_icon {
+                let rendered_size = resp.rect.size();
+                if rendered_size.x > 16.0 && rendered_size.y > 16.0 {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(size_id, rendered_size));
+                }
+            }
+        }
+        Ok(TexturePoll::Pending { .. }) => {
+            if is_icon {
+                ui.allocate_exact_size(max_size, Sense::hover());
+            } else {
+                Frame::new()
+                    .fill(palette.surface_subtle)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(corner_radius)
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_size(vec2(max_size.x.min(120.0), 48.0_f32.min(max_size.y)));
+                        ui.centered_and_justified(|ui| {
+                            ui.spinner();
+                        });
+                    });
+            }
+        }
+        Err(_) => {
+            if is_icon {
+                return;
+            }
+            let resp = ui
+                .scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
+                    Frame::new()
+                        .fill(palette.surface_subtle)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(corner_radius)
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("ไม่สามารถโหลดรูปภาพได้ • ลองใหม่")
+                                    .small()
+                                    .color(palette.muted_text),
+                            );
+                        });
+                })
+                .response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("คลิกเพื่อลองโหลดรูปภาพใหม่");
+            if resp.clicked() {
+                ui.ctx().forget_image(trimmed);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_hero(
     ui: &mut Ui,
@@ -317,12 +418,13 @@ fn render_hero(
         Some("image") => {
             if let Some(url) = hero.get("url").and_then(Value::as_str) {
                 if is_safe_http_url(url) {
-                    ui.add(
-                        Image::new(url.trim())
-                            .fit_to_original_size(1.0)
-                            .max_width(card_w)
-                            .max_height(200.0)
-                            .corner_radius(CornerRadius::same(4)),
+                    render_remote_flex_image(
+                        ui,
+                        url,
+                        vec2(card_w, 200.0),
+                        CornerRadius::same(4),
+                        false,
+                        palette,
                     );
                 }
             }
@@ -459,12 +561,13 @@ fn render_flex_component(
                 if is_safe_http_url(url) {
                     let max_w = flex_image_size(comp.get("size").and_then(Value::as_str))
                         .min(ui.available_width().max(48.0));
-                    ui.add(
-                        Image::new(url.trim())
-                            .fit_to_original_size(1.0)
-                            .max_width(max_w)
-                            .max_height(180.0)
-                            .corner_radius(CornerRadius::same(6)),
+                    render_remote_flex_image(
+                        ui,
+                        url,
+                        vec2(max_w, 180.0),
+                        CornerRadius::same(6),
+                        false,
+                        palette,
                     );
                 }
             }
@@ -473,7 +576,14 @@ fn render_flex_component(
             if let Some(url) = comp.get("url").and_then(Value::as_str) {
                 if is_safe_http_url(url) {
                     let dim = flex_font_size(comp.get("size").and_then(Value::as_str));
-                    ui.add(Image::new(url.trim()).fit_to_exact_size(vec2(dim, dim)));
+                    render_remote_flex_image(
+                        ui,
+                        url,
+                        vec2(dim, dim),
+                        CornerRadius::ZERO,
+                        true,
+                        palette,
+                    );
                 }
             }
         }
@@ -603,6 +713,7 @@ fn dispatch_flex_action(
                 on_cmd(UiCommand::SendText {
                     chat_mid: chat_mid.to_string(),
                     text,
+                    reply_to_message_id: None,
                 });
             }
         }

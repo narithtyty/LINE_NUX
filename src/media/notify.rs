@@ -1,0 +1,351 @@
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{bail, Context, Result};
+use ashpd::desktop::notification::{Category, Notification, NotificationProxy, Priority};
+use ashpd::desktop::Icon;
+use tracing::debug;
+
+use crate::domain::{ChatMessage, DesktopNotificationConfig};
+
+const MAX_NOTIFICATION_BODY_CHARS: usize = 140;
+static NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Determine whether an incoming message should trigger a Linux OS desktop notification.
+pub fn should_send_desktop_notification(
+    cfg: DesktopNotificationConfig,
+    msg: &ChatMessage,
+    active_chat_mid: Option<&str>,
+    window_focused: bool,
+    existed_before: bool,
+    chat_muted: bool,
+) -> bool {
+    if !cfg.enabled || msg.is_outgoing || msg.is_unsent || existed_before || chat_muted {
+        return false;
+    }
+    if window_focused && cfg.mute_active_chat && active_chat_mid == Some(msg.chat_mid.as_str()) {
+        return false;
+    }
+    true
+}
+
+/// Format `(title, body)` for a desktop notification, optionally hiding message preview text
+/// and truncating long bodies cleanly to 140 Unicode characters with `"…"`.
+pub fn format_notification_payload(
+    chat_name: Option<&str>,
+    msg: &ChatMessage,
+    hide_preview: bool,
+) -> (String, String) {
+    let title = chat_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            msg.sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("LINE_NUX")
+        .to_string();
+
+    if hide_preview {
+        return (title, "มีข้อความใหม่".to_string());
+    }
+
+    let raw_preview = msg
+        .content
+        .preview_text()
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string();
+    let preview = if raw_preview.is_empty() {
+        "มีข้อความใหม่".to_string()
+    } else {
+        raw_preview
+    };
+
+    let sender = msg
+        .sender_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let combined = match sender {
+        Some(s) if s != title => format!("{s}: {preview}"),
+        _ => preview,
+    };
+
+    (title, truncate_chars(&combined, MAX_NOTIFICATION_BODY_CHARS))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+/// Send a Linux OS desktop notification via XDG Desktop Portal (`ashpd`), falling back to
+/// `notify-send` when the portal is unavailable.
+pub async fn send_desktop_notification(
+    title: &str,
+    body: &str,
+    icon_path: Option<&Path>,
+) -> Result<()> {
+    let portal_res = send_via_portal(title, body, icon_path).await;
+    if portal_res.is_ok() {
+        return Ok(());
+    }
+    if let Err(portal_err) = &portal_res {
+        debug!("XDG Notification portal failed, falling back to notify-send: {portal_err}");
+    }
+
+    let title_owned = title.to_string();
+    let body_owned = body.to_string();
+    let icon_owned = icon_path.map(Path::to_path_buf);
+
+    tokio::task::spawn_blocking(move || {
+        let icon_arg = icon_owned
+            .as_deref()
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "line-nux".to_string());
+
+        let status = Command::new("notify-send")
+            .args([
+                "--app-name=LINE_NUX",
+                "--category=im.received",
+                &format!("--icon={icon_arg}"),
+                "--",
+                &title_owned,
+                &body_owned,
+            ])
+            .status()
+            .context("failed to execute notify-send")?;
+
+        if !status.success() {
+            bail!("notify-send exited with status {status}");
+        }
+        Ok(())
+    })
+    .await
+    .context("notify-send task panicked")?
+}
+
+async fn send_via_portal(title: &str, body: &str, icon_path: Option<&Path>) -> Result<()> {
+    let proxy = NotificationProxy::new()
+        .await
+        .context("failed to connect to XDG Notification portal")?;
+    let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = format!("line-nux-{seq}");
+
+    let mut notification = Notification::new(title)
+        .body(body)
+        .category(Category::ImMessage)
+        .priority(Priority::Normal);
+
+    let icon = icon_path
+        .and_then(|p| std::fs::read(p).ok())
+        .filter(|bytes| !bytes.is_empty())
+        .map(Icon::Bytes)
+        .unwrap_or_else(|| Icon::with_names(["line-nux", "mail-unread"]));
+    notification = notification.icon(icon);
+
+    proxy
+        .add_notification(&id, notification)
+        .await
+        .context("XDG Notification portal add_notification failed")?;
+    Ok(())
+}
+
+/// Non-blocking Linux OS desktop notification dispatcher.
+#[derive(Debug, Default)]
+pub struct DesktopNotifier;
+
+impl DesktopNotifier {
+    pub fn new() -> Self {
+        Self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify_incoming(
+        &self,
+        cfg: DesktopNotificationConfig,
+        chat_name: Option<String>,
+        msg: &ChatMessage,
+        active_chat_mid: Option<&str>,
+        window_focused: bool,
+        existed_before: bool,
+        chat_muted: bool,
+    ) {
+        if !should_send_desktop_notification(
+            cfg,
+            msg,
+            active_chat_mid,
+            window_focused,
+            existed_before,
+            chat_muted,
+        ) {
+            return;
+        }
+        let (title, body) = format_notification_payload(chat_name.as_deref(), msg, cfg.hide_preview);
+        tokio::spawn(async move {
+            if let Err(err) = send_desktop_notification(&title, &body, None).await {
+                debug!("Desktop notification dispatch failed: {err:#}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::MessageContent;
+
+    fn sample_msg(chat_mid: &str, sender: Option<&str>, text: &str) -> ChatMessage {
+        ChatMessage {
+            id: "m_1".to_string(),
+            chat_mid: chat_mid.to_string(),
+            sender_mid: "u_sender".to_string(),
+            sender_name: sender.map(str::to_string),
+            is_outgoing: false,
+            content: MessageContent::Text(text.to_string()),
+            created_at: 1000,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn should_send_desktop_notification_covers_all_guard_conditions() {
+        let cfg = DesktopNotificationConfig::default();
+        let msg = sample_msg("u_mint", Some("น้องมิ้นท์"), "สวัสดีครับ");
+
+        // Disabled globally -> false
+        let disabled = DesktopNotificationConfig {
+            enabled: false,
+            ..cfg
+        };
+        assert!(!should_send_desktop_notification(
+            disabled,
+            &msg,
+            None,
+            false,
+            false,
+            false
+        ));
+
+        // Outgoing -> false
+        let mut outgoing = msg.clone();
+        outgoing.is_outgoing = true;
+        assert!(!should_send_desktop_notification(
+            cfg, &outgoing, None, false, false, false
+        ));
+
+        // Unsent -> false
+        let mut unsent = msg.clone();
+        unsent.is_unsent = true;
+        assert!(!should_send_desktop_notification(
+            cfg, &unsent, None, false, false, false
+        ));
+
+        // Duplicate (existed_before) -> false
+        assert!(!should_send_desktop_notification(
+            cfg, &msg, None, false, true, false
+        ));
+
+        // Muted chat -> false
+        assert!(!should_send_desktop_notification(
+            cfg, &msg, None, false, false, true
+        ));
+
+        // Focused + active chat + mute_active_chat -> false
+        assert!(!should_send_desktop_notification(
+            cfg,
+            &msg,
+            Some("u_mint"),
+            true,
+            false,
+            false
+        ));
+
+        // Unfocused + active chat -> true (window is in background!)
+        assert!(should_send_desktop_notification(
+            cfg,
+            &msg,
+            Some("u_mint"),
+            false,
+            false,
+            false
+        ));
+
+        // Focused + different chat -> true
+        assert!(should_send_desktop_notification(
+            cfg,
+            &msg,
+            Some("u_alice"),
+            true,
+            false,
+            false
+        ));
+
+        // Focused + active chat with mute_active_chat=false -> true
+        let allow_active = DesktopNotificationConfig {
+            mute_active_chat: false,
+            ..cfg
+        };
+        assert!(should_send_desktop_notification(
+            allow_active,
+            &msg,
+            Some("u_mint"),
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn format_notification_payload_handles_user_group_hide_preview_and_thai_truncation() {
+        // 1:1 chat: sender equals chat name -> no redundant prefix
+        let dm = sample_msg("u_mint", Some("น้องมิ้นท์"), "ไปกินกาแฟกันไหม");
+        assert_eq!(
+            format_notification_payload(Some("น้องมิ้นท์"), &dm, false),
+            ("น้องมิ้นท์".to_string(), "ไปกินกาแฟกันไหม".to_string())
+        );
+
+        // Group chat: sender differs from chat name -> "{sender}: {preview}"
+        let group = sample_msg("c_rust", Some("สมชาย"), "ปล่อย v0.2.0 แล้วครับ!");
+        assert_eq!(
+            format_notification_payload(Some("กลุ่ม Rust Thailand"), &group, false),
+            (
+                "กลุ่ม Rust Thailand".to_string(),
+                "สมชาย: ปล่อย v0.2.0 แล้วครับ!".to_string()
+            )
+        );
+
+        // Hide preview privacy mode
+        assert_eq!(
+            format_notification_payload(Some("น้องมิ้นท์"), &dm, true),
+            ("น้องมิ้นท์".to_string(), "มีข้อความใหม่".to_string())
+        );
+
+        // Missing chat name falls back to sender_name, then LINE_NUX
+        let anon = sample_msg("u_x", None, "hello");
+        assert_eq!(
+            format_notification_payload(None, &anon, false),
+            ("LINE_NUX".to_string(), "hello".to_string())
+        );
+
+        // Long Thai text safely truncates on Unicode char boundary to <= 140 chars ending with "…"
+        let long_thai = "ก".repeat(200);
+        let long_msg = sample_msg("u_mint", Some("น้องมิ้นท์"), &long_thai);
+        let (_, body) = format_notification_payload(Some("น้องมิ้นท์"), &long_msg, false);
+        assert_eq!(body.chars().count(), MAX_NOTIFICATION_BODY_CHARS);
+        assert!(body.ends_with('…'));
+    }
+}

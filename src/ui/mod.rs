@@ -19,15 +19,15 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeZone};
 use egui::{
-    Align2, Area, CentralPanel, CornerRadius, Frame, Id, Key, Margin, Modifiers, Order, RichText,
-    SidePanel, Stroke,
+    Align, Align2, Area, Button, CentralPanel, CornerRadius, CursorIcon, Frame, Id, Key, Layout,
+    Margin, Modifiers, Order, RichText, SidePanel, Stroke, TopBottomPanel,
 };
 
 use crate::bridge::BridgeHandle;
 use crate::config::AppPaths;
 use crate::domain::{
-    default_sticker_packs, AuthState, BackendEvent, ChatMessage, ChatSummary, MessageContent,
-    SearchHit, StickerPack, UiCommand,
+    default_sticker_packs, AuthState, BackendEvent, ChatAnnouncement, ChatMessage, ChatSummary,
+    ConnectionState, MessageContent, ReadReceipt, SearchHit, StickerPack, UiCommand,
 };
 use crate::ui::chat_list::ChatFilterTab;
 use crate::ui::chat_view::{ChatViewAction, ChatViewState, ImagePreviewState, StagedAttachment};
@@ -69,6 +69,35 @@ pub(crate) fn compute_layout_mode(screen_width: f32) -> LayoutMode {
     } else {
         LayoutMode::Compact
     }
+}
+
+/// Format the native desktop window title with a total unread count badge prefix.
+pub fn format_window_title(is_mock: bool, total_unread: u32) -> String {
+    let base = if is_mock {
+        "LINE_NUX (Mock Demo)"
+    } else {
+        "LINE_NUX"
+    };
+    if total_unread == 0 {
+        base.to_string()
+    } else if total_unread > 99 {
+        format!("(99+) {base}")
+    } else {
+        format!("({total_unread}) {base}")
+    }
+}
+
+/// Vertical preload buffer (in logical pixels) outside the scroll viewport where images
+/// start decoding/fetching before entering the visible region.
+pub(crate) const LAZY_IMAGE_PRELOAD_MARGIN_PX: f32 = 280.0;
+
+/// Return `true` when `rect` intersects `clip_rect` expanded vertically by `margin` px.
+/// If `clip_rect` is non-positive/uninitialized (e.g., headless layout probes), returns `true`.
+pub(crate) fn is_rect_near_viewport(rect: egui::Rect, clip_rect: egui::Rect, margin: f32) -> bool {
+    if !clip_rect.is_positive() {
+        return true;
+    }
+    rect.intersects(clip_rect.expand2(egui::vec2(0.0, margin.max(0.0))))
 }
 
 /// Convert a local filesystem path into a `file://` URI accepted by `egui_extras` image loaders.
@@ -137,6 +166,9 @@ pub(crate) struct UiState {
     pub chats: Vec<ChatSummary>,
     pub tab_manager: TabManager,
     pub messages_by_chat: HashMap<String, Vec<ChatMessage>>,
+    pub read_receipts_by_chat: HashMap<String, Vec<ReadReceipt>>,
+    pub announcements_by_chat: HashMap<String, Vec<ChatAnnouncement>>,
+    pub connection_state: ConnectionState,
     pub sticker_packs: Vec<StickerPack>,
     pub selected_sticker_pack: usize,
     pub sticker_paths: HashMap<String, PathBuf>,
@@ -161,6 +193,9 @@ impl Default for UiState {
             chats: Vec::new(),
             tab_manager: TabManager::default(),
             messages_by_chat: HashMap::new(),
+            read_receipts_by_chat: HashMap::new(),
+            announcements_by_chat: HashMap::new(),
+            connection_state: ConnectionState::default(),
             sticker_packs: default_sticker_packs(),
             selected_sticker_pack: 0,
             sticker_paths: HashMap::new(),
@@ -192,6 +227,9 @@ impl UiState {
                     AuthState::LoggedOut => {
                         self.tab_manager.clear();
                         self.messages_by_chat.clear();
+                        self.read_receipts_by_chat.clear();
+                        self.announcements_by_chat.clear();
+                        self.connection_state = ConnectionState::Connected;
                         self.qr_url = None;
                         self.search_results.clear();
                         self.search_query.clear();
@@ -264,7 +302,7 @@ impl UiState {
                     prefix.append(entry);
                     *entry = prefix;
                 } else {
-                    // Preserve any already-hydrated local_paths and video previews from existing in-memory messages.
+                    // Preserve any already-hydrated local_paths, video previews, replies, unsent flags, and reactions.
                     let existing_paths: HashMap<String, PathBuf> = entry
                         .iter()
                         .filter_map(|m| extract_local_path(&m.content).map(|p| (m.id.clone(), p)))
@@ -273,6 +311,22 @@ impl UiState {
                         .iter()
                         .filter_map(|m| {
                             extract_video_preview_path(&m.content).map(|p| (m.id.clone(), p))
+                        })
+                        .collect();
+                    let existing_meta: HashMap<
+                        String,
+                        (Option<String>, bool, Vec<crate::domain::MessageReaction>),
+                    > = entry
+                        .iter()
+                        .map(|m| {
+                            (
+                                m.id.clone(),
+                                (
+                                    m.reply_to_message_id.clone(),
+                                    m.is_unsent,
+                                    m.reactions.clone(),
+                                ),
+                            )
                         })
                         .collect();
 
@@ -285,6 +339,18 @@ impl UiState {
                         if extract_video_preview_path(&msg.content).is_none() {
                             if let Some(cached_prev) = existing_vprevs.get(&msg.id) {
                                 apply_video_preview_path(&mut msg.content, cached_prev.clone());
+                            }
+                        }
+                        if let Some((reply_id, was_unsent, reactions)) = existing_meta.get(&msg.id)
+                        {
+                            if msg.reply_to_message_id.is_none() {
+                                msg.reply_to_message_id = reply_id.clone();
+                            }
+                            if *was_unsent {
+                                msg.is_unsent = true;
+                                msg.reactions.clear();
+                            } else if msg.reactions.is_empty() && !reactions.is_empty() {
+                                msg.reactions = reactions.clone();
                             }
                         }
                     }
@@ -319,6 +385,15 @@ impl UiState {
                             {
                                 apply_video_preview_path(&mut msg.content, cached_prev);
                             }
+                        }
+                        if msg.reply_to_message_id.is_none() {
+                            msg.reply_to_message_id = existing.reply_to_message_id.clone();
+                        }
+                        if existing.is_unsent {
+                            msg.is_unsent = true;
+                            msg.reactions.clear();
+                        } else if msg.reactions.is_empty() && !existing.reactions.is_empty() {
+                            msg.reactions = existing.reactions.clone();
                         }
                         *existing = msg;
                     }
@@ -463,6 +538,66 @@ impl UiState {
                 }
             }
 
+            BackendEvent::ReadReceiptsUpdated { chat_mid, receipts } => {
+                self.read_receipts_by_chat.insert(chat_mid, receipts);
+            }
+
+            BackendEvent::AnnouncementsLoaded {
+                chat_mid,
+                announcements,
+            } => {
+                self.announcements_by_chat.insert(chat_mid, announcements);
+            }
+
+            BackendEvent::MessageUnsent {
+                chat_mid,
+                message_id,
+            } => {
+                if let Some(messages) = self.messages_by_chat.get_mut(&chat_mid) {
+                    for msg in messages {
+                        if msg.id == message_id {
+                            msg.is_unsent = true;
+                            msg.reactions.clear();
+                        }
+                    }
+                } else {
+                    for messages in self.messages_by_chat.values_mut() {
+                        for msg in messages {
+                            if msg.id == message_id {
+                                msg.is_unsent = true;
+                                msg.reactions.clear();
+                            }
+                        }
+                    }
+                }
+            }
+
+            BackendEvent::MessageReactionsUpdated {
+                chat_mid,
+                message_id,
+                reactions,
+            } => {
+                if let Some(messages) = self.messages_by_chat.get_mut(&chat_mid) {
+                    for msg in messages {
+                        if msg.id == message_id {
+                            msg.reactions = reactions.clone();
+                        }
+                    }
+                } else {
+                    for messages in self.messages_by_chat.values_mut() {
+                        for msg in messages {
+                            if msg.id == message_id {
+                                msg.reactions = reactions.clone();
+                            }
+                        }
+                    }
+                }
+            }
+
+            BackendEvent::ConnectionStateChanged(state) => {
+                self.connection_state = state;
+            }
+
             BackendEvent::InfoToast(msg) => {
                 self.toast = Some((msg, ToastKind::Info, Instant::now()));
             }
@@ -585,6 +720,8 @@ pub struct LineNuxApp {
     settings_modal: SettingsModalState,
     sidebar_visible: bool,
     last_applied_theme: Option<(bool, AccentPreset, FontScale, bool)>,
+    last_window_title: String,
+    last_window_focused: Option<bool>,
     active_tab: ChatFilterTab,
     quick_switcher: QuickSwitcherState,
     focus_search_requested: bool,
@@ -609,6 +746,12 @@ impl LineNuxApp {
         let (toast_tx, toast_rx) = mpsc::channel();
         let settings = UiSettings::load(&paths.config_dir);
         let system_dark_mode = detect_system_dark_mode();
+        bridge.send(UiCommand::UpdateNotificationSound(
+            settings.notification_sound_config(),
+        ));
+        bridge.send(UiCommand::UpdateDesktopNotification(
+            settings.desktop_notification_config(),
+        ));
         bridge.send(UiCommand::RestoreSession);
 
         Self {
@@ -621,6 +764,8 @@ impl LineNuxApp {
             settings_modal: SettingsModalState::default(),
             sidebar_visible: true,
             last_applied_theme: None,
+            last_window_title: format_window_title(is_mock, 0),
+            last_window_focused: None,
             active_tab: ChatFilterTab::All,
             quick_switcher: QuickSwitcherState::default(),
             focus_search_requested: false,
@@ -635,6 +780,12 @@ impl LineNuxApp {
     }
 
     fn persist_settings(&self) {
+        self.bridge.send(UiCommand::UpdateNotificationSound(
+            self.settings.notification_sound_config(),
+        ));
+        self.bridge.send(UiCommand::UpdateDesktopNotification(
+            self.settings.desktop_notification_config(),
+        ));
         if let Err(err) = self.settings.save(&self.paths.config_dir) {
             tracing::warn!(error = %err, "Failed to persist UI settings");
         }
@@ -875,6 +1026,24 @@ impl LineNuxApp {
                     .state
                     .chat_view_states
                     .get(&active_mid)
+                    .is_some_and(|vs| vs.confirm_unsend_msg_id.is_some())
+                {
+                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
+                        vs.confirm_unsend_msg_id = None;
+                    }
+                } else if self
+                    .state
+                    .chat_view_states
+                    .get(&active_mid)
+                    .is_some_and(|vs| vs.reaction_picker_msg_id.is_some())
+                {
+                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
+                        vs.reaction_picker_msg_id = None;
+                    }
+                } else if self
+                    .state
+                    .chat_view_states
+                    .get(&active_mid)
                     .is_some_and(|vs| vs.in_chat_search_open)
                 {
                     if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
@@ -889,6 +1058,15 @@ impl LineNuxApp {
                     .is_some()
                 {
                     // Dismissed staged attachment for active tab.
+                } else if self
+                    .state
+                    .chat_view_states
+                    .get(&active_mid)
+                    .is_some_and(|vs| vs.reply_target_id.is_some())
+                {
+                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
+                        vs.reply_target_id = None;
+                    }
                 } else if self
                     .state
                     .chat_view_states
@@ -979,6 +1157,27 @@ impl eframe::App for LineNuxApp {
         self.drain_channels();
         ctx.input_mut(|i| normalize_ime_commit_events(&mut i.events));
 
+        // Sync native window unread badge title when total unread count changes
+        let total_unread_for_title: u32 = if matches!(self.state.auth_state, AuthState::LoggedIn { .. })
+        {
+            self.state.chats.iter().map(|c| c.unread_count).sum()
+        } else {
+            0
+        };
+        let desired_title = format_window_title(self.is_mock, total_unread_for_title);
+        if desired_title != self.last_window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
+            self.last_window_title = desired_title;
+        }
+
+        // Track OS window focus transitions for desktop notification suppression & auto-read
+        if let Some(focused) = ctx.input(|i| i.viewport().focused) {
+            if self.last_window_focused != Some(focused) {
+                self.last_window_focused = Some(focused);
+                self.bridge.send(UiCommand::WindowFocusChanged(focused));
+            }
+        }
+
         let effective_dark = self.settings.effective_dark_mode(self.system_dark_mode);
         let desired_theme = (
             effective_dark,
@@ -994,6 +1193,11 @@ impl eframe::App for LineNuxApp {
                 self.settings.font_scale,
                 self.settings.animations_enabled,
             );
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if effective_dark {
+                egui::SystemTheme::Dark
+            } else {
+                egui::SystemTheme::Light
+            }));
             self.last_applied_theme = Some(desired_theme);
         }
         let palette =
@@ -1017,6 +1221,71 @@ impl eframe::App for LineNuxApp {
                 my_mid,
                 display_name,
             } => {
+                if !matches!(self.state.connection_state, ConnectionState::Connected) {
+                    let (banner_bg, banner_fg, status_text) = match &self.state.connection_state {
+                        ConnectionState::Reconnecting { attempt } => (
+                            palette.warning_bg,
+                            palette.warning_text,
+                            format!("กำลังเชื่อมต่อใหม่... (ครั้งที่ {attempt})"),
+                        ),
+                        ConnectionState::Disconnected(reason) => (
+                            palette.error_bg,
+                            palette.error_text,
+                            if reason.trim().is_empty() {
+                                "ขาดการเชื่อมต่อจากเซิร์ฟเวอร์ LINE".to_string()
+                            } else {
+                                format!("ขาดการเชื่อมต่อ: {reason}")
+                            },
+                        ),
+                        ConnectionState::Connected => unreachable!(),
+                    };
+
+                    TopBottomPanel::top("connection_status_banner")
+                        .frame(
+                            Frame::new()
+                                .fill(banner_bg)
+                                .inner_margin(Margin::symmetric(14, 6)),
+                        )
+                        .show(ctx, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("เชื่อมต่อใหม่")
+                                                    .small()
+                                                    .strong()
+                                                    .color(banner_fg),
+                                            )
+                                            .fill(palette.surface_bg)
+                                            .stroke(Stroke::new(1.0_f32, banner_fg))
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        on_cmd(UiCommand::ReconnectNow);
+                                    }
+
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        if matches!(
+                                            self.state.connection_state,
+                                            ConnectionState::Reconnecting { .. }
+                                        ) {
+                                            ui.spinner();
+                                        }
+                                        ui.label(
+                                            RichText::new(status_text)
+                                                .small()
+                                                .strong()
+                                                .color(banner_fg),
+                                        );
+                                    });
+                                });
+                            });
+                        });
+                }
+
                 let my_avatar_path = self
                     .state
                     .chats
@@ -1162,6 +1431,16 @@ impl eframe::App for LineNuxApp {
                     .and_then(|mid| self.state.messages_by_chat.get(mid))
                     .cloned()
                     .unwrap_or_default();
+                let read_receipts_slice: Vec<ReadReceipt> = active_mid
+                    .as_deref()
+                    .and_then(|mid| self.state.read_receipts_by_chat.get(mid))
+                    .cloned()
+                    .unwrap_or_default();
+                let announcements_slice: Vec<ChatAnnouncement> = active_mid
+                    .as_deref()
+                    .and_then(|mid| self.state.announcements_by_chat.get(mid))
+                    .cloned()
+                    .unwrap_or_default();
 
                 let mut fallback_draft = String::new();
                 let draft_ref = if let Some(mid) = active_mid.as_ref() {
@@ -1260,6 +1539,9 @@ impl eframe::App for LineNuxApp {
                                 ui,
                                 selected_chat.as_ref(),
                                 &messages_slice,
+                                &read_receipts_slice,
+                                &announcements_slice,
+                                Some(my_mid.as_str()),
                                 self.settings.chat_density,
                                 active_is_pinned,
                                 is_compact,
@@ -1443,6 +1725,8 @@ mod tests {
             last_message_at: 1_700_000_000_000,
             unread_count: 1,
             is_e2ee_enabled: true,
+            is_muted: false,
+            is_favorite: false,
         }]));
 
         state.apply_event(BackendEvent::MessagesLoaded {
@@ -1460,6 +1744,9 @@ mod tests {
                     },
                     created_at: 100,
                     is_e2ee: true,
+                    reply_to_message_id: None,
+                    is_unsent: false,
+                    reactions: Vec::new(),
                 },
                 ChatMessage {
                     id: "m_stk".to_string(),
@@ -1474,6 +1761,9 @@ mod tests {
                     },
                     created_at: 200,
                     is_e2ee: true,
+                    reply_to_message_id: None,
+                    is_unsent: false,
+                    reactions: Vec::new(),
                 },
             ],
             prepend: false,
@@ -1530,6 +1820,9 @@ mod tests {
             content: MessageContent::Text("second".to_string()),
             created_at: 2000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         };
         let m1 = ChatMessage {
             id: "m1".to_string(),
@@ -1540,6 +1833,9 @@ mod tests {
             content: MessageContent::Text("first".to_string()),
             created_at: 1000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         };
         let m2_updated = ChatMessage {
             content: MessageContent::Text("second-updated".to_string()),
@@ -1580,6 +1876,9 @@ mod tests {
                     },
                     created_at: 100,
                     is_e2ee: true,
+                    reply_to_message_id: None,
+                    is_unsent: false,
+                    reactions: Vec::new(),
                 },
                 ChatMessage {
                     id: "m_aud".to_string(),
@@ -1594,6 +1893,9 @@ mod tests {
                     },
                     created_at: 200,
                     is_e2ee: true,
+                    reply_to_message_id: None,
+                    is_unsent: false,
+                    reactions: Vec::new(),
                 },
                 ChatMessage {
                     id: "m_file".to_string(),
@@ -1609,6 +1911,9 @@ mod tests {
                     },
                     created_at: 300,
                     is_e2ee: false,
+                    reply_to_message_id: None,
+                    is_unsent: false,
+                    reactions: Vec::new(),
                 },
             ],
             prepend: false,
@@ -1756,6 +2061,9 @@ mod tests {
             content: MessageContent::Text("ส่งข้อความ E2EE สำเร็จ".to_string()),
             created_at: 5_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         };
         state.apply_event(BackendEvent::MessageReceived(outgoing_text.clone()));
 
@@ -1771,6 +2079,9 @@ mod tests {
             content: MessageContent::Unsupported("Encrypted message".to_string()),
             created_at: 5_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         };
         state.apply_event(BackendEvent::MessageReceived(unsupported_echo));
 
@@ -1801,6 +2112,9 @@ mod tests {
             },
             created_at: 6_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         }));
         assert!(!state.scroll_to_bottom_frames.contains_key("u_mint"));
 
@@ -1994,6 +2308,9 @@ mod tests {
             content: MessageContent::Text("มีข้อความใหม่".to_string()),
             created_at: 10_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         }));
 
         assert!(!state.scroll_to_bottom_frames.contains_key("u_mint"));
@@ -2011,6 +2328,9 @@ mod tests {
             content: MessageContent::Text("ตอบกลับ".to_string()),
             created_at: 11_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         }));
 
         assert_eq!(state.scroll_to_bottom_frames.get("u_mint"), Some(&4));
@@ -2030,5 +2350,158 @@ mod tests {
         assert_eq!(compute_layout_mode(1366.0), LayoutMode::Large);
         assert_eq!(compute_layout_mode(1920.0), LayoutMode::Large);
         assert_eq!(compute_layout_mode(2560.0), LayoutMode::Large);
+    }
+
+    #[test]
+    fn read_receipts_and_connection_state_update_and_reset_on_logout() {
+        let mut state = UiState::default();
+        assert_eq!(state.connection_state, ConnectionState::Connected);
+        assert!(state.read_receipts_by_chat.is_empty());
+
+        let receipt = ReadReceipt {
+            chat_mid: "u_mint".to_string(),
+            reader_mid: "u_mint".to_string(),
+            last_read_message_id: "msg_1".to_string(),
+            read_at: 1000,
+        };
+        state.apply_event(BackendEvent::ReadReceiptsUpdated {
+            chat_mid: "u_mint".to_string(),
+            receipts: vec![receipt.clone()],
+        });
+        assert_eq!(
+            state.read_receipts_by_chat.get("u_mint"),
+            Some(&vec![receipt])
+        );
+
+        state.apply_event(BackendEvent::ConnectionStateChanged(
+            ConnectionState::Reconnecting { attempt: 2 },
+        ));
+        assert_eq!(
+            state.connection_state,
+            ConnectionState::Reconnecting { attempt: 2 }
+        );
+
+        state.apply_event(BackendEvent::AuthStateChanged(AuthState::LoggedOut));
+        assert!(state.read_receipts_by_chat.is_empty());
+        assert_eq!(state.connection_state, ConnectionState::Connected);
+    }
+
+    #[test]
+    fn message_unsent_and_reactions_updated_mutate_and_survive_resync() {
+        use crate::domain::{MessageReaction, ReactionKind};
+
+        let mut state = UiState::default();
+        let m1 = ChatMessage {
+            id: "m1".to_string(),
+            chat_mid: "u_mint".to_string(),
+            sender_mid: "u_me".to_string(),
+            sender_name: Some("Me".to_string()),
+            is_outgoing: true,
+            content: MessageContent::Text("สวัสดีครับ".to_string()),
+            created_at: 1000,
+            is_e2ee: true,
+            reply_to_message_id: Some("m0".to_string()),
+            is_unsent: false,
+            reactions: Vec::new(),
+        };
+        state.apply_event(BackendEvent::MessageReceived(m1.clone()));
+
+        let rx = vec![MessageReaction {
+            reactor_mid: "u_mint".to_string(),
+            kind: ReactionKind::Love,
+        }];
+        state.apply_event(BackendEvent::MessageReactionsUpdated {
+            chat_mid: "u_mint".to_string(),
+            message_id: "m1".to_string(),
+            reactions: rx.clone(),
+        });
+        assert_eq!(state.messages_by_chat["u_mint"][0].reactions, rx);
+
+        // Unsend marks is_unsent = true and clears reactions
+        state.apply_event(BackendEvent::MessageUnsent {
+            chat_mid: "u_mint".to_string(),
+            message_id: "m1".to_string(),
+        });
+        assert!(state.messages_by_chat["u_mint"][0].is_unsent);
+        assert!(state.messages_by_chat["u_mint"][0].reactions.is_empty());
+
+        // Reloading stale message snapshot preserves is_unsent = true and reply_to_message_id
+        let mut stale = m1;
+        stale.reply_to_message_id = None;
+        state.apply_event(BackendEvent::MessagesLoaded {
+            chat_mid: "u_mint".to_string(),
+            messages: vec![stale],
+            prepend: false,
+        });
+        assert!(state.messages_by_chat["u_mint"][0].is_unsent);
+        assert_eq!(
+            state.messages_by_chat["u_mint"][0]
+                .reply_to_message_id
+                .as_deref(),
+            Some("m0")
+        );
+    }
+
+    #[test]
+    fn format_window_title_adds_unread_badge_and_caps_at_99_plus() {
+        assert_eq!(format_window_title(false, 0), "LINE_NUX");
+        assert_eq!(format_window_title(false, 5), "(5) LINE_NUX");
+        assert_eq!(format_window_title(false, 99), "(99) LINE_NUX");
+        assert_eq!(format_window_title(false, 120), "(99+) LINE_NUX");
+        assert_eq!(format_window_title(true, 0), "LINE_NUX (Mock Demo)");
+        assert_eq!(format_window_title(true, 7), "(7) LINE_NUX (Mock Demo)");
+        assert_eq!(format_window_title(true, 250), "(99+) LINE_NUX (Mock Demo)");
+    }
+
+    #[test]
+    fn is_rect_near_viewport_checks_clip_margin_and_non_positive_fallback() {
+        let clip = egui::Rect::from_min_max(egui::pos2(0.0, 200.0), egui::pos2(600.0, 800.0));
+
+        // Inside viewport
+        let inside = egui::Rect::from_min_size(egui::pos2(20.0, 300.0), egui::vec2(200.0, 150.0));
+        assert!(is_rect_near_viewport(inside, clip, LAZY_IMAGE_PRELOAD_MARGIN_PX));
+
+        // Above viewport but within 280px preload zone (y = 0..100, clip.min.y - 280 = -80)
+        let above_near =
+            egui::Rect::from_min_size(egui::pos2(20.0, 0.0), egui::vec2(200.0, 100.0));
+        assert!(is_rect_near_viewport(
+            above_near,
+            clip,
+            LAZY_IMAGE_PRELOAD_MARGIN_PX
+        ));
+
+        // Below viewport within 280px preload zone (y = 950..1050, clip.max.y + 280 = 1080)
+        let below_near =
+            egui::Rect::from_min_size(egui::pos2(20.0, 950.0), egui::vec2(200.0, 100.0));
+        assert!(is_rect_near_viewport(
+            below_near,
+            clip,
+            LAZY_IMAGE_PRELOAD_MARGIN_PX
+        ));
+
+        // Far above viewport (y = -400..-200) -> outside preload zone
+        let far_above =
+            egui::Rect::from_min_size(egui::pos2(20.0, -400.0), egui::vec2(200.0, 200.0));
+        assert!(!is_rect_near_viewport(
+            far_above,
+            clip,
+            LAZY_IMAGE_PRELOAD_MARGIN_PX
+        ));
+
+        // Far below viewport (y = 1200..1350) -> outside preload zone
+        let far_below =
+            egui::Rect::from_min_size(egui::pos2(20.0, 1200.0), egui::vec2(200.0, 150.0));
+        assert!(!is_rect_near_viewport(
+            far_below,
+            clip,
+            LAZY_IMAGE_PRELOAD_MARGIN_PX
+        ));
+
+        // Non-positive clip_rect fallback always returns true
+        assert!(is_rect_near_viewport(
+            far_below,
+            egui::Rect::NOTHING,
+            LAZY_IMAGE_PRELOAD_MARGIN_PX
+        ));
     }
 }

@@ -252,6 +252,116 @@ pub fn sync_ubuntu_cursor_env() -> (Option<String>, Option<u32>) {
     (effective_theme, effective_size)
 }
 
+/// Selected display backend policy for Linux desktop sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxDisplayBackend {
+    Auto,
+    X11,
+    Wayland,
+}
+
+impl LinuxDisplayBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::X11 => "x11",
+            Self::Wayland => "wayland",
+        }
+    }
+}
+
+fn is_gnome_like_desktop(
+    xdg_current_desktop: Option<&str>,
+    desktop_session: Option<&str>,
+) -> bool {
+    if let Some(desktops) = xdg_current_desktop {
+        let matches_current = desktops.split(':').any(|token| {
+            let lower = token.trim().to_ascii_lowercase();
+            matches!(lower.as_str(), "gnome" | "zorin" | "pantheon") || lower.contains("gnome")
+        });
+        if matches_current {
+            return true;
+        }
+    }
+
+    if let Some(session) = desktop_session {
+        let lower = session.trim().to_ascii_lowercase();
+        if lower.contains("gnome") || lower.contains("zorin") || lower.contains("pantheon") {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Pure resolver for the Linux display backend based on override and desktop session env vars.
+pub fn resolve_linux_display_backend(
+    override_env: Option<&str>,
+    xdg_session_type: Option<&str>,
+    xdg_current_desktop: Option<&str>,
+    desktop_session: Option<&str>,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+) -> LinuxDisplayBackend {
+    let has_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
+    let has_x11 = x11_display.is_some_and(|v| !v.trim().is_empty());
+
+    match override_env
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("x11") => {
+            return if has_x11 {
+                LinuxDisplayBackend::X11
+            } else {
+                LinuxDisplayBackend::Auto
+            };
+        }
+        Some("wayland") => {
+            return if has_wayland {
+                LinuxDisplayBackend::Wayland
+            } else {
+                LinuxDisplayBackend::Auto
+            };
+        }
+        _ => {}
+    }
+
+    let is_wayland_session =
+        has_wayland || xdg_session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
+
+    if is_wayland_session
+        && has_x11
+        && is_gnome_like_desktop(xdg_current_desktop, desktop_session)
+    {
+        LinuxDisplayBackend::X11
+    } else {
+        LinuxDisplayBackend::Auto
+    }
+}
+
+/// Detect the preferred Linux display backend from process environment variables.
+pub fn detect_linux_display_backend() -> LinuxDisplayBackend {
+    let env_non_empty = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+
+    let override_env = env_non_empty("LINE_NUX_DISPLAY_BACKEND");
+    let xdg_session_type = env_non_empty("XDG_SESSION_TYPE");
+    let xdg_current_desktop = env_non_empty("XDG_CURRENT_DESKTOP");
+    let desktop_session = env_non_empty("DESKTOP_SESSION");
+    let wayland_display =
+        env_non_empty("WAYLAND_DISPLAY").or_else(|| env_non_empty("WAYLAND_SOCKET"));
+    let x11_display = env_non_empty("DISPLAY");
+
+    resolve_linux_display_backend(
+        override_env.as_deref(),
+        xdg_session_type.as_deref(),
+        xdg_current_desktop.as_deref(),
+        desktop_session.as_deref(),
+        wayland_display.as_deref(),
+        x11_display.as_deref(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +445,164 @@ gtk-cursor-theme-size=invalid
         let (theme, size) = parse_gtk_ini_cursor(zero_size);
         assert_eq!(theme, None);
         assert_eq!(size, None);
+    }
+
+    #[test]
+    fn resolve_linux_display_backend_auto_detection_and_overrides() {
+        assert_eq!(LinuxDisplayBackend::Auto.as_str(), "auto");
+        assert_eq!(LinuxDisplayBackend::X11.as_str(), "x11");
+        assert_eq!(LinuxDisplayBackend::Wayland.as_str(), "wayland");
+
+        // Zorin GNOME Wayland + XWayland -> X11
+        assert_eq!(
+            resolve_linux_display_backend(
+                None,
+                Some("wayland"),
+                Some("zorin:GNOME"),
+                Some("zorin"),
+                Some("wayland-0"),
+                Some(":1"),
+            ),
+            LinuxDisplayBackend::X11
+        );
+
+        // Ubuntu GNOME Wayland + XWayland -> X11
+        assert_eq!(
+            resolve_linux_display_backend(
+                None,
+                Some("wayland"),
+                Some("ubuntu:GNOME"),
+                Some("ubuntu"),
+                Some("wayland-0"),
+                Some(":0"),
+            ),
+            LinuxDisplayBackend::X11
+        );
+
+        // GNOME Pure Wayland without DISPLAY -> Auto
+        assert_eq!(
+            resolve_linux_display_backend(
+                None,
+                Some("wayland"),
+                Some("GNOME"),
+                Some("gnome"),
+                Some("wayland-0"),
+                None,
+            ),
+            LinuxDisplayBackend::Auto
+        );
+
+        // KDE Plasma Wayland + XWayland -> Auto
+        assert_eq!(
+            resolve_linux_display_backend(
+                None,
+                Some("wayland"),
+                Some("KDE"),
+                Some("plasma"),
+                Some("wayland-0"),
+                Some(":1"),
+            ),
+            LinuxDisplayBackend::Auto
+        );
+
+        // Hyprland / sway / XFCE Wayland + XWayland -> Auto
+        assert_eq!(
+            resolve_linux_display_backend(
+                None,
+                Some("wayland"),
+                Some("Hyprland"),
+                Some("hyprland"),
+                Some("wayland-1"),
+                Some(":0"),
+            ),
+            LinuxDisplayBackend::Auto
+        );
+        assert_eq!(
+            resolve_linux_display_backend(
+                None,
+                Some("wayland"),
+                Some("sway"),
+                Some("sway"),
+                Some("wayland-1"),
+                Some(":0"),
+            ),
+            LinuxDisplayBackend::Auto
+        );
+        assert_eq!(
+            resolve_linux_display_backend(
+                None,
+                Some("wayland"),
+                Some("XFCE"),
+                Some("xfce"),
+                Some("wayland-0"),
+                Some(":0"),
+            ),
+            LinuxDisplayBackend::Auto
+        );
+
+        // Native X11 session -> Auto
+        assert_eq!(
+            resolve_linux_display_backend(
+                None,
+                Some("x11"),
+                Some("ubuntu:GNOME"),
+                Some("ubuntu"),
+                None,
+                Some(":0"),
+            ),
+            LinuxDisplayBackend::Auto
+        );
+
+        // Explicit override wayland on zorin:GNOME -> Wayland
+        assert_eq!(
+            resolve_linux_display_backend(
+                Some("wayland"),
+                Some("wayland"),
+                Some("zorin:GNOME"),
+                Some("zorin"),
+                Some("wayland-0"),
+                Some(":1"),
+            ),
+            LinuxDisplayBackend::Wayland
+        );
+
+        // Explicit override x11 on KDE -> X11
+        assert_eq!(
+            resolve_linux_display_backend(
+                Some("x11"),
+                Some("wayland"),
+                Some("KDE"),
+                Some("plasma"),
+                Some("wayland-0"),
+                Some(":1"),
+            ),
+            LinuxDisplayBackend::X11
+        );
+
+        // Explicit override x11 when DISPLAY is missing -> Auto
+        assert_eq!(
+            resolve_linux_display_backend(
+                Some("x11"),
+                Some("wayland"),
+                Some("KDE"),
+                Some("plasma"),
+                Some("wayland-0"),
+                None,
+            ),
+            LinuxDisplayBackend::Auto
+        );
+
+        // Explicit override auto on zorin:GNOME Wayland + XWayland -> X11
+        assert_eq!(
+            resolve_linux_display_backend(
+                Some("auto"),
+                Some("wayland"),
+                Some("zorin:GNOME"),
+                Some("zorin"),
+                Some("wayland-0"),
+                Some(":1"),
+            ),
+            LinuxDisplayBackend::X11
+        );
     }
 }

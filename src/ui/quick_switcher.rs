@@ -383,6 +383,8 @@ mod tests {
             last_message_at,
             unread_count: 0,
             is_e2ee_enabled: true,
+            is_muted: false,
+            is_favorite: false,
         }
     }
 

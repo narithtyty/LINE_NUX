@@ -687,8 +687,10 @@ fn render_chat_row(
 
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    let badges_reserve =
-                        if is_pinned { 16.0 } else { 0.0 } + if chat.is_e2ee_enabled { 16.0 } else { 0.0 };
+                    let show_pin = chat.is_favorite || is_pinned;
+                    let badges_reserve = if show_pin { 16.0 } else { 0.0 }
+                        + if chat.is_muted { 16.0 } else { 0.0 }
+                        + if chat.is_e2ee_enabled { 16.0 } else { 0.0 };
                     let name_max_w = (ui.available_width() - badges_reserve).max(40.0);
                     ui.scope(|ui| {
                         ui.set_max_width(name_max_w);
@@ -704,7 +706,7 @@ fn render_chat_row(
                         );
                     });
 
-                    if is_pinned {
+                    if show_pin {
                         let (pin_rect, _) =
                             ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
                         icons::paint_icon(
@@ -712,6 +714,18 @@ fn render_chat_row(
                             pin_rect,
                             IconKind::Pin,
                             palette.accent,
+                            1.4,
+                        );
+                    }
+
+                    if chat.is_muted {
+                        let (mute_rect, _) =
+                            ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
+                        icons::paint_icon(
+                            ui.painter(),
+                            mute_rect,
+                            IconKind::BellOff,
+                            palette.muted_text,
                             1.4,
                         );
                     }
@@ -775,6 +789,41 @@ fn render_chat_row(
             chat_mid: chat.chat_mid.clone(),
         });
     }
+
+    resp.context_menu(|ui| {
+        let fav_label = if chat.is_favorite {
+            "เลิกปักหมุดแชท"
+        } else {
+            "ปักหมุดแชท"
+        };
+        if ui.button(fav_label).clicked() {
+            on_cmd(UiCommand::SetChatFavorite {
+                chat_mid: chat.chat_mid.clone(),
+                favorite: !chat.is_favorite,
+            });
+            ui.close_menu();
+        }
+
+        let mute_label = if chat.is_muted {
+            "เปิดเสียงแจ้งเตือน"
+        } else {
+            "ปิดเสียงแจ้งเตือน"
+        };
+        if ui.button(mute_label).clicked() {
+            on_cmd(UiCommand::SetChatMuted {
+                chat_mid: chat.chat_mid.clone(),
+                muted: !chat.is_muted,
+            });
+            ui.close_menu();
+        }
+
+        if chat.unread_count > 0 && ui.button("ทำเครื่องหมายว่าอ่านแล้ว").clicked() {
+            on_cmd(UiCommand::MarkChatRead {
+                chat_mid: chat.chat_mid.clone(),
+            });
+            ui.close_menu();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -799,6 +848,8 @@ mod tests {
             last_message_at,
             unread_count,
             is_e2ee_enabled: true,
+            is_muted: false,
+            is_favorite: false,
         }
     }
 

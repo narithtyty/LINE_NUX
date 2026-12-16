@@ -996,6 +996,8 @@ mod tests {
                 last_message_at: 1_700_000_000,
                 unread_count: 3,
                 is_e2ee_enabled: false,
+                is_muted: false,
+                is_favorite: false,
             },
             ChatSummary {
                 chat_mid: "active_chat".to_string(),
@@ -1007,6 +1009,8 @@ mod tests {
                 last_message_at: 1_700_000_100,
                 unread_count: 0,
                 is_e2ee_enabled: true,
+                is_muted: false,
+                is_favorite: false,
             },
         ];
 
@@ -1174,6 +1178,8 @@ mod tests {
                 last_message_at: 0,
                 unread_count: 0,
                 is_e2ee_enabled: false,
+                is_muted: false,
+                is_favorite: false,
             },
             ChatSummary {
                 chat_mid: "b".to_string(),
@@ -1185,6 +1191,8 @@ mod tests {
                 last_message_at: 0,
                 unread_count: 0,
                 is_e2ee_enabled: false,
+                is_muted: false,
+                is_favorite: false,
             },
             ChatSummary {
                 chat_mid: "c".to_string(),
@@ -1196,6 +1204,8 @@ mod tests {
                 last_message_at: 0,
                 unread_count: 0,
                 is_e2ee_enabled: false,
+                is_muted: false,
+                is_favorite: false,
             },
         ];
 

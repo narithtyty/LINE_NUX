@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS chats (
     last_message_preview TEXT NOT NULL DEFAULT '',
     last_message_at INTEGER NOT NULL DEFAULT 0,
     unread_count INTEGER NOT NULL DEFAULT 0,
-    is_e2ee_enabled INTEGER NOT NULL DEFAULT 0
+    is_e2ee_enabled INTEGER NOT NULL DEFAULT 0,
+    is_muted INTEGER NOT NULL DEFAULT 0,
+    is_favorite INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_chats_last_message_at
@@ -38,6 +40,8 @@ CREATE TABLE IF NOT EXISTS messages (
     sticker_package_id TEXT,
     sticker_id TEXT,
     extra_json TEXT,
+    reply_to_message_id TEXT,
+    is_unsent INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     is_e2ee INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (chat_mid) REFERENCES chats(chat_mid) ON DELETE CASCADE
@@ -69,3 +73,21 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF text_body ON messages B
     INSERT INTO messages_fts(rowid, text_body)
     VALUES (new.rowid, new.text_body);
 END;
+
+CREATE TABLE IF NOT EXISTS read_receipts (
+    chat_mid TEXT NOT NULL,
+    reader_mid TEXT NOT NULL,
+    last_read_message_id TEXT NOT NULL,
+    read_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat_mid, reader_mid),
+    FOREIGN KEY (chat_mid) REFERENCES chats(chat_mid) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS message_reactions (
+    message_id TEXT NOT NULL,
+    reactor_mid TEXT NOT NULL,
+    reaction_type TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, reactor_mid),
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+);

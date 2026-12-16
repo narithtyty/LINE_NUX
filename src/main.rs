@@ -50,11 +50,13 @@ fn main() -> Result<()> {
     }
 
     let (cursor_theme, cursor_size) = line_nux::config::sync_ubuntu_cursor_env();
+    let display_backend = line_nux::config::detect_linux_display_backend();
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,line_nux=debug")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                EnvFilter::new("info,line_nux=debug,egui_extras::loaders::ehttp_loader=off")
+            }),
         )
         .init();
 
@@ -76,6 +78,7 @@ fn main() -> Result<()> {
         cache_dir = %effective_paths.cache_dir.display(),
         cursor_theme = cursor_theme.as_deref().unwrap_or("system-default"),
         cursor_size = ?cursor_size,
+        display_backend = display_backend.as_str(),
         "Starting LINE_NUX"
     );
 
@@ -106,8 +109,23 @@ fn main() -> Result<()> {
         viewport = viewport.with_icon(icon);
     }
 
+    #[cfg(target_os = "linux")]
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = match display_backend {
+        line_nux::config::LinuxDisplayBackend::X11 => Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        })),
+        line_nux::config::LinuxDisplayBackend::Wayland => Some(Box::new(|builder| {
+            use winit::platform::wayland::EventLoopBuilderExtWayland;
+            builder.with_wayland();
+        })),
+        line_nux::config::LinuxDisplayBackend::Auto => None,
+    };
+
     let native_options = eframe::NativeOptions {
         viewport,
+        #[cfg(target_os = "linux")]
+        event_loop_builder,
         ..Default::default()
     };
 

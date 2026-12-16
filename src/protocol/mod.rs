@@ -8,13 +8,38 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use crate::domain::{ChatMessage, ChatSummary, StickerPack};
+use crate::domain::{
+    ChatAnnouncement, ChatMessage, ChatSummary, ChatType, ConnectionState, ReactionKind,
+    ReadReceipt, StickerPack,
+};
 
 /// Basic identity returned after a successful login or session restoration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginProfile {
     pub my_mid: String,
     pub display_name: String,
+}
+
+/// Real-time protocol event pushed from the backend listener stream to the bridge worker.
+#[derive(Debug, Clone)]
+pub enum ProtocolEvent {
+    Message(ChatMessage),
+    ReadReceipt(ReadReceipt),
+    ChatChecked {
+        chat_mid: String,
+        message_id: String,
+    },
+    MessageUnsent {
+        chat_mid: String,
+        message_id: String,
+    },
+    MessageReaction {
+        chat_mid: Option<String>,
+        message_id: String,
+        reactor_mid: String,
+        reaction: Option<ReactionKind>,
+    },
+    ConnectionState(ConnectionState),
 }
 
 /// Abstract protocol backend decoupling the UI/bridge from the concrete LINE SDK.
@@ -33,7 +58,12 @@ pub trait LineBackend: Send + Sync {
     async fn fetch_recent_messages(&self, chat_mid: &str, limit: usize)
         -> Result<Vec<ChatMessage>>;
 
-    async fn send_text(&self, chat_mid: &str, text: &str) -> Result<ChatMessage>;
+    async fn send_text(
+        &self,
+        chat_mid: &str,
+        text: &str,
+        reply_to_message_id: Option<&str>,
+    ) -> Result<ChatMessage>;
 
     async fn send_image(&self, chat_mid: &str, file_path: &Path) -> Result<ChatMessage>;
 
@@ -58,7 +88,63 @@ pub trait LineBackend: Send + Sync {
         self.download_media(message_id, false).await
     }
 
-    async fn start_listening(&self, event_tx: mpsc::UnboundedSender<ChatMessage>) -> Result<()>;
+    async fn mark_chat_read(&self, _chat_mid: &str, _last_message_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn fetch_read_range(&self, _chat_mid: &str) -> Result<Vec<ReadReceipt>> {
+        Ok(Vec::new())
+    }
+
+    async fn react_message(
+        &self,
+        _chat_mid: &str,
+        _message_id: &str,
+        _reaction: Option<ReactionKind>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn unsend_message(&self, _chat_mid: &str, _message_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn set_chat_muted(
+        &self,
+        _chat_mid: &str,
+        _chat_type: ChatType,
+        _muted: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn set_chat_favorite(
+        &self,
+        _chat_mid: &str,
+        _chat_type: ChatType,
+        _favorite: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn fetch_announcements(&self, _chat_mid: &str) -> Result<Vec<ChatAnnouncement>> {
+        Ok(Vec::new())
+    }
+
+    async fn announce_message(
+        &self,
+        _chat_mid: &str,
+        _message_id: &str,
+        _text: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn remove_announcement(&self, _chat_mid: &str, _announcement_seq: i64) -> Result<()> {
+        Ok(())
+    }
+
+    async fn start_listening(&self, event_tx: mpsc::UnboundedSender<ProtocolEvent>) -> Result<()>;
 
     async fn logout(&self) -> Result<()>;
 }

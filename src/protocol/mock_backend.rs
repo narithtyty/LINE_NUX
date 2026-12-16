@@ -9,8 +9,11 @@ use async_trait::async_trait;
 use image::{ImageFormat, Rgba, RgbaImage};
 use tokio::sync::mpsc;
 
-use crate::domain::{ChatMessage, ChatSummary, ChatType, MessageContent, StickerPack};
-use crate::protocol::{LineBackend, LoginProfile};
+use crate::domain::{
+    ChatAnnouncement, ChatMessage, ChatSummary, ChatType, ConnectionState, MessageContent,
+    MessageReaction, ReactionKind, ReadReceipt, StickerPack,
+};
+use crate::protocol::{LineBackend, LoginProfile, ProtocolEvent};
 
 const MOCK_MY_MID: &str = "u_me_mock";
 const MOCK_DISPLAY_NAME: &str = "Ubuntu Rust Dev";
@@ -20,7 +23,9 @@ struct MockState {
     next_id: u64,
     chats: Vec<ChatSummary>,
     messages: HashMap<String, Vec<ChatMessage>>,
-    event_tx: Option<mpsc::UnboundedSender<ChatMessage>>,
+    read_receipts: HashMap<String, Vec<ReadReceipt>>,
+    announcements: HashMap<String, Vec<ChatAnnouncement>>,
+    event_tx: Option<mpsc::UnboundedSender<ProtocolEvent>>,
 }
 
 /// Offline mock implementation of [`LineBackend`] with Thai/English sample chats,
@@ -35,16 +40,29 @@ impl MockLineBackend {
     /// (10ms delays) and `false` for interactive `--mock` GUI mode (~800ms delays).
     pub fn new(fast_login: bool) -> Self {
         let base_ts = now_ms().saturating_sub(3_600_000);
-        let (chats, messages) = seed_mock_data(base_ts);
+        let seed = seed_mock_data(base_ts);
         Self {
             fast_login,
             state: Arc::new(Mutex::new(MockState {
                 logged_in: false,
                 next_id: 1000,
-                chats,
-                messages,
+                chats: seed.chats,
+                messages: seed.messages,
+                read_receipts: seed.read_receipts,
+                announcements: seed.announcements,
                 event_tx: None,
             })),
+        }
+    }
+
+    /// Inject a synthetic [`ProtocolEvent`] into the active listener stream (useful for tests).
+    pub fn emit_protocol_event(&self, event: ProtocolEvent) {
+        let tx = {
+            let state = self.lock_state();
+            state.event_tx.clone()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(event);
         }
     }
 
@@ -75,6 +93,7 @@ impl MockLineBackend {
         &self,
         chat_mid: &str,
         content: MessageContent,
+        reply_to_message_id: Option<String>,
         reply_text: String,
     ) -> ChatMessage {
         let (outgoing, maybe_reply_ctx) = {
@@ -117,6 +136,9 @@ impl MockLineBackend {
                 content: normalized_content,
                 created_at: ts,
                 is_e2ee,
+                reply_to_message_id,
+                is_unsent: false,
+                reactions: Vec::new(),
             };
 
             let preview = msg.content.preview_text();
@@ -153,10 +175,11 @@ impl MockLineBackend {
         if let Some((tx, sender_mid, sender_name, is_e2ee)) = maybe_reply_ctx {
             let state_arc = Arc::clone(&self.state);
             let chat_mid_owned = chat_mid.to_string();
+            let outgoing_id = outgoing.id.clone();
             let delay = self.reply_delay();
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
-                let reply_msg = {
+                let (receipt, reply_msg) = {
                     let mut state = match state_arc.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
@@ -166,6 +189,25 @@ impl MockLineBackend {
                     }
                     state.next_id += 1;
                     let ts = now_ms();
+                    let receipt = ReadReceipt {
+                        chat_mid: chat_mid_owned.clone(),
+                        reader_mid: sender_mid.clone(),
+                        last_read_message_id: outgoing_id,
+                        read_at: ts,
+                    };
+                    let list = state
+                        .read_receipts
+                        .entry(chat_mid_owned.clone())
+                        .or_default();
+                    if let Some(existing) = list
+                        .iter_mut()
+                        .find(|r| r.reader_mid == receipt.reader_mid)
+                    {
+                        *existing = receipt.clone();
+                    } else {
+                        list.push(receipt.clone());
+                    }
+
                     let reply = ChatMessage {
                         id: format!("mock_reply_{}", state.next_id),
                         chat_mid: chat_mid_owned.clone(),
@@ -175,6 +217,9 @@ impl MockLineBackend {
                         content: MessageContent::Text(reply_text),
                         created_at: ts,
                         is_e2ee,
+                        reply_to_message_id: None,
+                        is_unsent: false,
+                        reactions: Vec::new(),
                     };
                     let preview = reply.content.preview_text();
                     state
@@ -190,9 +235,10 @@ impl MockLineBackend {
                         chat.last_message_preview = preview;
                         chat.last_message_at = ts;
                     }
-                    reply
+                    (receipt, reply)
                 };
-                let _ = tx.send(reply_msg);
+                let _ = tx.send(ProtocolEvent::ReadReceipt(receipt));
+                let _ = tx.send(ProtocolEvent::Message(reply_msg));
             });
         }
 
@@ -240,7 +286,11 @@ impl LineBackend for MockLineBackend {
     async fn fetch_chats(&self) -> Result<Vec<ChatSummary>> {
         let state = self.lock_state();
         let mut chats = state.chats.clone();
-        chats.sort_by_key(|c| std::cmp::Reverse(c.last_message_at));
+        chats.sort_by(|a, b| {
+            b.is_favorite
+                .cmp(&a.is_favorite)
+                .then_with(|| b.last_message_at.cmp(&a.last_message_at))
+        });
         Ok(chats)
     }
 
@@ -259,15 +309,25 @@ impl LineBackend for MockLineBackend {
         Ok(sorted[start..].to_vec())
     }
 
-    async fn send_text(&self, chat_mid: &str, text: &str) -> Result<ChatMessage> {
+    async fn send_text(
+        &self,
+        chat_mid: &str,
+        text: &str,
+        reply_to_message_id: Option<&str>,
+    ) -> Result<ChatMessage> {
         let reply_text = if chat_mid == "u_alice" {
             format!("Got it! Re: \"{text}\" 👍")
         } else {
             format!("รับทราบครับ: \"{text}\" ✨")
         };
+        let reply_id = reply_to_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Ok(self.record_outgoing_and_schedule_reply(
             chat_mid,
             MessageContent::Text(text.to_string()),
+            reply_id,
             reply_text,
         ))
     }
@@ -284,6 +344,7 @@ impl LineBackend for MockLineBackend {
                 message_id: String::new(),
                 local_path: Some(file_path.to_path_buf()),
             },
+            None,
             reply_text,
         ))
     }
@@ -312,6 +373,7 @@ impl LineBackend for MockLineBackend {
                 file_size,
                 local_path: Some(file_path.to_path_buf()),
             },
+            None,
             reply_text,
         ))
     }
@@ -336,6 +398,7 @@ impl LineBackend for MockLineBackend {
                 sticker_id: sticker_id.to_string(),
                 local_path: None,
             },
+            None,
             reply_text,
         ))
     }
@@ -363,7 +426,147 @@ impl LineBackend for MockLineBackend {
         generate_mock_png()
     }
 
-    async fn start_listening(&self, event_tx: mpsc::UnboundedSender<ChatMessage>) -> Result<()> {
+    async fn mark_chat_read(&self, chat_mid: &str, _last_message_id: &str) -> Result<()> {
+        let mut state = self.lock_state();
+        if let Some(chat) = state.chats.iter_mut().find(|c| c.chat_mid == chat_mid) {
+            chat.unread_count = 0;
+        }
+        Ok(())
+    }
+
+    async fn fetch_read_range(&self, chat_mid: &str) -> Result<Vec<ReadReceipt>> {
+        let state = self.lock_state();
+        Ok(state
+            .read_receipts
+            .get(chat_mid)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn react_message(
+        &self,
+        chat_mid: &str,
+        message_id: &str,
+        reaction: Option<ReactionKind>,
+    ) -> Result<()> {
+        let tx = {
+            let mut state = self.lock_state();
+            if let Some(msgs) = state.messages.get_mut(chat_mid) {
+                if let Some(msg) = msgs.iter_mut().find(|m| m.id == message_id) {
+                    msg.reactions.retain(|r| r.reactor_mid != MOCK_MY_MID);
+                    if let Some(kind) = reaction {
+                        msg.reactions.push(MessageReaction {
+                            reactor_mid: MOCK_MY_MID.to_string(),
+                            kind,
+                        });
+                    }
+                }
+            }
+            state.event_tx.clone()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(ProtocolEvent::MessageReaction {
+                chat_mid: Some(chat_mid.to_string()),
+                message_id: message_id.to_string(),
+                reactor_mid: MOCK_MY_MID.to_string(),
+                reaction,
+            });
+        }
+        Ok(())
+    }
+
+    async fn unsend_message(&self, chat_mid: &str, message_id: &str) -> Result<()> {
+        let tx = {
+            let mut state = self.lock_state();
+            let mut was_latest = false;
+            if let Some(msgs) = state.messages.get_mut(chat_mid) {
+                if let Some(idx) = msgs.iter().position(|m| m.id == message_id) {
+                    msgs[idx].is_unsent = true;
+                    msgs[idx].reactions.clear();
+                    was_latest = idx + 1 == msgs.len();
+                }
+            }
+            if was_latest {
+                if let Some(chat) = state.chats.iter_mut().find(|c| c.chat_mid == chat_mid) {
+                    chat.last_message_preview = "ยกเลิกข้อความแล้ว".to_string();
+                }
+            }
+            state.event_tx.clone()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(ProtocolEvent::MessageUnsent {
+                chat_mid: chat_mid.to_string(),
+                message_id: message_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn set_chat_muted(
+        &self,
+        chat_mid: &str,
+        _chat_type: ChatType,
+        muted: bool,
+    ) -> Result<()> {
+        let mut state = self.lock_state();
+        if let Some(chat) = state.chats.iter_mut().find(|c| c.chat_mid == chat_mid) {
+            chat.is_muted = muted;
+        }
+        Ok(())
+    }
+
+    async fn set_chat_favorite(
+        &self,
+        chat_mid: &str,
+        _chat_type: ChatType,
+        favorite: bool,
+    ) -> Result<()> {
+        let mut state = self.lock_state();
+        if let Some(chat) = state.chats.iter_mut().find(|c| c.chat_mid == chat_mid) {
+            chat.is_favorite = favorite;
+        }
+        Ok(())
+    }
+
+    async fn fetch_announcements(&self, chat_mid: &str) -> Result<Vec<ChatAnnouncement>> {
+        let state = self.lock_state();
+        Ok(state
+            .announcements
+            .get(chat_mid)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn announce_message(&self, chat_mid: &str, message_id: &str, text: &str) -> Result<()> {
+        let mut state = self.lock_state();
+        state.next_id += 1;
+        let seq = state.next_id as i64;
+        let ann = ChatAnnouncement {
+            seq,
+            chat_mid: chat_mid.to_string(),
+            message_id: Some(message_id.to_string()),
+            text: text.to_string(),
+            creator_mid: Some(MOCK_MY_MID.to_string()),
+            created_at: now_ms(),
+        };
+        let list = state
+            .announcements
+            .entry(chat_mid.to_string())
+            .or_default();
+        list.insert(0, ann);
+        Ok(())
+    }
+
+    async fn remove_announcement(&self, chat_mid: &str, announcement_seq: i64) -> Result<()> {
+        let mut state = self.lock_state();
+        if let Some(list) = state.announcements.get_mut(chat_mid) {
+            list.retain(|a| a.seq != announcement_seq);
+        }
+        Ok(())
+    }
+
+    async fn start_listening(&self, event_tx: mpsc::UnboundedSender<ProtocolEvent>) -> Result<()> {
+        let _ = event_tx.send(ProtocolEvent::ConnectionState(ConnectionState::Connected));
         let mut state = self.lock_state();
         state.event_tx = Some(event_tx);
         Ok(())
@@ -404,7 +607,14 @@ fn generate_mock_png() -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMessage>>) {
+struct MockSeedData {
+    chats: Vec<ChatSummary>,
+    messages: HashMap<String, Vec<ChatMessage>>,
+    read_receipts: HashMap<String, Vec<ReadReceipt>>,
+    announcements: HashMap<String, Vec<ChatAnnouncement>>,
+}
+
+fn seed_mock_data(base_ts: i64) -> MockSeedData {
     let mint_msgs = vec![
         ChatMessage {
             id: "mock_mint_1".to_string(),
@@ -415,6 +625,12 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             content: MessageContent::Text("สวัสดีครับ 🎉 ไปกินกาแฟกันไหม ☕️".to_string()),
             created_at: base_ts + 10_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![MessageReaction {
+                reactor_mid: MOCK_MY_MID.to_string(),
+                kind: ReactionKind::Love,
+            }],
         },
         ChatMessage {
             id: "mock_mint_2".to_string(),
@@ -425,6 +641,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             content: MessageContent::Text("ไปสิครับ เดี๋ยวส่งรูปร้านให้ดูนะ".to_string()),
             created_at: base_ts + 20_000,
             is_e2ee: true,
+            reply_to_message_id: Some("mock_mint_1".to_string()),
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_mint_emoji".to_string(),
@@ -435,6 +654,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             content: MessageContent::Text("🫶🔥".to_string()),
             created_at: base_ts + 25_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_img_1".to_string(),
@@ -448,6 +670,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 30_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_mint_4".to_string(),
@@ -462,6 +687,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 40_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_loc_1".to_string(),
@@ -478,6 +706,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 42_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_audio_1".to_string(),
@@ -492,6 +723,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 44_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_video_1".to_string(),
@@ -507,6 +741,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 46_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_flex_bank".to_string(),
@@ -559,6 +796,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 48_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_call_audio_1".to_string(),
@@ -574,6 +814,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 49_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_call_missed_1".to_string(),
@@ -589,6 +832,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 50_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_contact_1".to_string(),
@@ -602,6 +848,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 51_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
     ];
 
@@ -617,6 +866,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 12_000,
             is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_rust_1".to_string(),
@@ -629,6 +881,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             ),
             created_at: base_ts + 15_000,
             is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_rust_2".to_string(),
@@ -641,6 +896,18 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             ),
             created_at: base_ts + 35_000,
             is_e2ee: false,
+            reply_to_message_id: Some("mock_rust_1".to_string()),
+            is_unsent: false,
+            reactions: vec![
+                MessageReaction {
+                    reactor_mid: "u_somchai".to_string(),
+                    kind: ReactionKind::Nice,
+                },
+                MessageReaction {
+                    reactor_mid: "u_nina".to_string(),
+                    kind: ReactionKind::Love,
+                },
+            ],
         },
         ChatMessage {
             id: "mock_file_1".to_string(),
@@ -656,6 +923,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 37_000,
             is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_rust_event_2".to_string(),
@@ -668,6 +938,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             },
             created_at: base_ts + 39_000,
             is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
     ];
 
@@ -683,6 +956,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             ),
             created_at: base_ts + 25_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
         ChatMessage {
             id: "mock_alice_2".to_string(),
@@ -695,6 +971,9 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             ),
             created_at: base_ts + 32_000,
             is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
         },
     ];
 
@@ -709,6 +988,8 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             last_message_at: base_ts + 51_000,
             unread_count: 2,
             is_e2ee_enabled: true,
+            is_muted: false,
+            is_favorite: true,
         },
         ChatSummary {
             chat_mid: "c_rust_th".to_string(),
@@ -720,6 +1001,8 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             last_message_at: base_ts + 39_000,
             unread_count: 1,
             is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
         },
         ChatSummary {
             chat_mid: "u_alice".to_string(),
@@ -732,6 +1015,8 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
             last_message_at: base_ts + 32_000,
             unread_count: 0,
             is_e2ee_enabled: true,
+            is_muted: false,
+            is_favorite: false,
         },
     ];
 
@@ -740,7 +1025,62 @@ fn seed_mock_data(base_ts: i64) -> (Vec<ChatSummary>, HashMap<String, Vec<ChatMe
     messages.insert("c_rust_th".to_string(), rust_msgs);
     messages.insert("u_alice".to_string(), alice_msgs);
 
-    (chats, messages)
+    let mut read_receipts = HashMap::new();
+    read_receipts.insert(
+        "u_mint".to_string(),
+        vec![ReadReceipt {
+            chat_mid: "u_mint".to_string(),
+            reader_mid: "u_mint".to_string(),
+            last_read_message_id: "mock_call_audio_1".to_string(),
+            read_at: base_ts + 49_500,
+        }],
+    );
+    read_receipts.insert(
+        "c_rust_th".to_string(),
+        vec![
+            ReadReceipt {
+                chat_mid: "c_rust_th".to_string(),
+                reader_mid: "u_somchai".to_string(),
+                last_read_message_id: "mock_rust_event_2".to_string(),
+                read_at: base_ts + 39_500,
+            },
+            ReadReceipt {
+                chat_mid: "c_rust_th".to_string(),
+                reader_mid: "u_nina".to_string(),
+                last_read_message_id: "mock_rust_2".to_string(),
+                read_at: base_ts + 36_000,
+            },
+        ],
+    );
+    read_receipts.insert(
+        "u_alice".to_string(),
+        vec![ReadReceipt {
+            chat_mid: "u_alice".to_string(),
+            reader_mid: "u_alice".to_string(),
+            last_read_message_id: "mock_alice_2".to_string(),
+            read_at: base_ts + 33_000,
+        }],
+    );
+
+    let mut announcements = HashMap::new();
+    announcements.insert(
+        "c_rust_th".to_string(),
+        vec![ChatAnnouncement {
+            seq: 1,
+            chat_mid: "c_rust_th".to_string(),
+            message_id: Some("mock_rust_1".to_string()),
+            text: "ยินดีต้อนรับสู่กลุ่ม Rust Thailand 🦀 ทดสอบ LINE_NUX บน Ubuntu กัน!".to_string(),
+            creator_mid: Some("u_somchai".to_string()),
+            created_at: base_ts + 39_000,
+        }],
+    );
+
+    MockSeedData {
+        chats,
+        messages,
+        read_receipts,
+        announcements,
+    }
 }
 
 fn now_ms() -> i64 {

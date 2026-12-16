@@ -1,4 +1,6 @@
+pub mod notify;
 pub mod screenshot;
+pub mod sound;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -122,6 +124,12 @@ impl MediaCacheManager {
             .paths
             .stickers_dir
             .join(format!("{}.png", sanitize_key(sticker_id)))
+    }
+
+    /// Return the existing cached sticker PNG path if one already exists and is non-empty.
+    pub fn existing_sticker_path(&self, sticker_id: &str) -> Option<PathBuf> {
+        let candidate = self.sticker_cache_path(sticker_id);
+        is_non_empty_file(&candidate).then_some(candidate)
     }
 
     /// Return the existing cached image path for `message_id` if one already exists and is non-empty.
