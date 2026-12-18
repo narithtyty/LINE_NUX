@@ -172,32 +172,6 @@ pub fn render_login_view(
                                     .size(32.0)
                                     .color(palette.accent),
                             );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Ubuntu Native LINE Client (Rust + egui)")
-                                    .size(13.0)
-                                    .color(palette.muted_text),
-                            );
-                            ui.add_space(14.0);
-
-                            // Compact unofficial client warning banner.
-                            Frame::new()
-                                .fill(palette.warning_bg)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(
-                                                "Unofficial client — เพื่อความปลอดภัยกรุณาใช้บัญชีทดสอบเท่านั้น",
-                                            )
-                                            .small()
-                                            .color(palette.warning_text),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-
                             ui.add_space(20.0);
 
                             match auth_state {

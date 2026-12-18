@@ -155,6 +155,7 @@ pub fn parse_gtk_ini_cursor(ini_content: &str) -> (Option<String>, Option<u32>) 
     (theme, size)
 }
 
+#[cfg(target_os = "linux")]
 fn query_gsettings(schema: &str, key: &str) -> Option<String> {
     let output = std::process::Command::new("gsettings")
         .args(["get", schema, key])
@@ -170,34 +171,41 @@ fn query_gsettings(schema: &str, key: &str) -> Option<String> {
 /// Discover the Ubuntu/GNOME OS cursor theme and size via `gsettings`, falling back to
 /// `$HOME/.config/gtk-3.0/settings.ini` and `$HOME/.config/gtk-4.0/settings.ini`.
 pub fn detect_ubuntu_cursor_settings() -> (Option<String>, Option<u32>) {
-    let mut theme = query_gsettings("org.gnome.desktop.interface", "cursor-theme");
-    let mut size = query_gsettings("org.gnome.desktop.interface", "cursor-size")
-        .and_then(|raw| raw.parse::<u32>().ok())
-        .filter(|&n| n > 0);
+    #[cfg(target_os = "linux")]
+    {
+        let mut theme = query_gsettings("org.gnome.desktop.interface", "cursor-theme");
+        let mut size = query_gsettings("org.gnome.desktop.interface", "cursor-size")
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .filter(|&n| n > 0);
 
-    if theme.is_none() || size.is_none() {
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            for rel in [
-                ".config/gtk-3.0/settings.ini",
-                ".config/gtk-4.0/settings.ini",
-            ] {
-                if theme.is_some() && size.is_some() {
-                    break;
-                }
-                if let Ok(content) = std::fs::read_to_string(home.join(rel)) {
-                    let (ini_theme, ini_size) = parse_gtk_ini_cursor(&content);
-                    if theme.is_none() {
-                        theme = ini_theme;
+        if theme.is_none() || size.is_none() {
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                for rel in [
+                    ".config/gtk-3.0/settings.ini",
+                    ".config/gtk-4.0/settings.ini",
+                ] {
+                    if theme.is_some() && size.is_some() {
+                        break;
                     }
-                    if size.is_none() {
-                        size = ini_size;
+                    if let Ok(content) = std::fs::read_to_string(home.join(rel)) {
+                        let (ini_theme, ini_size) = parse_gtk_ini_cursor(&content);
+                        if theme.is_none() {
+                            theme = ini_theme;
+                        }
+                        if size.is_none() {
+                            size = ini_size;
+                        }
                     }
                 }
             }
         }
-    }
 
-    (theme, size)
+        (theme, size)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (None, None)
+    }
 }
 
 /// Synchronize `XCURSOR_THEME` and `XCURSOR_SIZE` with the OS cursor theme/size when unset

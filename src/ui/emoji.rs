@@ -44,6 +44,13 @@ impl ColorEmojiCache {
         }
 
         candidates.push(PathBuf::from("/usr/share/fonts/noto/NotoColorEmoji.ttf"));
+        #[cfg(target_os = "macos")]
+        {
+            candidates.push(PathBuf::from("/System/Library/Fonts/Apple Color Emoji.ttc"));
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                candidates.push(home.join("Library/Fonts/NotoColorEmoji.ttf"));
+            }
+        }
 
         let mut font_bytes = None;
         for path in candidates {
@@ -266,7 +273,11 @@ pub fn render_rich_emoji_text(
     cache: &mut ColorEmojiCache,
 ) -> Response {
     let ctx = ui.ctx().clone();
+    // Fast path: most messages contain no emoji code points at all, so avoid
+    // grapheme segmentation and cache lookups for plain text/Thai messages.
+    let has_emoji_candidate = text.chars().any(is_emoji_codepoint);
     let has_color_emoji = cache.is_available()
+        && has_emoji_candidate
         && text.graphemes(true).any(|g| {
             is_potential_emoji_grapheme(g) && cache.get_or_load_texture(&ctx, g).is_some()
         });

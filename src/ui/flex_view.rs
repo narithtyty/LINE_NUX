@@ -62,16 +62,18 @@ pub fn is_safe_http_url(url: &str) -> bool {
     !rest.is_empty() && !rest.starts_with('/')
 }
 
-/// Validate `url` with [`is_safe_http_url`] and open it via `xdg-open` on Linux.
+/// Validate `url` with [`is_safe_http_url`] and open it via the OS default handler
+/// (`open` on macOS, `xdg-open` on Linux).
 pub fn open_external_url(url: &str) -> Result<()> {
     let trimmed = url.trim();
     if !is_safe_http_url(trimmed) {
         bail!("ลิงก์ไม่ปลอดภัยหรือไม่รองรับ (รองรับเฉพาะ http/https)");
     }
-    Command::new("xdg-open")
+    let opener = crate::media::system_open_command();
+    Command::new(opener)
         .arg(trimmed)
         .spawn()
-        .with_context(|| format!("failed to launch xdg-open for {trimmed}"))?;
+        .with_context(|| format!("failed to launch {opener} for {trimmed}"))?;
     Ok(())
 }
 

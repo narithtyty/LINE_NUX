@@ -220,13 +220,20 @@ pub fn ensure_preset_wav_file(cache_dir: &Path, preset: NotificationSoundPreset)
 
 /// Locate a standard FreeDesktop notification sound file on the Linux host if installed.
 pub fn find_system_notification_sound() -> Option<PathBuf> {
-    SYSTEM_SOUND_CANDIDATES
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
+    #[cfg(target_os = "linux")]
+    {
+        SYSTEM_SOUND_CANDIDATES
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
-/// Build the ordered list of Linux desktop audio playback commands for `file_path`.
+/// Build the ordered list of desktop audio playback commands for `file_path`.
 pub fn build_playback_candidates(
     file_path: &Path,
     is_system_preset: bool,
@@ -237,51 +244,69 @@ pub fn build_playback_candidates(
     } else {
         0.8
     };
-    let pa_vol = (vol * 65_536.0).round() as u32;
     let path_str = file_path.to_string_lossy().into_owned();
 
-    let mut specs = Vec::with_capacity(4);
-    specs.push(SoundCommandSpec {
-        program: "pw-play".to_string(),
-        args: vec![
-            "--media-role".to_string(),
-            "Notification".to_string(),
-            "--volume".to_string(),
-            format!("{vol:.3}"),
-            path_str.clone(),
-        ],
-    });
-    specs.push(SoundCommandSpec {
-        program: "paplay".to_string(),
-        args: vec![
-            "--client-name=LINE_NUX".to_string(),
-            "--stream-name=Notification".to_string(),
-            format!("--volume={pa_vol}"),
-            path_str.clone(),
-        ],
-    });
-    if is_system_preset {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = is_system_preset;
+        vec![SoundCommandSpec {
+            program: "afplay".to_string(),
+            args: vec!["-v".to_string(), format!("{vol:.3}"), path_str],
+        }]
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let pa_vol = (vol * 65_536.0).round() as u32;
+        let mut specs = Vec::with_capacity(4);
         specs.push(SoundCommandSpec {
-            program: "canberra-gtk-play".to_string(),
+            program: "pw-play".to_string(),
             args: vec![
-                "-i".to_string(),
-                "message-new-instant".to_string(),
-                "-d".to_string(),
-                "LINE_NUX".to_string(),
+                "--media-role".to_string(),
+                "Notification".to_string(),
+                "--volume".to_string(),
+                format!("{vol:.3}"),
+                path_str.clone(),
             ],
         });
-    }
-    if file_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-    {
         specs.push(SoundCommandSpec {
-            program: "aplay".to_string(),
-            args: vec!["-q".to_string(), path_str],
+            program: "paplay".to_string(),
+            args: vec![
+                "--client-name=LINE_NUX".to_string(),
+                "--stream-name=Notification".to_string(),
+                format!("--volume={pa_vol}"),
+                path_str.clone(),
+            ],
         });
+        if is_system_preset {
+            specs.push(SoundCommandSpec {
+                program: "canberra-gtk-play".to_string(),
+                args: vec![
+                    "-i".to_string(),
+                    "message-new-instant".to_string(),
+                    "-d".to_string(),
+                    "LINE_NUX".to_string(),
+                ],
+            });
+        }
+        if file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        {
+            specs.push(SoundCommandSpec {
+                program: "aplay".to_string(),
+                args: vec!["-q".to_string(), path_str],
+            });
+        }
+        specs
     }
-    specs
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (file_path, is_system_preset);
+        Vec::new()
+    }
 }
 
 /// Determine whether an incoming message should trigger a notification chime.
@@ -629,6 +654,7 @@ mod tests {
         assert!(player.try_acquire_cooldown(t0 + Duration::from_millis(1800)));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn build_playback_candidates_formats_volume_and_fallbacks() {
         let wav_path = Path::new("/tmp/notif_line_chime_v1.wav");

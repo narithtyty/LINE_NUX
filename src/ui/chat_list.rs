@@ -9,7 +9,7 @@ use crate::ui::icons::{self, IconKind};
 use crate::ui::quick_switcher::QuickSwitcherState;
 use crate::ui::tab_bar::TabManager;
 use crate::ui::theme::{ChatDensity, LinePalette};
-use crate::ui::format_timestamp_short;
+use crate::ui::format_timestamp_short_with_today;
 
 /// Smart filter tabs displayed at the top of the sidebar chat list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -353,13 +353,36 @@ pub fn render_chat_list(
 
     // 4. Scrollable content: optional SQLite FTS5 search hits + filtered chat rows
     let selected_chat_mid = tab_manager.active_chat_mid();
-    ScrollArea::vertical()
-        .id_salt("chat_list_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(4.0);
+    let today = chrono::Local::now().date_naive();
+    let filtered = filter_chats(chats, *active_tab, *hide_empty_chats, &trimmed);
+    let has_search_hits = !trimmed.is_empty() && !search_results.is_empty();
 
-            if !trimmed.is_empty() && !search_results.is_empty() {
+    if filtered.is_empty() && !has_search_hits {
+        ui.add_space(28.0);
+        ui.vertical_centered(|ui| {
+            let msg = if trimmed.is_empty()
+                && *active_tab == ChatFilterTab::All
+                && *hide_empty_chats
+                && !chats.is_empty()
+            {
+                "ยังไม่มีแชทที่คุยล่าสุด (ปิดตัวกรองได้ในเมนู ⋯)"
+            } else {
+                "ไม่พบห้องแชท"
+            };
+            ui.label(RichText::new(msg).small().color(palette.muted_text));
+        });
+        return;
+    }
+
+    if has_search_hits {
+        // Search hits are variable-height: keep the simple scroll path while a
+        // query is active so results and matches can scroll together.
+        ScrollArea::vertical()
+            .id_salt("chat_list_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+
                 Frame::new()
                     .fill(palette.card_bg)
                     .inner_margin(Margin::symmetric(10, 6))
@@ -395,9 +418,12 @@ pub fn render_chat_list(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     ui.label(
-                                                        RichText::new(format_timestamp_short(
-                                                            hit.created_at,
-                                                        ))
+                                                        RichText::new(
+                                                            format_timestamp_short_with_today(
+                                                                hit.created_at,
+                                                                today,
+                                                            ),
+                                                        )
                                                         .size(10.5)
                                                         .color(palette.muted_text),
                                                     );
@@ -427,28 +453,49 @@ pub fn render_chat_list(
                         });
                     });
                 ui.separator();
-            }
 
-            let filtered = filter_chats(chats, *active_tab, *hide_empty_chats, &trimmed);
+                if filtered.is_empty() {
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("ไม่พบห้องแชท")
+                                .small()
+                                .color(palette.muted_text),
+                        );
+                    });
+                } else {
+                    for chat in filtered {
+                        let is_selected = selected_chat_mid == Some(chat.chat_mid.as_str());
+                        let is_pinned = tab_manager.is_pinned(&chat.chat_mid);
+                        render_chat_row(
+                            ui,
+                            chat,
+                            chat_density,
+                            is_selected,
+                            is_pinned,
+                            today,
+                            palette,
+                            on_cmd,
+                        );
+                    }
+                }
+                ui.add_space(6.0);
+            });
+        return;
+    }
 
-            if filtered.is_empty() {
-                ui.add_space(28.0);
-                ui.vertical_centered(|ui| {
-                    let msg = if trimmed.is_empty()
-                        && *active_tab == ChatFilterTab::All
-                        && *hide_empty_chats
-                        && !chats.is_empty()
-                    {
-                        "ยังไม่มีแชทที่คุยล่าสุด (ปิดตัวกรองได้ในเมนู ⋯)"
-                    } else {
-                        "ไม่พบห้องแชท"
-                    };
-                    ui.label(RichText::new(msg).small().color(palette.muted_text));
-                });
-                return;
-            }
-
-            for chat in filtered {
+    // Virtualized fixed-height list: only rows intersecting the viewport are laid out,
+    // keeping scrolling smooth for accounts with hundreds of chats.
+    let row_height = match chat_density {
+        ChatDensity::Comfortable => 72.0,
+        ChatDensity::Compact => 60.0,
+    };
+    ScrollArea::vertical()
+        .id_salt("chat_list_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, filtered.len(), |ui, row_range| {
+            for idx in row_range {
+                let chat = filtered[idx];
                 let is_selected = selected_chat_mid == Some(chat.chat_mid.as_str());
                 let is_pinned = tab_manager.is_pinned(&chat.chat_mid);
                 render_chat_row(
@@ -457,11 +504,11 @@ pub fn render_chat_list(
                     chat_density,
                     is_selected,
                     is_pinned,
+                    today,
                     palette,
                     on_cmd,
                 );
             }
-            ui.add_space(6.0);
         });
 }
 
@@ -607,6 +654,7 @@ fn render_chat_row(
     density: ChatDensity,
     is_selected: bool,
     is_pinned: bool,
+    today: chrono::NaiveDate,
     palette: &LinePalette,
     on_cmd: &mut dyn FnMut(UiCommand),
 ) {
@@ -674,7 +722,7 @@ fn render_chat_row(
 
         // Top row: Contact name + subtle pin/E2EE icons + right timestamp
         ui.horizontal(|ui| {
-            let ts = format_timestamp_short(chat.last_message_at);
+            let ts = format_timestamp_short_with_today(chat.last_message_at, today);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 if !ts.is_empty() {

@@ -1460,11 +1460,12 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
                             local_path: local_path.clone(),
                         });
                         if open_after {
-                            if let Err(err) = std::process::Command::new("xdg-open")
+                            let opener = crate::media::system_open_command();
+                            if let Err(err) = std::process::Command::new(opener)
                                 .arg(&local_path)
                                 .spawn()
                             {
-                                warn!("Failed to open {} with xdg-open: {err}", local_path.display());
+                                warn!("Failed to open {} with {opener}: {err}", local_path.display());
                                 worker.emit(BackendEvent::ErrorToast(format!(
                                     "เปิดไฟล์ไม่สำเร็จ: {err}"
                                 )));

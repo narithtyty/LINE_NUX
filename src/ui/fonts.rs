@@ -21,16 +21,19 @@ const VECTOR_FALLBACK_CANDIDATES: &[&str] = &[
 ///
 /// Returns the resolved font file name when a Thai font was successfully loaded.
 pub fn configure_thai_fonts(ctx: &Context) -> Option<String> {
-    let user_fonts = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join(".local/share/fonts"));
+    let mut user_fonts: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        user_fonts.push(home.join(".local/share/fonts"));
+        #[cfg(target_os = "macos")]
+        user_fonts.push(home.join("Library/Fonts"));
+    }
 
     // 1. Noto Sans Thai
     let mut candidates: Vec<PathBuf> = vec![
         PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf"),
         PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansThaiUI-Regular.ttf"),
     ];
-    if let Some(ref dir) = user_fonts {
+    for dir in &user_fonts {
         candidates.push(dir.join("NotoSansThai-Regular.ttf"));
         candidates.push(dir.join("ThaiFontKit-notosansthai-NotoSansThai[wdth,wght].ttf"));
     }
@@ -45,21 +48,35 @@ pub fn configure_thai_fonts(ctx: &Context) -> Option<String> {
     candidates.push(PathBuf::from(
         "/usr/share/fonts/truetype/IBMPlexSansThai-Regular.ttf",
     ));
-    if let Some(ref dir) = user_fonts {
+    for dir in &user_fonts {
         candidates.push(dir.join("IBMPlexSansThai-Regular.ttf"));
         candidates.push(dir.join("ThaiFontKit-ibmplexsansthai-IBMPlexSansThai-Regular.ttf"));
     }
 
     // 3. Other user-installed Thai fonts
-    if let Some(ref dir) = user_fonts {
+    for dir in &user_fonts {
         candidates.push(dir.join("ThaiFontKit-krub-Krub-Regular.ttf"));
         candidates.push(dir.join("ThaiFontKit-sarabun-Sarabun-Regular.ttf"));
     }
 
-    // 4. TLWG system Thai fonts
+    // 4. TLWG system Thai fonts (Linux)
     candidates.push(PathBuf::from("/usr/share/fonts/truetype/tlwg/Loma.ttf"));
     candidates.push(PathBuf::from("/usr/share/fonts/truetype/tlwg/Garuda.ttf"));
     candidates.push(PathBuf::from("/usr/share/fonts/truetype/tlwg/Norasi.ttf"));
+
+    // 5. macOS built-in Thai fonts
+    // ThonburiUI ships OpenType GSUB/GPOS tables (correct mark positioning), whereas
+    // Supplemental/Thonburi.ttc is legacy AAT-only and its combining marks have spacing
+    // advances. Prefer ThonburiUI so Thai vowels/tone marks shape correctly.
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/System/Library/Fonts/ThonburiUI.ttc"));
+        candidates.push(PathBuf::from("/System/Library/Fonts/Supplemental/ThonburiUI.ttc"));
+        candidates.push(PathBuf::from("/System/Library/Fonts/Supplemental/Thonburi.ttc"));
+        candidates.push(PathBuf::from("/System/Library/Fonts/Supplemental/Ayuthaya.ttc"));
+        candidates.push(PathBuf::from("/System/Library/Fonts/Supplemental/Sathu.ttc"));
+        candidates.push(PathBuf::from("/Library/Fonts/NotoSansThai-Regular.ttf"));
+    }
 
     let mut fonts = FontDefinitions::default();
     let mut thai_font_label: Option<String> = None;
@@ -103,7 +120,16 @@ pub fn configure_thai_fonts(ctx: &Context) -> Option<String> {
     }
 
     let mut loaded_fallbacks: Vec<String> = Vec::new();
-    for candidate in VECTOR_FALLBACK_CANDIDATES {
+    #[allow(unused_mut)]
+    let mut fallback_candidates: Vec<&str> = VECTOR_FALLBACK_CANDIDATES.to_vec();
+    #[cfg(target_os = "macos")]
+    fallback_candidates.extend_from_slice(&[
+        "/System/Library/Fonts/Apple Color Emoji.ttc",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/NotoSansThai-Regular.ttf",
+    ]);
+    for candidate in fallback_candidates {
         let path = PathBuf::from(candidate);
         if !path.is_file() {
             continue;

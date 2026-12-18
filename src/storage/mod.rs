@@ -29,6 +29,11 @@ impl SqliteStore {
             .context("failed to enable WAL journal mode")?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .context("failed to configure synchronous=NORMAL")?;
+        // Runtime tuning for responsive local search and chat history loading.
+        // These are best-effort; older SQLite builds may ignore some of them.
+        let _ = conn.pragma_update(None, "cache_size", -16000i64); // 16 MiB page cache
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64); // 256 MiB mmap I/O
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)

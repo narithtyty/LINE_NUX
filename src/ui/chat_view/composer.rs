@@ -663,6 +663,84 @@ pub(super) fn render_staged_attachment_strip(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_clipboard_image_png() -> Option<Vec<u8>> {
+    Command::new("wl-paste")
+        .args(["--no-newline", "--type", "image/png"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success() && is_valid_png_bytes(&out.stdout))
+        .map(|out| out.stdout)
+        .or_else(|| {
+            Command::new("xclip")
+                .args(["-selection", "clipboard", "-t", "image/png", "-o"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success() && is_valid_png_bytes(&out.stdout))
+                .map(|out| out.stdout)
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn read_clipboard_image_png() -> Option<Vec<u8>> {
+    // Primary: ask AppleScript for the PNG clipboard flavor and write it to a temp file.
+    let tmp = std::env::temp_dir().join(format!(
+        "line_nux_clipboard_{}.png",
+        std::process::id()
+    ));
+    let script = r#"on run argv
+set outPath to item 1 of argv
+try
+  set pngData to the clipboard as «class PNGf»
+on error
+  return 1
+end try
+try
+  set f to open for access (POSIX file outPath) with write permission
+  set eof of f to 0
+  write pngData to f
+  close access f
+on error
+  try
+    close access file outPath
+  end try
+  return 2
+end try
+return 0
+end run"#;
+    let ok = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .arg(&tmp)
+        .status()
+        .ok()
+        .is_some_and(|status| status.success());
+    let bytes = if ok {
+        std::fs::read(&tmp)
+            .ok()
+            .filter(|b| is_valid_png_bytes(b))
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if bytes.is_some() {
+        return bytes;
+    }
+
+    // Fallback: optional `pngpaste` Homebrew utility if installed.
+    Command::new("pngpaste")
+        .arg("-")
+        .output()
+        .ok()
+        .filter(|out| out.status.success() && is_valid_png_bytes(&out.stdout))
+        .map(|out| out.stdout)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_clipboard_image_png() -> Option<Vec<u8>> {
+    None
+}
+
 pub(super) fn spawn_clipboard_image_paste(
     chat_mid: String,
     images_dir: PathBuf,
@@ -670,20 +748,7 @@ pub(super) fn spawn_clipboard_image_paste(
     ctx: Context,
 ) {
     std::thread::spawn(move || {
-        let png_bytes = Command::new("wl-paste")
-            .args(["--no-newline", "--type", "image/png"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success() && is_valid_png_bytes(&out.stdout))
-            .map(|out| out.stdout)
-            .or_else(|| {
-                Command::new("xclip")
-                    .args(["-selection", "clipboard", "-t", "image/png", "-o"])
-                    .output()
-                    .ok()
-                    .filter(|out| out.status.success() && is_valid_png_bytes(&out.stdout))
-                    .map(|out| out.stdout)
-            });
+        let png_bytes = read_clipboard_image_png();
 
         let Some(bytes) = png_bytes else {
             return;

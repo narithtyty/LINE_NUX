@@ -72,8 +72,9 @@ pub fn format_file_size(bytes: u64) -> String {
 }
 
 pub(crate) fn open_local_file(path: &Path, on_toast: &mut dyn FnMut(String, ToastKind)) {
-    if let Err(err) = Command::new("xdg-open").arg(path).spawn() {
-        warn!("Failed to launch xdg-open for {}: {err}", path.display());
+    let opener = crate::media::system_open_command();
+    if let Err(err) = Command::new(opener).arg(path).spawn() {
+        warn!("Failed to launch {opener} for {}: {err}", path.display());
         on_toast(format!("เปิดไฟล์ไม่สำเร็จ: {err}"), ToastKind::Error);
     }
 }

@@ -1,15 +1,21 @@
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use anyhow::bail;
+#[cfg(target_os = "linux")]
 use ashpd::desktop::notification::{Category, Notification, NotificationProxy, Priority};
+#[cfg(target_os = "linux")]
 use ashpd::desktop::Icon;
 use tracing::debug;
 
 use crate::domain::{ChatMessage, DesktopNotificationConfig};
 
 const MAX_NOTIFICATION_BODY_CHARS: usize = 140;
+#[cfg(target_os = "linux")]
 static NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Determine whether an incoming message should trigger a Linux OS desktop notification.
@@ -88,53 +94,88 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-/// Send a Linux OS desktop notification via XDG Desktop Portal (`ashpd`), falling back to
-/// `notify-send` when the portal is unavailable.
+/// Send an OS desktop notification.
+///
+/// Linux uses the XDG Desktop Portal (`ashpd`), falling back to `notify-send`.
+/// macOS uses `osascript` / Notification Center.
 pub async fn send_desktop_notification(
     title: &str,
     body: &str,
     icon_path: Option<&Path>,
 ) -> Result<()> {
-    let portal_res = send_via_portal(title, body, icon_path).await;
-    if portal_res.is_ok() {
-        return Ok(());
-    }
-    if let Err(portal_err) = &portal_res {
-        debug!("XDG Notification portal failed, falling back to notify-send: {portal_err}");
-    }
-
-    let title_owned = title.to_string();
-    let body_owned = body.to_string();
-    let icon_owned = icon_path.map(Path::to_path_buf);
-
-    tokio::task::spawn_blocking(move || {
-        let icon_arg = icon_owned
-            .as_deref()
-            .filter(|p| p.exists())
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "line-nux".to_string());
-
-        let status = Command::new("notify-send")
-            .args([
-                "--app-name=LINE_NUX",
-                "--category=im.received",
-                &format!("--icon={icon_arg}"),
-                "--",
-                &title_owned,
-                &body_owned,
-            ])
-            .status()
-            .context("failed to execute notify-send")?;
-
-        if !status.success() {
-            bail!("notify-send exited with status {status}");
+    #[cfg(target_os = "linux")]
+    {
+        let portal_res = send_via_portal(title, body, icon_path).await;
+        if portal_res.is_ok() {
+            return Ok(());
         }
-        Ok(())
-    })
-    .await
-    .context("notify-send task panicked")?
+        if let Err(portal_err) = &portal_res {
+            debug!("XDG Notification portal failed, falling back to notify-send: {portal_err}");
+        }
+
+        let title_owned = title.to_string();
+        let body_owned = body.to_string();
+        let icon_owned = icon_path.map(Path::to_path_buf);
+
+        tokio::task::spawn_blocking(move || {
+            let icon_arg = icon_owned
+                .as_deref()
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "line-nux".to_string());
+
+            let status = Command::new("notify-send")
+                .args([
+                    "--app-name=LINE_NUX",
+                    "--category=im.received",
+                    &format!("--icon={icon_arg}"),
+                    "--",
+                    &title_owned,
+                    &body_owned,
+                ])
+                .status()
+                .context("failed to execute notify-send")?;
+
+            if !status.success() {
+                bail!("notify-send exited with status {status}");
+            }
+            Ok(())
+        })
+        .await
+        .context("notify-send task panicked")?
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = icon_path;
+        let title_owned = title.to_string();
+        let body_owned = body.to_string();
+        tokio::task::spawn_blocking(move || {
+            let script = "on run argv\n display notification (item 2 of argv) with title (item 1 of argv)\nend run";
+            let status = Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .arg(&title_owned)
+                .arg(&body_owned)
+                .status()
+                .context("failed to execute osascript")?;
+            if !status.success() {
+                anyhow::bail!("osascript exited with status {status}");
+            }
+            Ok(())
+        })
+        .await
+        .context("osascript task panicked")?
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (title, body, icon_path);
+        anyhow::bail!("desktop notifications are not supported on this platform")
+    }
 }
 
+#[cfg(target_os = "linux")]
 async fn send_via_portal(title: &str, body: &str, icon_path: Option<&Path>) -> Result<()> {
     let proxy = NotificationProxy::new()
         .await

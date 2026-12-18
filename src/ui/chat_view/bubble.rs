@@ -421,49 +421,55 @@ pub(super) fn render_message_row(
     let show_unsend_confirm =
         view_state.confirm_unsend_msg_id.as_deref() == Some(msg.id.as_str());
 
-    let copyable_text: Option<String> = match &msg.content {
-        MessageContent::Text(txt) => Some(txt.clone()),
-        MessageContent::Flex {
-            alt_text,
-            flex_json,
-        } => {
-            let plain = extract_flex_plain_text(alt_text, flex_json);
-            (!plain.is_empty()).then_some(plain)
-        }
-        MessageContent::Location {
-            title,
-            address,
-            latitude,
-            longitude,
-        } => {
-            let mut parts = Vec::new();
-            if !title.trim().is_empty() {
-                parts.push(title.trim().to_string());
+    // Only build the copy payload for the hovered row; this avoids cloning every
+    // text/flex/location message on every repaint while scrolling the timeline.
+    let copyable_text: Option<String> = if row_hovered {
+        match &msg.content {
+            MessageContent::Text(txt) => Some(txt.clone()),
+            MessageContent::Flex {
+                alt_text,
+                flex_json,
+            } => {
+                let plain = extract_flex_plain_text(alt_text, flex_json);
+                (!plain.is_empty()).then_some(plain)
             }
-            if !address.trim().is_empty() {
-                parts.push(address.trim().to_string());
+            MessageContent::Location {
+                title,
+                address,
+                latitude,
+                longitude,
+            } => {
+                let mut parts = Vec::new();
+                if !title.trim().is_empty() {
+                    parts.push(title.trim().to_string());
+                }
+                if !address.trim().is_empty() {
+                    parts.push(address.trim().to_string());
+                }
+                parts.push(format!("{latitude:.5}, {longitude:.5}"));
+                Some(parts.join("\n"))
             }
-            parts.push(format!("{latitude:.5}, {longitude:.5}"));
-            Some(parts.join("\n"))
+            MessageContent::File { file_name, .. } => {
+                (!file_name.trim().is_empty()).then(|| file_name.clone())
+            }
+            MessageContent::Call {
+                is_video,
+                is_group,
+                status,
+                duration_ms,
+            } => Some(format_call_label(*is_video, *is_group, status, *duration_ms)),
+            MessageContent::Contact { display_name, mid } => {
+                let text = if !display_name.trim().is_empty() {
+                    display_name.trim()
+                } else {
+                    mid.trim()
+                };
+                (!text.is_empty()).then(|| text.to_string())
+            }
+            _ => None,
         }
-        MessageContent::File { file_name, .. } => {
-            (!file_name.trim().is_empty()).then(|| file_name.clone())
-        }
-        MessageContent::Call {
-            is_video,
-            is_group,
-            status,
-            duration_ms,
-        } => Some(format_call_label(*is_video, *is_group, status, *duration_ms)),
-        MessageContent::Contact { display_name, mid } => {
-            let text = if !display_name.trim().is_empty() {
-                display_name.trim()
-            } else {
-                mid.trim()
-            };
-            (!text.is_empty()).then(|| text.to_string())
-        }
-        _ => None,
+    } else {
+        None
     };
 
     let bubble_radius = if msg.is_outgoing {

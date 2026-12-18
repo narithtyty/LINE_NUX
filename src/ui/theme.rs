@@ -159,6 +159,7 @@ pub fn parse_system_dark_mode(color_scheme: Option<&str>, gtk_theme: Option<&str
     gtk_theme.is_some_and(|theme| theme.trim().to_ascii_lowercase().contains("-dark"))
 }
 
+#[cfg(target_os = "linux")]
 fn query_gnome_interface(key: &str) -> Option<String> {
     let output = std::process::Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", key])
@@ -171,18 +172,41 @@ fn query_gnome_interface(key: &str) -> Option<String> {
     crate::config::parse_gsettings_string(&stdout)
 }
 
-/// Detect whether the Ubuntu/GNOME desktop currently prefers dark mode via `gsettings`.
+/// Detect whether the desktop currently prefers dark mode.
+///
+/// Linux uses GNOME `gsettings`; macOS reads the system `AppleInterfaceStyle` default.
 pub fn detect_system_dark_mode() -> bool {
-    let color_scheme = query_gnome_interface("color-scheme");
-    let gtk_theme = if color_scheme
-        .as_deref()
-        .is_some_and(|s| s.to_ascii_lowercase().contains("prefer-dark"))
+    #[cfg(target_os = "linux")]
     {
-        None
-    } else {
-        query_gnome_interface("gtk-theme")
-    };
-    parse_system_dark_mode(color_scheme.as_deref(), gtk_theme.as_deref())
+        let color_scheme = query_gnome_interface("color-scheme");
+        let gtk_theme = if color_scheme
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("prefer-dark"))
+        {
+            None
+        } else {
+            query_gnome_interface("gtk-theme")
+        };
+        parse_system_dark_mode(color_scheme.as_deref(), gtk_theme.as_deref())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("Dark")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
 }
 
 /// Palette of semantic colors for the Modern Desktop Messenger workspace.

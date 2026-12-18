@@ -20,7 +20,7 @@ pub enum ScreenshotOutcome {
 /// Parse a `file://` URI (including percent-encoded characters) into a local filesystem [`PathBuf`].
 /// Returns `None` for non-`file` schemes or invalid URIs.
 pub fn parse_file_uri(uri: &str) -> Option<PathBuf> {
-    let parsed = ashpd::url::Url::parse(uri).ok()?;
+    let parsed = url::Url::parse(uri).ok()?;
     if parsed.scheme() != "file" {
         return None;
     }
@@ -62,41 +62,44 @@ pub async fn capture_interactive_screenshot(dest_dir: &Path) -> Result<Screensho
 
     let stem = next_screenshot_stem();
 
-    // Primary path — XDG Desktop Portal (`ashpd`)
-    match ashpd::desktop::screenshot::Screenshot::request()
-        .interactive(true)
-        .modal(false)
-        .send()
-        .await
+    // Primary path — XDG Desktop Portal (`ashpd`, Linux only)
+    #[cfg(target_os = "linux")]
     {
-        Ok(req) => match req.response() {
-            Ok(shot) => {
-                let src = parse_file_uri(shot.uri().as_str()).ok_or_else(|| {
-                    anyhow!(
-                        "Screenshot portal returned non-file URI: {}",
-                        shot.uri()
-                    )
-                })?;
-                let bytes = tokio::fs::read(&src).await.with_context(|| {
-                    format!("failed to read portal screenshot {}", src.display())
-                })?;
-                if bytes.is_empty() {
+        match ashpd::desktop::screenshot::Screenshot::request()
+            .interactive(true)
+            .modal(false)
+            .send()
+            .await
+        {
+            Ok(req) => match req.response() {
+                Ok(shot) => {
+                    let src = parse_file_uri(shot.uri().as_str()).ok_or_else(|| {
+                        anyhow!(
+                            "Screenshot portal returned non-file URI: {}",
+                            shot.uri()
+                        )
+                    })?;
+                    let bytes = tokio::fs::read(&src).await.with_context(|| {
+                        format!("failed to read portal screenshot {}", src.display())
+                    })?;
+                    if bytes.is_empty() {
+                        return Ok(ScreenshotOutcome::Cancelled);
+                    }
+                    let ext = detect_image_ext(&bytes);
+                    let dest_path = dest_dir.join(format!("{stem}.{ext}"));
+                    crate::media::write_atomic(&dest_path, &bytes).await?;
+                    return Ok(ScreenshotOutcome::Captured(dest_path));
+                }
+                Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
                     return Ok(ScreenshotOutcome::Cancelled);
                 }
-                let ext = detect_image_ext(&bytes);
-                let dest_path = dest_dir.join(format!("{stem}.{ext}"));
-                crate::media::write_atomic(&dest_path, &bytes).await?;
-                return Ok(ScreenshotOutcome::Captured(dest_path));
-            }
-            Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
-                return Ok(ScreenshotOutcome::Cancelled);
-            }
+                Err(err) => {
+                    warn!("XDG Screenshot portal response failed: {err}; trying CLI fallback");
+                }
+            },
             Err(err) => {
-                warn!("XDG Screenshot portal response failed: {err}; trying CLI fallback");
+                warn!("XDG Screenshot portal request failed: {err}; trying CLI fallback");
             }
-        },
-        Err(err) => {
-            warn!("XDG Screenshot portal request failed: {err}; trying CLI fallback");
         }
     }
 
@@ -117,7 +120,7 @@ pub async fn capture_interactive_screenshot(dest_dir: &Path) -> Result<Screensho
         }
         Some(CliFallbackResult::Cancelled) => Ok(ScreenshotOutcome::Cancelled),
         None => Err(anyhow!(
-            "ไม่พบเครื่องมือแคปหน้าจอบนระบบ (XDG Screenshot Portal / gnome-screenshot / flameshot)"
+            "ไม่พบเครื่องมือแคปหน้าจอบนระบบ (XDG Screenshot Portal / gnome-screenshot / flameshot / screencapture)"
         )),
     }
 }
@@ -128,6 +131,27 @@ enum CliFallbackResult {
     Cancelled,
 }
 
+#[cfg(target_os = "macos")]
+fn run_cli_fallbacks(dest_dir: &Path, stem: &str) -> Result<Option<CliFallbackResult>> {
+    let png_path = dest_dir.join(format!("{stem}.png"));
+    match Command::new("screencapture")
+        .args(["-i", "-x"])
+        .arg(&png_path)
+        .status()
+    {
+        Ok(status) => {
+            if status.success() && is_non_empty_file(&png_path) {
+                Ok(Some(CliFallbackResult::CapturedFile(png_path)))
+            } else {
+                let _ = std::fs::remove_file(&png_path);
+                Ok(Some(CliFallbackResult::Cancelled))
+            }
+        }
+        Err(err) => Err(err).context("failed to launch screencapture"),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn run_cli_fallbacks(dest_dir: &Path, stem: &str) -> Result<Option<CliFallbackResult>> {
     let png_path = dest_dir.join(format!("{stem}.png"));
 

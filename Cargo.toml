@@ -10,7 +10,7 @@ egui_extras = { version = "0.31", features = ["all_loaders"] }
 image = { version = "0.25", features = ["png", "jpeg", "webp"] }
 qrcode = "0.14"
 rfd = "0.15"
-ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+url = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "fs"] }
 line-rs = { git = "https://github.com/softnetics/line-rs", rev = "884203cb747193d83b476460a7a3a5e611f197bb" }
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -29,6 +29,29 @@ unicode-segmentation = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland"] }
+ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+# Local winit patch: add Wayland zwp_text_input_v1 IME fallback so ChromeOS/Crostini
+# keyboard language switching (Thai/English) works when zwp_text_input_v3 is unavailable.
+[patch.crates-io]
+winit = { path = "vendor/winit" }
+# Local epaint patch: shape Thai runs with swash (OpenType GSUB/GPOS) so Thai vowels
+# and tone marks are positioned correctly instead of overlapping the base glyph.
+epaint = { path = "vendor/epaint" }
+
+# Performance-tuned release profile for smooth desktop rendering and faster startup.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+incremental = false
+panic = "abort"
+strip = "symbols"
+debug = false
+
+# Keep debug builds responsive too.
+[profile.dev.package."*"]
+opt-level = 2

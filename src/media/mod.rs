@@ -16,6 +16,15 @@ use crate::domain::MediaKind;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Platform command used to open a local file or URL in the user's default handler.
+pub fn system_open_command() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    }
+}
+
 /// Manages on-disk caching of stickers, avatars, and chat images under XDG cache directories.
 #[derive(Clone)]
 pub struct MediaCacheManager {

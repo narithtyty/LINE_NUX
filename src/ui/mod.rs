@@ -105,20 +105,26 @@ pub(crate) fn file_uri(path: &Path) -> String {
     format!("file://{}", path.display())
 }
 
-/// Format a millisecond UNIX timestamp as `HH:MM` if today in local time, else `DD/MM`.
-pub(crate) fn format_timestamp_short(ms: i64) -> String {
+/// Format a millisecond UNIX timestamp as `HH:MM` if it falls on `today` in local time,
+/// else `DD/MM`. Passing `today` lets list renderers resolve the current date once per frame.
+pub(crate) fn format_timestamp_short_with_today(ms: i64, today: chrono::NaiveDate) -> String {
     if ms <= 0 {
         return String::new();
     }
     let Some(dt) = Local.timestamp_millis_opt(ms).single() else {
         return String::new();
     };
-    let today = Local::now().date_naive();
     if dt.date_naive() == today {
         dt.format("%H:%M").to_string()
     } else {
         dt.format("%d/%m").to_string()
     }
+}
+
+/// Format a millisecond UNIX timestamp as `HH:MM` if today in local time, else `DD/MM`.
+#[cfg(test)]
+pub(crate) fn format_timestamp_short(ms: i64) -> String {
+    format_timestamp_short_with_today(ms, Local::now().date_naive())
 }
 
 /// Format a millisecond UNIX timestamp as `HH:MM` in local time for chat bubbles.
@@ -1105,12 +1111,14 @@ impl LineNuxApp {
             ToastKind::Info => INFO_TOAST_DURATION,
             ToastKind::Error => ERROR_TOAST_DURATION,
         };
-        if created_at.elapsed() >= lifetime {
+        let elapsed = created_at.elapsed();
+        if elapsed >= lifetime {
             self.state.toast = None;
             return;
         }
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // Sleep until the toast expires instead of waking the UI at 4 Hz.
+        ctx.request_repaint_after(lifetime - elapsed);
 
         let (bg, fg, border_color) = match kind {
             ToastKind::Info => (palette.info_bg, palette.info_text, palette.border),
@@ -1423,23 +1431,21 @@ impl eframe::App for LineNuxApp {
                 let active_mid = self.state.active_chat_mid().map(str::to_string);
                 let selected_chat = active_mid
                     .as_deref()
-                    .and_then(|mid| self.state.chats.iter().find(|c| c.chat_mid == mid))
-                    .cloned();
+                    .and_then(|mid| self.state.chats.iter().find(|c| c.chat_mid == mid));
 
+                // Move active chat buffers out of the maps for the duration of this frame
+                // instead of cloning entire message histories and view state every repaint.
                 let messages_slice: Vec<ChatMessage> = active_mid
-                    .as_deref()
-                    .and_then(|mid| self.state.messages_by_chat.get(mid))
-                    .cloned()
+                    .as_ref()
+                    .and_then(|mid| self.state.messages_by_chat.remove(mid))
                     .unwrap_or_default();
                 let read_receipts_slice: Vec<ReadReceipt> = active_mid
-                    .as_deref()
-                    .and_then(|mid| self.state.read_receipts_by_chat.get(mid))
-                    .cloned()
+                    .as_ref()
+                    .and_then(|mid| self.state.read_receipts_by_chat.remove(mid))
                     .unwrap_or_default();
                 let announcements_slice: Vec<ChatAnnouncement> = active_mid
-                    .as_deref()
-                    .and_then(|mid| self.state.announcements_by_chat.get(mid))
-                    .cloned()
+                    .as_ref()
+                    .and_then(|mid| self.state.announcements_by_chat.remove(mid))
                     .unwrap_or_default();
 
                 let mut fallback_draft = String::new();
@@ -1449,15 +1455,15 @@ impl eframe::App for LineNuxApp {
                     &mut fallback_draft
                 };
 
-                let mut active_staged_attachment = active_mid.as_deref().and_then(|mid| {
-                    self.state.staged_attachments_by_chat.get(mid).cloned()
-                });
+                let mut active_staged_attachment = active_mid
+                    .as_ref()
+                    .and_then(|mid| self.state.staged_attachments_by_chat.remove(mid));
                 let mut active_sticker_open = active_mid
                     .as_deref()
                     .is_some_and(|mid| self.state.sticker_picker_open_by_chat.contains(mid));
                 let mut active_view_state = active_mid
-                    .as_deref()
-                    .and_then(|mid| self.state.chat_view_states.get(mid).cloned())
+                    .as_ref()
+                    .and_then(|mid| self.state.chat_view_states.remove(mid))
                     .unwrap_or_default();
                 let active_is_pinned = active_mid
                     .as_deref()
@@ -1537,7 +1543,7 @@ impl eframe::App for LineNuxApp {
                             );
                             chat_view_action = chat_view::render_chat_view(
                                 ui,
-                                selected_chat.as_ref(),
+                                selected_chat,
                                 &messages_slice,
                                 &read_receipts_slice,
                                 &announcements_slice,
@@ -1570,6 +1576,21 @@ impl eframe::App for LineNuxApp {
                 }
 
                 if let Some(mid) = active_mid {
+                    if !messages_slice.is_empty() {
+                        self.state
+                            .messages_by_chat
+                            .insert(mid.clone(), messages_slice);
+                    }
+                    if !read_receipts_slice.is_empty() {
+                        self.state
+                            .read_receipts_by_chat
+                            .insert(mid.clone(), read_receipts_slice);
+                    }
+                    if !announcements_slice.is_empty() {
+                        self.state
+                            .announcements_by_chat
+                            .insert(mid.clone(), announcements_slice);
+                    }
                     match active_staged_attachment {
                         Some(attachment) => {
                             self.state
