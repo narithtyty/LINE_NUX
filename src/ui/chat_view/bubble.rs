@@ -967,15 +967,8 @@ fn render_reaction_pills(
     });
 }
 
-fn render_reply_quote_chip(
-    ui: &mut Ui,
-    ref_id: &str,
-    all_messages: &[ChatMessage],
-    is_outgoing_bubble: bool,
-    max_w: f32,
-    view_state: &mut ChatViewState,
-    palette: &LinePalette,
-) {
+/// Resolve the sender label and preview text shown in a reply quote chip.
+fn resolve_reply_quote_text(all_messages: &[ChatMessage], ref_id: &str) -> (String, String) {
     let target = all_messages.iter().find(|m| m.id == ref_id);
     let sender = match target {
         Some(m) if m.is_outgoing => "คุณ".to_string(),
@@ -997,6 +990,110 @@ fn render_reply_quote_chip(
             .to_string(),
         None => "ข้อความต้นทาง".to_string(),
     };
+    (sender, preview)
+}
+
+/// Estimate the outer width of the reply quote chip before laying it out.
+fn estimate_reply_chip_width(ui: &Ui, sender: &str, preview: &str, max_bubble_w: f32) -> f32 {
+    let sender_w = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(
+                sender.to_owned(),
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+    });
+    let preview_w = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(
+                preview.to_owned(),
+                FontId::proportional(11.5),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+    });
+    let label_max = (max_bubble_w - 24.0).max(120.0);
+    let text_w = sender_w.max(preview_w).min((label_max - 9.0).max(0.0));
+    // Bar (3) + spacing (6) + text + frame inner margins (8 * 2).
+    (text_w + 25.0).min(label_max + 16.0)
+}
+
+fn estimate_plain_text_width(ui: &Ui, text: &str, color: Color32, max_w: f32) -> f32 {
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let job =
+        egui::text::LayoutJob::simple(text.to_owned(), font_id, color, max_w.max(1.0));
+    ui.fonts(|fonts| fonts.layout_job(job)).size().x
+}
+
+fn estimate_url_text_width(ui: &Ui, text: &str, max_w: f32) -> f32 {
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let avail = max_w.max(1.0);
+    let mut max_row_width = 0.0_f32;
+    for line in text.split('\n') {
+        let mut row_width = 0.0_f32;
+        let mut push_item = |width: f32| {
+            let width = width.min(avail);
+            if row_width > 0.0 && row_width + width > avail {
+                max_row_width = max_row_width.max(row_width);
+                row_width = width;
+            } else {
+                row_width += width;
+            }
+        };
+        for seg in split_text_and_urls(line) {
+            let segment = match seg {
+                TextSegment::Plain(p) => p,
+                TextSegment::Url(u) => u,
+            };
+            let segment_width = ui.fonts(|fonts| {
+                fonts
+                    .layout_no_wrap(segment.to_owned(), font_id.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            });
+            push_item(segment_width);
+        }
+        max_row_width = max_row_width.max(row_width);
+    }
+    max_row_width
+}
+
+/// Estimate the natural content width of a text message bubble so outgoing bubbles
+/// can be anchored to the right edge while keeping their content left-aligned.
+fn estimate_text_bubble_content_width(
+    ui: &Ui,
+    text: &str,
+    text_color: Color32,
+    max_content_w: f32,
+    has_urls: bool,
+    emoji_cache: &mut ColorEmojiCache,
+) -> f32 {
+    let emoji_size = ui.text_style_height(&egui::TextStyle::Body) * 1.15;
+    let width = if has_urls {
+        estimate_url_text_width(ui, text, max_content_w)
+    } else if let Some(width) =
+        emoji::measure_color_emoji_text_width(ui, text, emoji_size, max_content_w, emoji_cache)
+    {
+        width.min(max_content_w)
+    } else {
+        estimate_plain_text_width(ui, text, text_color, max_content_w)
+    };
+    width.min(max_content_w)
+}
+
+fn render_reply_quote_chip(
+    ui: &mut Ui,
+    ref_id: &str,
+    all_messages: &[ChatMessage],
+    is_outgoing_bubble: bool,
+    max_w: f32,
+    view_state: &mut ChatViewState,
+    palette: &LinePalette,
+) {
+    let (sender, preview) = resolve_reply_quote_text(all_messages, ref_id);
 
     let (chip_fill, bar_color, sender_color, preview_color) = if is_outgoing_bubble {
         (
@@ -1340,18 +1437,33 @@ pub(super) fn render_message_body(
             // bubble's own content must explicitly stack top-down. Otherwise a reply quote
             // chip and the message text render side-by-side and the text gets squeezed
             // into a one-character-wide column.
-            ui.vertical(|ui| {
+            let body_align = if msg.is_outgoing {
+                Align::Max
+            } else {
+                Align::Min
+            };
+            ui.with_layout(Layout::top_down(body_align), |ui| {
             // For non-Text messages with a reply target, render quote chip neatly above the media/card.
             if !matches!(msg.content, MessageContent::Text(_)) {
                 if let Some(ref_id) = msg.reply_to_message_id.as_deref() {
-                    render_reply_quote_chip(
-                        ui,
-                        ref_id,
-                        all_messages,
-                        false,
-                        max_bubble_w,
-                        view_state,
-                        palette,
+                    let (sender, preview) = resolve_reply_quote_text(all_messages, ref_id);
+                    let chip_w = (estimate_reply_chip_width(ui, &sender, &preview, max_bubble_w)
+                        + 1.0)
+                        .min(max_bubble_w + 20.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(chip_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            render_reply_quote_chip(
+                                ui,
+                                ref_id,
+                                all_messages,
+                                false,
+                                max_bubble_w,
+                                view_state,
+                                palette,
+                            );
+                        },
                     );
                     ui.add_space(4.0);
                 }
@@ -1359,6 +1471,32 @@ pub(super) fn render_message_body(
 
             match &msg.content {
                 MessageContent::Text(txt) => {
+                    let has_urls = first_url_in_text(txt).is_some();
+                    // Outgoing rows use a right-aligned top-down layout. Measure the bubble
+                    // width so the bubble can be anchored to the right edge while its content
+                    // stays left-aligned (egui's Align::Max would right-align child widgets).
+                    let outgoing_outer_w = if msg.is_outgoing {
+                        let content_w = estimate_text_bubble_content_width(
+                            ui,
+                            txt,
+                            text_color,
+                            max_bubble_w,
+                            has_urls,
+                            emoji_cache,
+                        );
+                        let quote_w = msg.reply_to_message_id.as_deref().map_or(0.0, |ref_id| {
+                            let (sender, preview) = resolve_reply_quote_text(all_messages, ref_id);
+                            estimate_reply_chip_width(ui, &sender, &preview, max_bubble_w)
+                        });
+                        let pad_x = f32::from(bubble_padding.left)
+                            + f32::from(bubble_padding.right);
+                        let inner_w = content_w.max(quote_w).min(max_bubble_w);
+                        Some((inner_w + pad_x + 1.0).min(max_bubble_w + pad_x))
+                    } else {
+                        None
+                    };
+
+                    let mut render_bubble = |ui: &mut Ui| {
                     Frame::new()
                         .fill(bubble_bg)
                         .corner_radius(bubble_radius)
@@ -1395,7 +1533,6 @@ pub(super) fn render_message_body(
                                 ui.add_space(5.0);
                             }
 
-                            let has_urls = first_url_in_text(txt).is_some();
                             let label_resp = if has_urls {
                                 let link_color = if msg.is_outgoing {
                                     palette.outgoing_text
@@ -1484,7 +1621,20 @@ pub(super) fn render_message_body(
                                     on_toast,
                                 );
                             });
-                        });
+                        })
+                    };
+
+                    if let Some(outer_w) = outgoing_outer_w {
+                        ui.allocate_ui_with_layout(
+                            vec2(outer_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                render_bubble(ui);
+                            },
+                        );
+                    } else {
+                        render_bubble(ui);
+                    }
                 }
 
                 MessageContent::Image {
@@ -2469,6 +2619,12 @@ mod tests {
             let mut preview_image = ImagePreviewState::default();
 
             let mut texts: Vec<(String, Pos2)> = Vec::new();
+            let mut bubble_rects: Vec<Rect> = Vec::new();
+            let bubble_fill = if is_outgoing {
+                palette.outgoing_bubble
+            } else {
+                palette.incoming_bubble
+            };
             for _ in 0..2 {
                 let raw_input = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
@@ -2504,9 +2660,18 @@ mod tests {
                     });
                 });
                 texts.clear();
+                bubble_rects.clear();
                 for clipped in &output.shapes {
-                    if let egui::epaint::Shape::Text(text_shape) = &clipped.shape {
-                        texts.push((text_shape.galley.text().to_string(), text_shape.pos));
+                    match &clipped.shape {
+                        egui::epaint::Shape::Text(text_shape) => {
+                            texts.push((text_shape.galley.text().to_string(), text_shape.pos));
+                        }
+                        egui::epaint::Shape::Rect(rect_shape)
+                            if rect_shape.fill == bubble_fill =>
+                        {
+                            bubble_rects.push(rect_shape.rect);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2527,12 +2692,156 @@ mod tests {
                 quote_pos.y,
                 body_pos.y
             );
-            // The body text must start at the left edge of the bubble, not be squeezed
-            // into a one-character-wide column to the right of the quote chip.
+
+            let bubble_rect = bubble_rects
+                .iter()
+                .copied()
+                .max_by(|a, b| {
+                    (a.width() * a.height())
+                        .partial_cmp(&(b.width() * b.height()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .expect("bubble background should be painted");
+
+            // The body text must stay at the left edge of the bubble, not be squeezed
+            // into a one-character-wide column or right-aligned inside the bubble.
             assert!(
-                body_pos.x < 250.0,
-                "is_outgoing={is_outgoing}: body text x={} should stay near the bubble's left edge",
-                body_pos.x
+                body_pos.x >= bubble_rect.min.x && body_pos.x - bubble_rect.min.x < 40.0,
+                "is_outgoing={is_outgoing}: body text x={} should stay near bubble left edge {}",
+                body_pos.x,
+                bubble_rect.min.x
+            );
+
+            if is_outgoing {
+                // Outgoing bubbles hug the right edge of the 800px test panel.
+                assert!(
+                    bubble_rect.max.x > 780.0,
+                    "is_outgoing=true: bubble right edge {} should hug the row right edge",
+                    bubble_rect.max.x
+                );
+            } else {
+                // Incoming bubbles hug the left edge of the test panel.
+                assert!(
+                    bubble_rect.min.x < 30.0,
+                    "is_outgoing=false: bubble left edge {} should hug the row left edge",
+                    bubble_rect.min.x
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outgoing_text_bubbles_hug_right_edge_with_left_aligned_text() {
+        for text in [
+            "ครับ",
+            "Patrick. 🌈 ร้านค้าขณะนี้ทาง It ขอข้อมูลรายละเอียดเพิ่มเติม รบกวนร้านค้าช่วยกรอบให้หน่อย เฉพาะสี highlight ครับ",
+        ] {
+            let ctx = egui::Context::default();
+            let palette = LinePalette::for_theme(false);
+            let sticker_paths = HashMap::new();
+            let editor_id = Id::new("test_outgoing_editor");
+
+            let msg = ChatMessage {
+                id: "out_1".to_string(),
+                chat_mid: "chat_1".to_string(),
+                sender_mid: "me".to_string(),
+                sender_name: Some("Me".to_string()),
+                is_outgoing: true,
+                content: MessageContent::Text(text.to_string()),
+                created_at: 1_700_000_000_000,
+                is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
+            };
+            let all_messages = vec![msg.clone()];
+
+            let mut view_state = ChatViewState::default();
+            let mut emoji_cache = ColorEmojiCache::default();
+            let mut preview_image = ImagePreviewState::default();
+
+            let mut texts: Vec<(String, Pos2)> = Vec::new();
+            let mut bubble_rects: Vec<Rect> = Vec::new();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                    ..Default::default()
+                };
+                let output = ctx.run(raw_input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut on_cmd = |_cmd: UiCommand| {};
+                        let mut on_toast = |_msg: String, _kind: ToastKind| {};
+                        let _ = render_message_row(
+                            ui,
+                            &msg,
+                            ChatType::User,
+                            &all_messages,
+                            &[],
+                            Some("me"),
+                            editor_id,
+                            &mut view_state,
+                            ChatDensity::Comfortable,
+                            false,
+                            false,
+                            true,
+                            false,
+                            false,
+                            420.0,
+                            &sticker_paths,
+                            &palette,
+                            &mut emoji_cache,
+                            &mut preview_image,
+                            &mut on_cmd,
+                            &mut on_toast,
+                        );
+                    });
+                });
+                texts.clear();
+                bubble_rects.clear();
+                for clipped in &output.shapes {
+                    match &clipped.shape {
+                        egui::epaint::Shape::Text(text_shape) => {
+                            texts.push((text_shape.galley.text().to_string(), text_shape.pos));
+                        }
+                        egui::epaint::Shape::Rect(rect_shape)
+                            if rect_shape.fill == palette.outgoing_bubble =>
+                        {
+                            bubble_rects.push(rect_shape.rect);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let bubble_rect = bubble_rects
+                .iter()
+                .copied()
+                .max_by(|a, b| {
+                    (a.width() * a.height())
+                        .partial_cmp(&(b.width() * b.height()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .expect("bubble background should be painted");
+            let (_, text_pos) = texts
+                .iter()
+                .find(|(t, _)| !t.trim().is_empty())
+                .expect("outgoing text should be rendered");
+
+            assert!(
+                bubble_rect.max.x > 780.0,
+                "text {text:?}: bubble right edge {} should hug the row right edge",
+                bubble_rect.max.x
+            );
+            assert!(
+                bubble_rect.width() <= 420.0 + 28.0 + 2.0,
+                "text {text:?}: bubble width {} should stay within max width",
+                bubble_rect.width()
+            );
+            assert!(
+                text_pos.x >= bubble_rect.min.x && text_pos.x - bubble_rect.min.x < 40.0,
+                "text {text:?}: text x={} should stay near bubble left edge {}",
+                text_pos.x,
+                bubble_rect.min.x
             );
         }
     }

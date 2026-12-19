@@ -256,6 +256,72 @@ pub fn extract_jumbo_emojis(text: &str) -> Option<Vec<&str>> {
     }
 }
 
+/// Measure the natural (unwrapped) width of a line when rendered through the custom
+/// color-emoji path of [`render_rich_emoji_text`]. Returns `None` when the plain
+/// `Label` fast path would be used instead.
+pub fn measure_color_emoji_text_width(
+    ui: &Ui,
+    text: &str,
+    emoji_size: f32,
+    max_width: f32,
+    cache: &mut ColorEmojiCache,
+) -> Option<f32> {
+    let ctx = ui.ctx().clone();
+    let has_emoji_candidate = text.chars().any(is_emoji_codepoint);
+    let has_color_emoji = cache.is_available()
+        && has_emoji_candidate
+        && text.graphemes(true).any(|g| {
+            is_potential_emoji_grapheme(g) && cache.get_or_load_texture(&ctx, g).is_some()
+        });
+    if !has_color_emoji {
+        return None;
+    }
+
+    if let Some(jumbo_emojis) = extract_jumbo_emojis(text) {
+        let all_resolved = jumbo_emojis
+            .iter()
+            .all(|em| cache.get_or_load_texture(&ctx, em).is_some());
+        if all_resolved {
+            let count = jumbo_emojis.len() as f32;
+            return Some(count * JUMBO_EMOJI_SIZE + (count - 1.0).max(0.0) * 4.0);
+        }
+    }
+
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let avail = max_width.max(1.0);
+    let mut max_row_width = 0.0_f32;
+    for line in text.split('\n') {
+        let mut row_width = 0.0_f32;
+        let mut push_item = |width: f32| {
+            let width = width.min(avail);
+            if row_width > 0.0 && row_width + width > avail {
+                max_row_width = max_row_width.max(row_width);
+                row_width = width;
+            } else {
+                row_width += width;
+            }
+        };
+        for run in split_text_and_emoji(line) {
+            match run {
+                TextRun::Emoji(_) => push_item(emoji_size),
+                TextRun::Text(chunk) => {
+                    for token in chunk.split_inclusive(' ') {
+                        let token_width = ui.fonts(|fonts| {
+                            fonts
+                                .layout_no_wrap(token.to_owned(), font_id.clone(), Color32::WHITE)
+                                .size()
+                                .x
+                        });
+                        push_item(token_width);
+                    }
+                }
+            }
+        }
+        max_row_width = max_row_width.max(row_width);
+    }
+    Some(max_row_width)
+}
+
 fn union_response(acc: &mut Option<Response>, next: Response) {
     *acc = Some(match acc.take() {
         Some(prev) => prev.union(next),
