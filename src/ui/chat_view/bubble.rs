@@ -497,7 +497,13 @@ pub(super) fn render_message_row(
 
     let row_resp = ui.scope(|ui| {
         if msg.is_outgoing {
-            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+            // Constrain the row's top-down wrapper to its content height. A bare
+            // `with_layout` inside a `ScrollArea` can inherit the full viewport height
+            // on the first visible row, creating a huge blank gap between messages.
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 0.0),
+                Layout::top_down(Align::Max),
+                |ui| {
                 ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
                     let body_rect = render_message_body(
                         ui,
@@ -553,9 +559,13 @@ pub(super) fn render_message_row(
                     ui.add_space(3.0);
                     render_reaction_pills(ui, msg, my_mid, emoji_cache, palette, on_cmd);
                 }
-            });
+                },
+            );
         } else {
-            ui.vertical(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
                 if show_sender {
                     let sender_label = msg
                         .sender_name
@@ -622,7 +632,8 @@ pub(super) fn render_message_row(
                     ui.add_space(3.0);
                     render_reaction_pills(ui, msg, my_mid, emoji_cache, palette, on_cmd);
                 }
-            });
+                },
+            );
         }
     });
 
@@ -2842,6 +2853,103 @@ mod tests {
                 "text {text:?}: text x={} should stay near bubble left edge {}",
                 text_pos.x,
                 bubble_rect.min.x
+            );
+        }
+    }
+
+
+    #[test]
+    fn message_rows_stay_content_sized_in_scroll_area() {
+        for is_outgoing in [false, true] {
+            let ctx = egui::Context::default();
+            let palette = LinePalette::for_theme(true);
+            let sticker_paths = HashMap::new();
+            let editor_id = Id::new("test_scroll_rows_editor");
+            let mk = |id: &str, content: MessageContent| ChatMessage {
+                id: id.to_string(),
+                chat_mid: "chat_1".to_string(),
+                sender_mid: if is_outgoing { "me" } else { "peer" }.to_string(),
+                sender_name: Some("Tester".to_string()),
+                is_outgoing,
+                content,
+                created_at: 1_700_000_000_000,
+                is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
+            };
+            let messages = vec![
+                mk(
+                    "file_1",
+                    MessageContent::File {
+                        message_id: "file_1".to_string(),
+                        file_name: "Screenshot 2026-12-08 11.29.51.png".to_string(),
+                        file_size: 218_000,
+                        local_path: Some(PathBuf::from("/tmp/a.png")),
+                    },
+                ),
+                mk("text_1", MessageContent::Text("เก่งงง".to_string())),
+            ];
+            let all_messages = messages.clone();
+            let mut view_state = ChatViewState::default();
+            let mut emoji_cache = ColorEmojiCache::default();
+            let mut preview_image = ImagePreviewState::default();
+            let mut row_rects = Vec::new();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(472.0, 700.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw_input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                row_rects.clear();
+                                let mut on_cmd = |_cmd: UiCommand| {};
+                                let mut on_toast = |_msg: String, _kind: ToastKind| {};
+                                for msg in &messages {
+                                    let rect = render_message_row(
+                                        ui,
+                                        msg,
+                                        ChatType::User,
+                                        &all_messages,
+                                        &[],
+                                        Some("me"),
+                                        editor_id,
+                                        &mut view_state,
+                                        ChatDensity::Comfortable,
+                                        false,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        300.0,
+                                        &sticker_paths,
+                                        &palette,
+                                        &mut emoji_cache,
+                                        &mut preview_image,
+                                        &mut on_cmd,
+                                        &mut on_toast,
+                                    );
+                                    row_rects.push(rect);
+                                    ui.add_space(8.0);
+                                }
+                            });
+                    });
+                });
+            }
+            assert_eq!(row_rects.len(), 2);
+            for (idx, rect) in row_rects.iter().enumerate() {
+                assert!(
+                    rect.height() < 140.0,
+                    "is_outgoing={is_outgoing} row {idx} unexpectedly tall: {rect:?}"
+                );
+            }
+            let gap = row_rects[1].min.y - row_rects[0].max.y;
+            assert!(
+                gap < 40.0,
+                "is_outgoing={is_outgoing} rows have huge gap between them: {row_rects:?}"
             );
         }
     }
