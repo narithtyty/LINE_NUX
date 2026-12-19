@@ -1336,6 +1336,11 @@ pub(super) fn render_message_body(
             .id_salt(("msg_body_ctx", &msg.id))
             .sense(Sense::click()),
         |ui| {
+            // The parent row lays bubbles out horizontally (left/right aligned), so the
+            // bubble's own content must explicitly stack top-down. Otherwise a reply quote
+            // chip and the message text render side-by-side and the text gets squeezed
+            // into a one-character-wide column.
+            ui.vertical(|ui| {
             // For non-Text messages with a reply target, render quote chip neatly above the media/card.
             if !matches!(msg.content, MessageContent::Text(_)) {
                 if let Some(ref_id) = msg.reply_to_message_id.as_deref() {
@@ -2125,6 +2130,7 @@ pub(super) fn render_message_body(
                 });
         }
     }
+            });
         },
     );
     let body_resp = body_scope.response;
@@ -2413,5 +2419,121 @@ mod tests {
         let (out_react_2, in_react_2) = run_frame(Some(in_unhovered.center()), &mut view_state);
         assert_eq!(out_unhovered, out_react_2);
         assert_eq!(in_unhovered, in_react_2);
+    }
+
+    #[test]
+    fn reply_quote_and_body_stack_vertically() {
+        for is_outgoing in [false, true] {
+            let ctx = egui::Context::default();
+            let palette = LinePalette::for_theme(false);
+            let sticker_paths = HashMap::new();
+            let editor_id = Id::new("test_reply_editor");
+
+            let original = ChatMessage {
+                id: "orig_1".to_string(),
+                chat_mid: "chat_1".to_string(),
+                sender_mid: "peer".to_string(),
+                sender_name: Some("Andaman Maurel".to_string()),
+                is_outgoing: false,
+                content: MessageContent::Text(
+                    "ในส่วนของรายการนี้(P12164856083) สำเร็จครับ ผมส่งเรื่องปรับปรุงรายการแบบไม่ส่ง Call back เรียบร้อยครับ"
+                        .to_string(),
+                ),
+                created_at: 1_700_000_000_000,
+                is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: Vec::new(),
+            };
+            let reply = ChatMessage {
+                id: "reply_1".to_string(),
+                chat_mid: "chat_1".to_string(),
+                sender_mid: if is_outgoing {
+                    "me".to_string()
+                } else {
+                    "peer".to_string()
+                },
+                sender_name: Some("FERN".to_string()),
+                is_outgoing,
+                content: MessageContent::Text("ขอบคุณภาพครับ".to_string()),
+                created_at: 1_700_000_060_000,
+                is_e2ee: false,
+                reply_to_message_id: Some("orig_1".to_string()),
+                is_unsent: false,
+                reactions: Vec::new(),
+            };
+            let all_messages = vec![original.clone(), reply.clone()];
+
+            let mut view_state = ChatViewState::default();
+            let mut emoji_cache = ColorEmojiCache::default();
+            let mut preview_image = ImagePreviewState::default();
+
+            let mut texts: Vec<(String, Pos2)> = Vec::new();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                    ..Default::default()
+                };
+                let output = ctx.run(raw_input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut on_cmd = |_cmd: UiCommand| {};
+                        let mut on_toast = |_msg: String, _kind: ToastKind| {};
+                        let _ = render_message_row(
+                            ui,
+                            &reply,
+                            ChatType::User,
+                            &all_messages,
+                            &[],
+                            Some("me"),
+                            editor_id,
+                            &mut view_state,
+                            ChatDensity::Comfortable,
+                            false,
+                            true,
+                            true,
+                            false,
+                            false,
+                            420.0,
+                            &sticker_paths,
+                            &palette,
+                            &mut emoji_cache,
+                            &mut preview_image,
+                            &mut on_cmd,
+                            &mut on_toast,
+                        );
+                    });
+                });
+                texts.clear();
+                for clipped in &output.shapes {
+                    if let egui::epaint::Shape::Text(text_shape) = &clipped.shape {
+                        texts.push((text_shape.galley.text().to_string(), text_shape.pos));
+                    }
+                }
+            }
+
+            let (_, quote_pos) = texts
+                .iter()
+                .find(|(text, _)| text.starts_with("ในส่วนของรายการนี้"))
+                .expect("reply quote preview should be rendered");
+            let (_, body_pos) = texts
+                .iter()
+                .find(|(text, _)| text.contains("ขอบคุณภาพ"))
+                .expect("reply body text should be rendered");
+
+            // The quote chip must sit above the message text, not beside it.
+            assert!(
+                quote_pos.y < body_pos.y,
+                "is_outgoing={is_outgoing}: quote preview y={} should be above body y={}",
+                quote_pos.y,
+                body_pos.y
+            );
+            // The body text must start at the left edge of the bubble, not be squeezed
+            // into a one-character-wide column to the right of the quote chip.
+            assert!(
+                body_pos.x < 250.0,
+                "is_outgoing={is_outgoing}: body text x={} should stay near the bubble's left edge",
+                body_pos.x
+            );
+        }
     }
 }

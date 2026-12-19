@@ -188,6 +188,9 @@ fn layout_section(
             let shaped_result = {
                 let (font_impl, _) = font.font_impl_and_glyph_info(chr);
                 font_impl.and_then(|font_impl| {
+                    // Only shape with fonts that actually cover Thai; otherwise fall
+                    // through to the regular path (replacement glyphs / other fallbacks).
+                    font_impl.glyph_info_for_char(chr)?;
                     let shaped = font_impl.shape_thai(run)?;
                     if shaped_run_covers(run, &shaped) {
                         Some((font_impl, shaped))
@@ -314,10 +317,9 @@ fn layout_section(
                         // Rare cluster that cannot be mapped one-to-one (e.g. a ligature):
                         // fall back to the font's unshaped glyphs for this cluster.
                         for (k, glyph_chr) in cluster_chars.iter().enumerate() {
-                            let Some(glyph_info) = font_impl.glyph_info_for_char(*glyph_chr)
-                            else {
-                                continue;
-                            };
+                            let glyph_info = font_impl
+                                .glyph_info_for_char(*glyph_chr)
+                                .unwrap_or_default();
                             let mut advance_width = glyph_info.advance_width;
                             if k + 1 == cluster_chars.len() && !is_last_cluster {
                                 advance_width += extra_letter_spacing;
