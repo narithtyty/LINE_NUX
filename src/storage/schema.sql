@@ -91,3 +91,57 @@ CREATE TABLE IF NOT EXISTS message_reactions (
     PRIMARY KEY (message_id, reactor_mid),
     FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS chat_drafts (
+    account TEXT NOT NULL,
+    chat_mid TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (account, chat_mid)
+);
+
+CREATE TABLE IF NOT EXISTS text_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL,
+    chat_mid TEXT NOT NULL,
+    body TEXT NOT NULL,
+    reply_id TEXT,
+    sending INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS saved_messages (
+    account TEXT NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    PRIMARY KEY(account, message_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS clear_unsent_bookmarks AFTER UPDATE OF is_unsent ON messages
+WHEN new.is_unsent = 1
+BEGIN
+    DELETE FROM saved_messages WHERE message_id = new.id;
+END;
+
+CREATE TABLE IF NOT EXISTS automation_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('scheduled','offline','reminder')),
+    chat_mid TEXT NOT NULL,
+    body TEXT NOT NULL,
+    reference_id TEXT,
+    due INTEGER NOT NULL,
+    fired INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_automation_due ON automation_jobs(account, fired, due, id);
+CREATE INDEX IF NOT EXISTS idx_reminder_message ON automation_jobs(reference_id) WHERE kind='reminder';
+
+CREATE TRIGGER IF NOT EXISTS clear_unsent_reminders AFTER UPDATE OF is_unsent ON messages
+WHEN new.is_unsent=1
+BEGIN
+    DELETE FROM automation_jobs WHERE kind='reminder' AND reference_id=new.id;
+END;
+
+CREATE TABLE IF NOT EXISTS reply_cooldowns (
+    account TEXT NOT NULL,
+    chat_mid TEXT NOT NULL,
+    last_reply INTEGER NOT NULL,
+    PRIMARY KEY(account,chat_mid)
+);

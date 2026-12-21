@@ -1,6 +1,6 @@
 [package]
 name = "line-nux"
-version = "0.1.1"
+version = "0.6.1"
 edition = "2021"
 
 [dependencies]
@@ -11,6 +11,9 @@ image = { version = "0.25", features = ["png", "jpeg", "webp"] }
 qrcode = "0.14"
 rfd = "0.15"
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+ksni = { version = "0.3.9", default-features = false, features = ["async-io"] }
+futures-util = "0.3"
+x11rb = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "fs"] }
 line-rs = { git = "https://github.com/softnetics/line-rs", rev = "884203cb747193d83b476460a7a3a5e611f197bb" }
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -26,9 +29,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 async-trait = "0.1"
 swash = "0.2"
 unicode-segmentation = "1"
+tempfile = "3"
+ring = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland"] }
 
 [dev-dependencies]
-tempfile = "3"
+zbus = { version = "5", default-features = false, features = ["async-io"] }

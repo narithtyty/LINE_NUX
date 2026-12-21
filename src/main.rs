@@ -147,11 +147,18 @@ fn main() -> Result<()> {
             )
             .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
 
+            let desktop = line_nux::desktop::Desktop::start(
+                cc,
+                &rt_handle,
+                is_mock,
+                bridge_handle.desktop_notifier.clone(),
+            );
             Ok(Box::new(ui::LineNuxApp::new(
                 bridge_handle,
                 is_mock,
                 thai_font,
                 app_paths,
+                desktop,
             )))
         }),
     )

@@ -1,0 +1,389 @@
+- generic [ref=e5]:
+  - banner:
+    - generic [ref=e6]:
+      - generic:
+        - generic:
+          - button [disabled] [aria-hidden]
+      - link "Facebook" [ref=e7] [cursor=pointer]:
+        - /url: /
+    - generic [ref=e16]:
+      - generic [ref=e17]:
+        - generic:
+          - generic:
+            - generic:
+              - button [aria-hidden]
+      - combobox "ค้นหาบน Facebook" [ref=e20]
+    - navigation "Facebook" [ref=e24]:
+      - list [ref=e25]:
+        - listitem [ref=e26]:
+          - link "หน้าหลัก" [ref=e30] [cursor=pointer]:
+            - /url: /
+        - listitem [ref=e34]:
+          - link "Reels" [ref=e37] [cursor=pointer]:
+            - /url: /reel/?s=tab
+        - listitem [ref=e42]:
+          - link "Marketplace" [ref=e45] [cursor=pointer]:
+            - /url: /marketplace/?ref=app_tab
+        - listitem [ref=e49]:
+          - link "กลุ่ม" [ref=e52] [cursor=pointer]:
+            - /url: /groups/
+        - listitem [ref=e56]:
+          - link "การเล่นเกม" [ref=e59] [cursor=pointer]:
+            - /url: /gaming/play/?store_visit_source=gaming_tab
+    - navigation "การควบคุมและการตั้งค่าบัญชี" [ref=e65]:
+      - button "เมนู Facebook" [ref=e70] [cursor=pointer]
+      - button "Messenger" [ref=e77] [cursor=pointer]
+      - button "การแจ้งเตือน" [ref=e84] [cursor=pointer]
+      - button "บัญชี โปรไฟล์ของคุณ" [ref=e89] [cursor=pointer]:
+        - img "โปรไฟล์ของคุณ" [ref=e91]
+  - generic [ref=e106]:
+    - navigation "ทางลัด" [ref=e107]:
+      - generic [ref=e110]:
+        - heading "เมนู Facebook" [level=2] [ref=e111]
+        - generic [ref=e113]:
+          - generic [ref=e114]:
+            - generic [ref=e115]:
+              - list [ref=e116]:
+                - listitem [ref=e117]:
+                  - link "บรรณพต นุ่มนาค" [ref=e121] [cursor=pointer]:
+                    - /url: https://www.facebook.com/pk.softtech
+                - listitem [ref=e136]:
+                  - link "Meta AI" [ref=e140] [cursor=pointer]:
+                    - /url: https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.meta.ai%2F%3Futm_source%3Dfacebook_bookmarks%26fbclid%3DIwZXh0bgNhZW0CMTAAcGRvZgVicmlkETEySWZWYjQ4RzNwRXNDZ2tvc3J0YwZhcHBfaWQQMjIyMDM5MTc4ODIwMDg5MgABH7gHtB2RhK7Tb8nXkqR9VO_L18xP7tCUk2RqNcbNr0GmHGgbPfOSq_hNQ9kT_aem_woSUATj96r1_EVo1exOdgQ&h=AUBZAYNV9ghZQfNqwiH_KWnqECru0oBW6DPXp1_5te2yFgOg8JPe8iddtirIE51W3MfjJImQr0PB_SkRzA9Dbnlf5EXSGTdRjQTvwXk9N0YvLsx5sJNECcf2QmFvdOfro-U5neMg9nqyZA
+                - listitem [ref=e152]:
+                  - link "เพื่อน" [ref=e156] [cursor=pointer]:
+                    - /url: https://www.facebook.com/friends/
+                - listitem [ref=e168]:
+                  - link "ความทรงจำ" [ref=e172] [cursor=pointer]:
+                    - /url: https://www.facebook.com/onthisday/?source=bookmark
+                - listitem [ref=e184]:
+                  - link "ที่บันทึกไว้" [ref=e188] [cursor=pointer]:
+                    - /url: https://www.facebook.com/saved/?cref=28
+                - listitem [ref=e200]:
+                  - link "กลุ่ม" [ref=e204] [cursor=pointer]:
+                    - /url: https://www.facebook.com/groups/?ref=bookmarks
+                - listitem [ref=e216]:
+                  - link "Reels" [ref=e220] [cursor=pointer]:
+                    - /url: https://www.facebook.com/reel/?s=tab
+                - listitem [ref=e232]:
+                  - link "Marketplace" [ref=e236] [cursor=pointer]:
+                    - /url: https://www.facebook.com/marketplace/?ref=bookmark
+              - button "ดูสินค้าที่น่าสำรวจเพิ่มเติม" [ref=e251] [cursor=pointer]:
+                - generic [ref=e252]: ดูเพิ่มเติม
+              - separator [ref=e264]
+            - generic [ref=e265]:
+              - heading "ทางลัดของคุณ" [level=3] [ref=e275]
+              - list [ref=e278]:
+                - listitem [ref=e279]:
+                  - link "PK Softtech.Control System" [ref=e283] [cursor=pointer]:
+                    - /url: https://www.facebook.com/100066280863131/
+                - listitem [ref=e298]:
+                  - link "Micro PLC DIY" [ref=e302] [cursor=pointer]:
+                    - /url: https://www.facebook.com/Pksofttech.Limited.Partnership/
+                - listitem [ref=e317]:
+                  - link "ตลาดนัดโปรเจคArduino&นวัตกรรมและสิ่งประดิษฐ์" [ref=e321] [cursor=pointer]:
+                    - /url: https://www.facebook.com/groups/730214647106112/
+                - listitem [ref=e336]:
+                  - link "ThaiPLC.com.g" [ref=e340] [cursor=pointer]:
+                    - /url: https://www.facebook.com/groups/263859073628467/
+                - listitem [ref=e355]:
+                  - link "ESP32 Thailand" [ref=e359] [cursor=pointer]:
+                    - /url: https://www.facebook.com/groups/985081038244155/
+              - button "ดูทางลัดเพิ่มเติม" [ref=e377] [cursor=pointer]:
+                - generic [ref=e378]: ดูเพิ่มเติม
+          - contentinfo "Facebook" [ref=e391]:
+            - list [ref=e393]:
+              - listitem [ref=e394]:
+                - link "ความเป็นส่วนตัว" [ref=e395] [cursor=pointer]:
+                  - /url: /privacy/policy/?entry_point=comet_dropdown
+                - generic [ref=e396]: ·
+              - listitem [ref=e398]:
+                - link "ข้อกำหนด" [ref=e399] [cursor=pointer]:
+                  - /url: /policies?ref=pf
+                - generic [ref=e400]: ·
+              - listitem [ref=e402]:
+                - link "ลงโฆษณา" [ref=e403] [cursor=pointer]:
+                  - /url: /business/
+                - generic [ref=e404]: ·
+              - listitem [ref=e406]:
+                - link "ตัวเลือกโฆษณา" [ref=e407] [cursor=pointer]:
+                  - /url: /help/568137493302217
+                - generic [ref=e413]: ·
+              - listitem [ref=e415]:
+                - link "คุกกี้" [ref=e416] [cursor=pointer]:
+                  - /url: /policies/cookies/
+                - generic [ref=e417]: ·
+              - listitem [ref=e419]:
+                - button "ลิงก์ส่วนท้ายเพิ่มเติม" [ref=e420] [cursor=pointer]: เพิ่มเติม
+    - heading "หน้าหลัก" [level=1] [ref=e421]
+    - main [ref=e422]:
+      - generic [ref=e425]:
+        - link:
+          - /url: /?should_open_composer=false
+        - generic [ref=e427]:
+          - region "สร้างโพสต์" [ref=e431]:
+            - generic [ref=e432]:
+              - heading "สร้างโพสต์" [level=3] [ref=e433]
+              - link "ไทม์ไลน์ของ บรรณพต นุ่มนาค" [ref=e434] [cursor=pointer]:
+                - /url: https://www.facebook.com/pk.softtech
+              - button "คุณคิดอะไรอยู่ บรรณพต" [ref=e441] [cursor=pointer]
+              - generic [ref=e444]:
+                - button "วิดีโอถ่ายทอดสด" [ref=e446] [cursor=pointer]
+                - button "รูปภาพ/วิดีโอ" [ref=e451] [cursor=pointer]
+                - button "ความรู้สึก/กิจกรรม" [ref=e456] [cursor=pointer]
+          - region "สตอรี่" [ref=e465]:
+            - heading "สตอรี่" [level=3] [ref=e466]
+            - generic [ref=e467]:
+              - generic [aria-hidden]:
+                - button [disabled]
+              - grid "ถาดสตอรี่" [ref=e469]:
+                - row [ref=e470]:
+                  - generic [ref=e472]:
+                    - gridcell [ref=e473]:
+                      - link "สร้างสตอรี่" [ref=e475] [cursor=pointer]:
+                        - /url: /stories/create/
+                    - gridcell [ref=e489]:
+                      - link "สตอรี่ของ Woraphon" [ref=e493] [cursor=pointer]:
+                        - /url: /stories/125203976302003/UzpfSVNDOjEwMzQ4MjU3MzYzMzQ4NzI=/?bucket_count=9&source=story_tray
+                        - generic [ref=e498]:
+                          - generic [ref=e499]:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - img "Woraphon"
+                          - generic [ref=e502]: Woraphon
+                    - gridcell [ref=e504]:
+                      - link "สตอรี่ของ ปฐมชัย บัวดี" [ref=e508] [cursor=pointer]:
+                        - /url: /stories/250737365892322/UzpfSVNDOjE4NDA2ODg3OTA1MjMyMzk=/?bucket_count=9&source=story_tray
+                        - generic [ref=e513]:
+                          - generic [ref=e514]:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - img "ปฐมชัย บัวดี"
+                                  - generic: กำลังใช้งาน
+                          - generic [ref=e517]: ปฐมชัย บัวดี
+                    - gridcell [ref=e519]:
+                      - link "สตอรี่ของ กล้วย' ธิติพัทธ์ฯ." [ref=e523] [cursor=pointer]:
+                        - /url: /stories/1467622729982136/UzpfSVNDOjEyMjQ3NzU4ODMzOTYzOTE=/?bucket_count=9&source=story_tray
+                        - generic [ref=e525]:
+                          - group "Video player" [ref=e534]
+                          - generic [ref=e538]:
+                            - generic [ref=e539]:
+                              - generic:
+                                - generic:
+                                  - generic:
+                                    - img "กล้วย' ธิติพัทธ์ฯ."
+                            - generic [ref=e542]: กล้วย' ธิติพัทธ์ฯ.
+                    - gridcell [ref=e544]:
+                      - link "สตอรี่ของ มาลัย ชูแก้ว" [ref=e548] [cursor=pointer]:
+                        - /url: /stories/2142453126077529/UzpfSVNDOjEyNjIxNjU1NDY0MjkyMjc=/?bucket_count=9&source=story_tray
+                        - generic [ref=e553]:
+                          - generic [ref=e554]:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - img "มาลัย ชูแก้ว"
+                          - generic [ref=e557]: มาลัย ชูแก้ว
+                    - gridcell [ref=e559]:
+                      - link "สตอรี่ของ DUST" [ref=e563] [cursor=pointer]:
+                        - /url: /stories/173327307485721/UzpfSVNDOjE2OTMxMzY3NDg4ODM0MDQ=/?bucket_count=9&source=story_tray
+                        - generic [ref=e568]:
+                          - generic [ref=e569]:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - img "DUST"
+                          - generic [ref=e572]: DUST
+                    - gridcell [ref=e574]:
+                      - link "สตอรี่ของ Mananyada Sirapanyasith" [ref=e578] [cursor=pointer]:
+                        - /url: /stories/1285474282653201/UzpfSVNDOjEwMDAzNTcxOTIzNTgwOEBAQE5BVElWRV9URU1QTEFURVNfR0VORVJBVEVEX1NUT1JZQEBAMTI4NTQ3NDI4MjY1MzIwMUBAQEBAQGNvbnZlcnNhdGlvbl9zdGFydGVyX2JpcnRoZGF5X2NhcmRAQEBAQEA=/?bucket_count=9&source=story_tray
+                        - generic [ref=e583]:
+                          - generic [ref=e584]: วันเกิด
+                          - generic [ref=e589]: Mananyada Sirapanyasith
+                    - gridcell [ref=e591]:
+                      - link "สตอรี่ของ Panotparn Ploy Poonput" [ref=e595] [cursor=pointer]:
+                        - /url: /stories/1998535643520228/UzpfSVNDOjExNjA4NzY0ODM1MjE2NDc=/?bucket_count=9&source=story_tray
+                        - generic [ref=e600]:
+                          - generic [ref=e601]:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - img "Panotparn Ploy Poonput"
+                          - generic [ref=e604]: Panotparn Ploy Poonput
+                    - gridcell [ref=e606]:
+                      - link "สตอรี่ของ ปกาสิต ฟักบัว" [ref=e610] [cursor=pointer]:
+                        - /url: /stories/1682809258457645/UzpfSVNDOjI5MTEzMjQyMjY4Mzc0OTAw/?bucket_count=9&source=story_tray
+                        - generic [ref=e615]:
+                          - generic [ref=e616]:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - img "ปกาสิต ฟักบัว"
+                          - generic [ref=e619]: ปกาสิต ฟักบัว
+                    - gridcell [ref=e621]:
+                      - link "สตอรี่ของ Aun Sun Day" [ref=e625] [cursor=pointer]:
+                        - /url: /stories/1863834580295360/UzpfSVNDOjE0NTgxMzQzMTMwNzI2ODk=/?bucket_count=9&source=story_tray
+                        - generic [ref=e630]:
+                          - generic [ref=e631]:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - img "Aun Sun Day"
+                          - generic [ref=e634]: Aun Sun Day
+                    - gridcell [ref=e636]:
+                      - link "สตอรี่ของ Tonga Saijan" [ref=e640] [cursor=pointer]:
+                        - /url: /stories/1640689865999251/UzpfSVNDOjE2OTI0ODIzMTkwNzcxNTg=/?bucket_count=9&source=story_tray
+                        - generic [ref=e645]:
+                          - generic [ref=e646]:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - img "Tonga Saijan"
+                          - generic [ref=e649]: Tonga Saijan
+                    - gridcell [aria-hidden] [ref=e651]:
+                      - status [ref=e653]
+              - button "รายการถัดไป" [ref=e663] [cursor=pointer]
+          - feed [ref=e667]:
+            - heading "โพสต์บนฟีด" [level=3] [ref=e668]
+            - generic [ref=e669]:
+              - article [ref=e678]:
+                - generic [ref=e686]:
+                  - generic [ref=e688]:
+                    - link "Kajon Jon, ดูสตอรี่" [ref=e692] [cursor=pointer]:
+                      - /url: /stories/10205202823266422/UzpfSVNDOjIwMDE0OTM5OTQxNTUwNjk=/?view_single=false&__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=%3C%3C%2CP-R
+                      - generic [ref=e693]:
+                        - img "Kajon Jon, ดูสตอรี่" [ref=e694]
+                        - generic [ref=e700]:
+                          - generic [ref=e701]: ตัวบ่งชี้สถานะออนไลน์
+                          - generic [ref=e704]: กำลังใช้งาน
+                    - generic [ref=e706]:
+                      - heading [level=4] [ref=e710]:
+                        - link "Kajon Jon" [ref=e716] [cursor=pointer]:
+                          - /url: https://www.facebook.com/kajon.jon.7?__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=-UC%2CP-R
+                      - generic [ref=e720]:
+                        - generic [ref=e721]: รายการโปรด
+                        - generic [ref=e723]: ·
+                        - generic [ref=e728]:
+                          - generic [aria-hidden] [ref=e729]: 47 นาที, 47 นาทีที่แล้ว
+                          - generic [aria-hidden] [ref=e730]: วันอังคารที่ 15 ธันวาคม 2026 เวลา 18:52 น.
+                          - link "47 นาที, 47 นาทีที่แล้ว" [ref=e731] [cursor=pointer]:
+                            - /url: https://www.facebook.com/reel/2007499493557270/?__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=%2CO%2CP-R
+                            - text: 47 นาที
+                        - generic [ref=e732]: ·
+                        - img "แชร์กับ สาธารณะ" [ref=e738]
+                    - button "การดำเนินการสำหรับโพสต์นี้โดย Kajon Jon" [ref=e746] [cursor=pointer]
+                  - generic [ref=e750]:
+                    - generic [ref=e751]: แจ้งข่าวลูกค้าครับ .. อัฟเวอร์ชั่น ประจำปี 2569 ครับ
+                    - group "Video player" [ref=e780] [cursor=pointer]:
+                      - generic [ref=e781]:
+                        - button "เล่นวิดีโอ" [ref=e784]
+                        - generic [ref=e787]:
+                          - generic:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - button "เล่น"
+                            - generic: 0:00 / 0:32
+                          - generic:
+                            - generic:
+                              - slider "Change Position"
+                          - generic:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - generic:
+                                    - button "การตั้งค่า"
+                          - generic:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - button "เข้าสู่โหมดเต็มหน้าจอ"
+                          - generic:
+                            - generic:
+                              - generic:
+                                - generic:
+                                  - slider "เปลี่ยนระดับเสียง"
+                              - generic:
+                                - generic:
+                                  - generic:
+                                    - button "เปิดการแจ้งเตือน"
+                  - generic [ref=e790]:
+                    - generic [ref=e794]:
+                      - generic [ref=e795]:
+                        - button "แสดงความรู้สึก \"ถูกใจ\" ต่อโพสต์ของ Kajon Jon" [ref=e796] [cursor=pointer]:
+                          - generic [ref=e797]: "11"
+                        - button "แสดงความรู้สึกต่อโพสต์ของ Kajon Jon" [ref=e803] [cursor=pointer]
+                      - button "แสดงความคิดเห็นต่อโพสต์ของ Kajon Jon, 7 ความคิดเห็น" [ref=e807] [cursor=pointer]:
+                        - generic [ref=e808]: "7"
+                      - button "แชร์โพสต์ของ Kajon Jon" [ref=e814] [cursor=pointer]
+                      - toolbar "ดูว่าใครบ้างที่ได้แสดงความรู้สึกต่อเรื่องราวนี้" [ref=e819]:
+                        - 'button "ถูกใจ: 11 คน" [ref=e824] [cursor=pointer]'
+                    - generic [ref=e825]:
+                      - button "ดูความคิดเห็นเพิ่มเติม" [ref=e829] [cursor=pointer]
+                      - generic [ref=e833]:
+                        - article "ความคิดเห็นจาก พระกฤษฎา สติสมฺปนฺโน เมื่อ 18 นาทีที่แล้ว" [ref=e835]:
+                          - link [aria-hidden] [ref=e839] [cursor=pointer]:
+                            - /url: https://www.facebook.com/kritsada2529?comment_id=Y29tbWVudDoxMDIxNzU4MDkyMDAzMTEwNV8xMTc1OTk1Mjk1NDMwMTY2&__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=R-R
+                          - generic [ref=e845]:
+                            - generic [ref=e846]:
+                              - generic [ref=e849]:
+                                - generic [ref=e850]:
+                                  - link "พระกฤษฎา สติสมฺปนฺโน" [ref=e854] [cursor=pointer]:
+                                    - /url: https://www.facebook.com/kritsada2529?comment_id=Y29tbWVudDoxMDIxNzU4MDkyMDAzMTEwNV8xMTc1OTk1Mjk1NDMwMTY2&__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=R-R
+                                  - generic [ref=e858]:
+                                    - generic [ref=e859]: ·
+                                    - generic [ref=e863]:
+                                      - generic [aria-hidden] [ref=e864]: วันอังคารที่ 15 ธันวาคม 2026 เวลา 19:21 น.
+                                      - link "18 นาที" [ref=e866] [cursor=pointer]:
+                                        - /url: https://www.facebook.com/reel/2007499493557270/?comment_id=1175995295430166&__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=R-R
+                                  - generic [ref=e869]:
+                                    - generic [ref=e870]: ·
+                                    - generic [ref=e873]: โดยผู้เขียน
+                                - generic [ref=e879]: อัพเกรดยังไงครับ
+                              - button "ซ่อน หรือ รายงานผู้ดูแลระบบนี้" [ref=e887] [cursor=pointer]
+                            - generic [ref=e891]:
+                              - generic [ref=e895]:
+                                - button "ถูกใจ" [ref=e897] [cursor=pointer]:
+                                  - img "ถูกใจ" [ref=e899]
+                                - button "แสดงความรู้สึก" [ref=e901] [cursor=pointer]
+                              - button "โหวตลดอันดับความคิดเห็น" [ref=e905] [cursor=pointer]
+                              - button "ตอบกลับ" [ref=e910] [cursor=pointer]
+                              - button "1 คนแสดงความรู้สึก ดูว่าใครแสดงความรู้สึกต่อความคิดเห็น" [ref=e915] [cursor=pointer]
+                        - article "ข้อความตอบกลับจาก Kajon Jon ต่อความคิดเห็นของ พระกฤษฎา สติสมฺปนฺโน เมื่อ 15 นาทีที่แล้ว" [ref=e921]:
+                          - link [aria-hidden] [ref=e925] [cursor=pointer]:
+                            - /url: https://www.facebook.com/kajon.jon.7?comment_id=Y29tbWVudDoxMDIxNzU4MDkyMDAzMTEwNV8xNzU2MzEyMjk5NTQ1MzY5&__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=R-R
+                            - generic [ref=e932]:
+                              - generic [ref=e933]: ตัวบ่งชี้สถานะออนไลน์
+                              - generic [ref=e936]: กำลังใช้งาน
+                          - generic [ref=e937]:
+                            - generic [ref=e938]:
+                              - generic [ref=e941]:
+                                - generic [ref=e942]:
+                                  - link "Kajon Jon" [ref=e946] [cursor=pointer]:
+                                    - /url: https://www.facebook.com/kajon.jon.7?comment_id=Y29tbWVudDoxMDIxNzU4MDkyMDAzMTEwNV8xNzU2MzEyMjk5NTQ1MzY5&__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=R-R
+                                  - generic [ref=e950]:
+                                    - generic [ref=e951]: ·
+                                    - generic [ref=e955]:
+                                      - generic [aria-hidden] [ref=e956]: วันอังคารที่ 15 ธันวาคม 2026 เวลา 19:23 น.
+                                      - link "15 นาที" [ref=e958] [cursor=pointer]:
+                                        - /url: https://www.facebook.com/reel/2007499493557270/?comment_id=1175995295430166&reply_comment_id=1756312299545369&__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=R-R
+                                - generic [ref=e963]:
+                                  - link "พระกฤษฎา สติสมฺปนฺโน" [ref=e964] [cursor=pointer]:
+                                    - /url: https://www.facebook.com/kritsada2529?__cft__[0]=AZgiJcogCCvGj2udV6lGTm7SO0H0iCI_nFEP6g6V3WDMmllhhbcr8rHUGMy6xq-3guQhOr_UvIJ48l0N4EfMp7S7cy5B6nXAf4XT8beyTkYCcfNSpTsClFMBH-NbQDcSzqFD8PP5ih90F9_wjjI5o87_-fYa0kN-NEdOkD5VUIx5Z2tMk7uspq7hAld2eKLYqW8&__tn__=R-R
+                                  - text: download ทับ , pc load แล้วเปิดตัวใหม่ครับ
+                              - button "ซ่อน หรือ รายงานผู้ดูแลระบบนี้" [ref=e971] [cursor=pointer]
+                            - generic [ref=e975]:
+                              - generic [ref=e979]:
+                                - button "ถูกใจ" [ref=e981] [cursor=pointer]:
+                                  - img "ถูกใจ" [ref=e983]
+                                - button "แสดงความรู้สึก" [ref=e985] [cursor=pointer]
+                              - button "โหวตลดอันดับความคิดเห็น" [ref=e989] [cursor=pointer]
+                              - button "ตอบกลับ" [ref=e994] [cursor=pointer]
+              - generic [ref=e996]:
+                - article [ref=e997]:
+                  - status "กำลังโหลด…" [ref=e998]
+                - article [ref=e1011]:
+                  - status "กำลังโหลด…" [ref=e1012]
+    - complementary [ref=e1025]
+  - button "ข้อความใหม่" [ref=e1032] [cursor=pointer]

@@ -1,3 +1,5 @@
+mod automation;
+mod management;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -5,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::domain::{
     extract_flex_plain_text, format_call_label, ChatMessage, ChatSummary, ChatType, MessageContent,
-    MessageReaction, ReactionKind, ReadReceipt, SearchHit,
+    MessageReaction, PendingText, ReactionKind, ReadReceipt, SearchHit,
 };
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
@@ -669,9 +671,215 @@ impl SqliteStore {
             .map_err(Into::into)
     }
 
-    /// Delete all persisted application data (used on logout).
+    pub fn chat_tools(&self, account: &str) -> Result<crate::domain::ChatTools> {
+        match self.get_meta(&format!("chat_tools_v1:{account}"))? {
+            Some(data) => Ok(serde_json::from_str(&data)?),
+            None => Ok(Default::default()),
+        }
+    }
+
+    pub fn save_chat_tools(&self, account: &str, tools: &crate::domain::ChatTools) -> Result<()> {
+        self.set_meta(
+            &format!("chat_tools_v1:{account}"),
+            &serde_json::to_string(tools)?,
+        )
+    }
+
+    pub fn set_saved_message(&self, account: &str, id: &str, saved: bool) -> Result<()> {
+        if saved {
+            let changed = self.conn.execute(
+                "INSERT INTO saved_messages(account,message_id)
+                 SELECT ?1,id FROM messages WHERE id=?2 AND is_unsent=0
+                 ON CONFLICT(account,message_id) DO UPDATE SET message_id=excluded.message_id",
+                params![account, id],
+            )?;
+            anyhow::ensure!(changed > 0, "ไม่พบข้อความต้นฉบับ");
+        } else {
+            self.conn.execute(
+                "DELETE FROM saved_messages WHERE account=?1 AND message_id=?2",
+                params![account, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn saved_messages(&self, account: &str) -> Result<Vec<SearchHit>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.chat_mid, c.name, m.text_body, m.created_at, m.content_type
+             FROM saved_messages s JOIN messages m ON s.message_id=m.id
+             JOIN chats c ON m.chat_mid=c.chat_mid
+             WHERE s.account=?1 AND m.is_unsent=0 ORDER BY s.rowid DESC",
+        )?;
+        let hits = stmt.query_map([account], |row| {
+            let text: String = row.get(3)?;
+            Ok(SearchHit {
+                message_id: row.get(0)?,
+                chat_mid: row.get(1)?,
+                chat_name: row.get(2)?,
+                snippet: if text.is_empty() {
+                    format!("[{}]", row.get::<_, String>(5)?)
+                } else {
+                    text.chars().take(160).collect()
+                },
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(hits.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_draft(&self, account: &str, mid: &str, text: &str) -> Result<()> {
+        if text.is_empty() {
+            self.conn.execute(
+                "DELETE FROM chat_drafts WHERE account=?1 AND chat_mid=?2",
+                params![account, mid],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO chat_drafts VALUES (?1,?2,?3)",
+                params![account, mid, text],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn drafts(&self, account: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT chat_mid, body FROM chat_drafts WHERE account=?1")?;
+        let rows = stmt.query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn enqueue_text(
+        &mut self,
+        account: &str,
+        mid: &str,
+        text: &str,
+        reply: Option<&str>,
+    ) -> Result<PendingText> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO text_outbox(account,chat_mid,body,reply_id) VALUES (?1,?2,?3,?4)",
+            params![account, mid, text, reply],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "DELETE FROM chat_drafts WHERE account=?1 AND chat_mid=?2",
+            params![account, mid],
+        )?;
+        tx.commit()?;
+        Ok(PendingText {
+            id,
+            chat_mid: mid.into(),
+            text: text.into(),
+            reply_to_message_id: reply.map(str::to_owned),
+            sending: true,
+        })
+    }
+
+    pub fn recover_outbox(&self, account: &str) -> Result<Vec<PendingText>> {
+        // An interrupted RPC has an unknown outcome. Never resend it automatically.
+        self.conn.execute(
+            "UPDATE text_outbox SET sending=0 WHERE account=?1",
+            [account],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id,chat_mid,body,reply_id FROM text_outbox WHERE account=?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([account], |r| {
+            Ok(PendingText {
+                id: r.get(0)?,
+                chat_mid: r.get(1)?,
+                text: r.get(2)?,
+                reply_to_message_id: r.get(3)?,
+                sending: false,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn claim_retry(&self, account: &str, id: i64) -> Result<Option<PendingText>> {
+        Ok(self.conn.query_row("UPDATE text_outbox SET sending=1 WHERE account=?1 AND id=?2 AND sending=0 RETURNING chat_mid,body,reply_id",
+            params![account,id], |r| Ok(PendingText {id, chat_mid:r.get(0)?, text:r.get(1)?, reply_to_message_id:r.get(2)?, sending:true})).optional()?)
+    }
+
+    pub fn release_text(&self, account: &str, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE text_outbox SET sending=0 WHERE account=?1 AND id=?2",
+            params![account, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_text(&self, account: &str, id: i64, confirmed: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM text_outbox WHERE account=?1 AND id=?2 AND (sending=0 OR ?3)",
+            params![account, id, confirmed],
+        )? > 0)
+    }
+
+    pub fn message_context(&self, mid: &str, id: &str) -> Result<Vec<ChatMessage>> {
+        let Some(target) = self
+            .get_message_by_id(id)?
+            .filter(|m| m.chat_mid == mid && !m.is_unsent)
+        else {
+            return Ok(Vec::new());
+        };
+        // Use the ID to disambiguate messages sharing a timestamp.
+        let mut stmt = self.conn.prepare(
+            "WITH nearby AS (
+                SELECT id FROM (SELECT id FROM messages WHERE chat_mid=?1 AND (created_at,id)<(?2,?3)
+                    ORDER BY created_at DESC,id DESC LIMIT 20)
+                UNION ALL
+                SELECT id FROM (SELECT id FROM messages WHERE chat_mid=?1 AND (created_at,id)>=(?2,?3)
+                    ORDER BY created_at,id LIMIT 21)
+            )
+            SELECT id,chat_mid,sender_mid,sender_name,is_outgoing,content_type,text_body,media_local_path,
+                   sticker_package_id,sticker_id,created_at,is_e2ee,extra_json,reply_to_message_id,is_unsent
+            FROM messages WHERE id IN nearby ORDER BY created_at,id")?;
+        let rows = stmt.query_map(params![mid, target.created_at, id], map_message_row)?;
+        let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for msg in &mut messages {
+            msg.reactions = self.list_message_reactions(&msg.id)?;
+        }
+        Ok(messages)
+    }
+
+    /// Only reuse a legacy database when its account evidence is unambiguous.
+    pub(crate) fn bind_legacy_owner(&mut self, mid: &str) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("CREATE TABLE IF NOT EXISTS legacy_owner (id INTEGER PRIMARY KEY CHECK(id=1), mid TEXT NOT NULL)", [])?;
+        let owner: Option<String> = tx
+            .query_row("SELECT mid FROM legacy_owner WHERE id=1", [], |r| r.get(0))
+            .optional()?;
+        if let Some(owner) = owner {
+            return Ok(owner == mid);
+        }
+        let (owners, matched): (i64,bool) = tx.query_row(
+            "SELECT count(*), coalesce(max(account=?1),0) FROM (
+                SELECT account FROM chat_drafts UNION SELECT account FROM text_outbox
+                UNION SELECT account FROM saved_messages UNION SELECT account FROM automation_jobs
+                UNION SELECT account FROM reply_cooldowns UNION SELECT sender_mid FROM messages WHERE is_outgoing=1
+                UNION SELECT substr(key,instr(key,':')+1) FROM app_meta
+                    WHERE key GLOB 'chat_tools_v1:*' OR key GLOB 'automation_v1:*'
+            )", [mid], |row| Ok((row.get(0)?,row.get(1)?)))?;
+        if owners != 1 || !matched {
+            return Ok(false);
+        }
+        tx.execute("INSERT INTO legacy_owner VALUES(1,?1)", [mid])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Clear account content on logout while preserving any legacy owner binding.
     pub fn clear_all(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM automation_jobs", [])?;
+        tx.execute("DELETE FROM reply_cooldowns", [])?;
+        tx.execute("DELETE FROM chat_drafts", [])?;
+        tx.execute("DELETE FROM text_outbox", [])?;
         tx.execute("DELETE FROM message_reactions", [])?;
         tx.execute("DELETE FROM read_receipts", [])?;
         tx.execute("DELETE FROM messages", [])?;
@@ -2254,6 +2462,299 @@ mod tests {
         let single = store.get_chat("c_new")?.context("c_new should exist")?;
         assert!(single.is_muted);
 
+        Ok(())
+    }
+
+    #[test]
+    fn drafts_and_interrupted_text_survive_restart_without_automatic_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("draft.db");
+        let mut s = SqliteStore::open(&db)?;
+        s.save_draft("me", "a", "ร่าง")?;
+        s.save_draft("me", "b", " ข้อความ\n 2 ")?;
+        s.save_draft("other", "b", "private")?;
+        let item = s.enqueue_text("me", "a", "ร่าง", Some("original"))?;
+        drop(s);
+        let mut s = SqliteStore::open(&db)?;
+        assert_eq!(s.drafts("me")?, vec![("b".into(), " ข้อความ\n 2 ".into())]);
+        assert!(s.recover_outbox("other")?.is_empty());
+        let recovered = s.recover_outbox("me")?;
+        assert_eq!(recovered.len(), 1);
+        assert!(!recovered[0].sending);
+        assert!(s.claim_retry("other", item.id)?.is_none());
+        assert_eq!(s.claim_retry("me", item.id)?, Some(item.clone()));
+        assert!(s.claim_retry("me", item.id)?.is_none());
+        assert!(!s.remove_text("me", item.id, false)?);
+        s.release_text("me", item.id)?;
+        assert!(s.remove_text("me", item.id, false)?);
+        s.save_draft("me", "b", "")?;
+        assert!(s.drafts("me")?.is_empty());
+        s.enqueue_text("me", "c", "pending", None)?;
+        s.clear_all()?;
+        assert!(s.drafts("other")?.is_empty());
+        assert!(s.recover_outbox("me")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn search_context_reaches_beyond_latest_page_and_breaks_timestamp_ties() -> Result<()> {
+        let mut s = SqliteStore::open_in_memory()?;
+        let messages: Vec<_> = (0..120)
+            .map(|i| {
+                sample_text_msg(
+                    &format!("m{i:03}"),
+                    "a",
+                    if i == 25 { "ค้นหา" } else { "hello" },
+                    100,
+                )
+            })
+            .collect();
+        s.upsert_messages(&messages)?;
+        let hit = s.search_messages("ค้นหา", 1)?.remove(0);
+        assert!(!s
+            .list_messages_paged("a", None, 50)?
+            .iter()
+            .any(|m| m.id == hit.message_id));
+        let context = s.message_context("a", &hit.message_id)?;
+        assert_eq!(context.len(), 41);
+        assert_eq!(context[20].id, "m025");
+        assert_eq!(context[0].id, "m005");
+        assert!(s.message_context("b", &hit.message_id)?.is_empty());
+        s.mark_message_unsent(&hit.message_id)?;
+        assert!(s.message_context("a", &hit.message_id)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_messages_are_references_and_respect_unsend() -> Result<()> {
+        let mut store = SqliteStore::open_in_memory()?;
+        store.upsert_message(&sample_text_msg("id", "chat", "สวัสดี", 100))?;
+        for _ in 0..2 {
+            store.set_saved_message("me", "id", true)?;
+        }
+        assert_eq!(store.saved_messages("me")?.len(), 1);
+        assert_eq!(store.saved_messages("me")?[0].snippet, "สวัสดี");
+        assert!(store.saved_messages("other")?.is_empty());
+        store.set_saved_message("me", "id", false)?;
+        assert!(store.saved_messages("me")?.is_empty());
+        assert!(store.get_message_by_id("id")?.is_some());
+        store.set_saved_message("me", "id", true)?;
+        store.mark_message_unsent("id")?;
+        assert!(store.saved_messages("me")?.is_empty());
+        assert!(store.set_saved_message("me", "id", true).is_err());
+        store.clear_all()?;
+        Ok(())
+    }
+
+    #[test]
+    fn chat_tools_survive_restart_and_clear_on_logout() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("tools.db");
+        let mut data = crate::domain::ChatTools::default();
+        data.folders
+            .entry("ลูกค้า".into())
+            .or_default()
+            .insert("a".into());
+        data.folders
+            .entry("งาน".into())
+            .or_default()
+            .insert("a".into());
+        data.replies.insert("ตอบ".into(), "รับทราบครับ".into());
+        SqliteStore::open(&path)?.save_chat_tools("me", &data)?;
+        let mut store = SqliteStore::open(&path)?;
+        assert_eq!(store.chat_tools("me")?, data);
+        assert_eq!(store.chat_tools("other")?, Default::default());
+        store.clear_all()?;
+        assert_eq!(store.chat_tools("me")?, Default::default());
+        Ok(())
+    }
+
+    #[test]
+    fn management_filter_combines_sender_date_type_and_keyset() -> Result<()> {
+        use crate::domain::{MessageFilter, PAGE};
+        let mut store = SqliteStore::open_in_memory()?;
+        let messages: Vec<_> = (0..60)
+            .map(|i| sample_text_msg(&format!("id{i:02}"), "a", "ราคา 100%", 10))
+            .collect();
+        store.upsert_messages(&messages)?;
+        store.upsert_message(&sample_text_msg("other", "b", "ราคา", 10))?;
+        store.upsert_message(&sample_text_msg("later", "a", "ราคา", 11))?;
+        store.mark_message_unsent("id00")?;
+        let mut f = MessageFilter {
+            query: "ราคา".into(),
+            room: Some("a".into()),
+            sender: "som".into(),
+            kind: "text".into(),
+            from: Some(10),
+            until: Some(11),
+            ..Default::default()
+        };
+        let first = store.browse_messages(&f)?;
+        assert_eq!(first.len(), PAGE + 1);
+        assert_eq!(first[0].id, "id59");
+        f.before = Some((10, first[PAGE - 1].id.clone()));
+        let next = store.browse_messages(&f)?;
+        assert_eq!(next.len(), 59 - PAGE);
+        assert_eq!(next[0].id, first[PAGE].id);
+        f.before = None;
+        f.sender = "missing".into();
+        assert!(store.browse_messages(&f)?.is_empty());
+        f.sender.clear();
+        f.query = "%".into();
+        f.room = None;
+        f.until = None;
+        assert!(store
+            .browse_messages(&f)?
+            .iter()
+            .all(|m| m.chat_mid == "a" && m.created_at == 10));
+        f.gallery = true;
+        f.kind.clear();
+        f.query.clear();
+        assert!(store.browse_messages(&f)?.is_empty());
+        let mut file = sample_text_msg("bill", "a", "", 10);
+        file.content = MessageContent::File {
+            message_id: "bill".into(),
+            file_name: "ใบเสร็จ.pdf".into(),
+            file_size: 123,
+            local_path: None,
+        };
+        store.upsert_message(&file)?;
+        f.query = "ใบเสร็จ".into();
+        assert_eq!(store.browse_messages(&f)?[0].id, "bill");
+        Ok(())
+    }
+
+    #[test]
+    fn export_escapes_markup_omits_unsent_and_never_overwrites() -> Result<()> {
+        use crate::domain::ExportFormat;
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("db");
+        let store = SqliteStore::open(&db)?;
+        store.upsert_chat(&sample_chat("a", "<ลูกค้า>", 10))?;
+        store.upsert_message(&sample_text_msg("2", "a", "<script>alert(1)</script>", 12))?;
+        store.upsert_message(&sample_text_msg("1", "a", "สวัสดี", 11))?;
+        store.upsert_message(&sample_text_msg("3", "a", "secret", 13))?;
+        store.mark_message_unsent("3")?;
+        store.upsert_message(&sample_text_msg("4", "b", "other-room", 14))?;
+        let reader = SqliteStore::open_read_only(&db)?;
+        for fmt in [ExportFormat::Text, ExportFormat::Json, ExportFormat::Html] {
+            let file = tmp.path().join(fmt.extension());
+            assert_eq!(reader.export_chat("a", fmt, &file)?, 2);
+            let text = std::fs::read_to_string(&file)?;
+            assert!(!text.contains("secret") && !text.contains("other-room"));
+            assert!(text.find("สวัสดี").unwrap() < text.find("alert").unwrap());
+            if fmt == ExportFormat::Html {
+                assert!(!text.contains("<script>") && text.contains("&lt;script&gt;"));
+            }
+            if fmt == ExportFormat::Json {
+                let data: serde_json::Value = serde_json::from_str(&text)?;
+                assert_eq!(data["messages"][0]["text"], "สวัสดี");
+            }
+            assert!(reader.export_chat("a", fmt, &file).is_err());
+            assert_eq!(text, std::fs::read_to_string(file)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automation_restarts_ordered_preserving_drafts_and_uncertain_sends() -> Result<()> {
+        use crate::domain::automation::*;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("automation.db");
+        let mut s = SqliteStore::open(&path)?;
+        s.upsert_chat(&sample_chat("a", "A", 1))?;
+        let schedule = |due| Change::Schedule {
+            chat_mid: "a".into(),
+            body: "later".into(),
+            due,
+        };
+        assert!(s.change_automation("me", schedule(1), 1).is_err());
+        s.change_automation("me", schedule(30), 1)?;
+        s.queue_offline("me", "a", "first", Some("original"), 10)?;
+        s.save_draft("me", "a", "new")?;
+        assert!(s.automation("other")?.jobs.is_empty());
+        assert!(s.take_due("me", 40, false)?.is_none());
+        drop(s);
+        let mut s = SqliteStore::open(&path)?;
+        let first = s.take_due("me", 20, true)?.unwrap().pending.unwrap();
+        assert_eq!(first.reply_to_message_id.as_deref(), Some("original"));
+        assert!(s.take_due("me", 40, true)?.is_none());
+        s.remove_text("me", first.id, true)?;
+        assert!(s.take_due("me", 29, true)?.is_none());
+        let item = s.take_due("me", 30, true)?.unwrap().pending.unwrap();
+        assert_eq!(item.text, "later");
+        assert_eq!(s.drafts("me")?[0].1, "new");
+        drop(s);
+        let mut s = SqliteStore::open(&path)?;
+        assert!(!s.recover_outbox("me")?[0].sending);
+        assert!(s.take_due("me", 50, true)?.is_none());
+        s.change_automation("me", schedule(80), 50)?;
+        let id = s.automation("me")?.jobs[0].id;
+        assert!(s
+            .change_automation("other", Change::Remove(id), 60)
+            .is_err());
+        s.change_automation("me", Change::Remove(id), 60)?;
+        assert!(s.take_due("me", 100, true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn automation_reminder_fires_once_offline_and_unsend_removes_it() -> Result<()> {
+        use crate::domain::automation::*;
+        let mut s = SqliteStore::open_in_memory()?;
+        s.upsert_chat(&sample_chat("a", "A", 1))?;
+        s.upsert_message(&sample_text_msg("id", "a", "hello", 1))?;
+        let change = Change::Remind {
+            chat_mid: "a".into(),
+            message_id: "id".into(),
+            due: 10,
+        };
+        s.change_automation("me", change.clone(), 2)?;
+        assert_eq!(s.take_due("me", 10, false)?.unwrap().reminders, vec!["a"]);
+        assert!(s.take_due("me", 11, true)?.is_none());
+        assert!(s.automation("me")?.jobs[0].fired);
+        s.mark_message_unsent("id")?;
+        assert!(s.automation("me")?.jobs.is_empty());
+        assert!(s.change_automation("me", change, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn automation_reply_filters_and_cooldown_survive_restart() -> Result<()> {
+        use crate::domain::automation::*;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("reply.db");
+        let mut s = SqliteStore::open(&path)?;
+        let mut group = sample_chat("group", "G", 1);
+        group.chat_type = ChatType::Group;
+        s.upsert_chat(&group)?;
+        s.upsert_chat(&sample_chat("u_sender", "A", 1))?;
+        let rule = |mid: &str| Change::Reply {
+            chat_mid: mid.into(),
+            rule: Some(ReplyRule {
+                keyword: "Hello".into(),
+                text: "away".into(),
+            }),
+        };
+        assert!(s.change_automation("me", rule("group"), 1).is_err());
+        s.change_automation("me", rule("u_sender"), 1)?;
+        let prefs = s.preferences("me")?;
+        let mut msg = sample_text_msg("id", "u_sender", "HELLO!", 3);
+        assert!(s.auto_reply("me", &prefs, &msg, 500_000)?.is_none());
+        msg.is_outgoing = true;
+        assert!(s.auto_reply("me", &prefs, &msg, 3)?.is_none());
+        msg.is_outgoing = false;
+        assert_eq!(s.auto_reply("me", &prefs, &msg, 3)?.unwrap().text, "away");
+        drop(s);
+        let mut s = SqliteStore::open(&path)?;
+        msg.created_at = 1_800_002;
+        msg.id = "next".into();
+        assert!(s.auto_reply("me", &prefs, &msg, 1_800_002)?.is_none());
+        assert!(s.auto_reply("me", &prefs, &msg, 1_800_003)?.is_some());
+        s.queue_offline("me", "u_sender", "test", None, 10)?;
+        s.clear_all()?;
+        assert!(s.automation("me")?.jobs.is_empty());
+        assert!(s.preferences("me")?.rules.is_empty());
         Ok(())
     }
 }

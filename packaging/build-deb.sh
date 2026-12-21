@@ -84,12 +84,12 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: PKSoftTech <dev@pksofttech.local>
 Depends: ${SHLIB_DEPS}
-Recommends: fonts-noto-core, fonts-noto-color-emoji, xdg-desktop-portal, wl-clipboard | xclip
+Recommends: fonts-noto-core, fonts-noto-color-emoji, xdg-desktop-portal, libnotify-bin, wl-clipboard | xclip
 Description: Native Ubuntu LINE Desktop Messenger (Rust + egui)
  LINE_NUX is a lightweight native desktop LINE client for Ubuntu/Linux
  built with Rust and egui, featuring Letter Sealing E2EE, SQLite FTS5
  local search, multi-chat tabs, full-color OS emoji, screenshot crop,
- and Light/Dark/System themes.
+ system tray, desktop notifications and Light/Dark/System themes.
 EOF
 chmod 0644 "$STAGE/DEBIAN/control"
 

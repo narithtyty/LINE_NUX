@@ -21,6 +21,10 @@ pub enum ChatFilterTab {
     Groups,
 }
 
+fn is_empty_chat(chat: &ChatSummary) -> bool {
+    chat.last_message_at == 0 && chat.unread_count == 0 && chat.last_message_preview.is_empty()
+}
+
 /// Filter chats according to active tab, `hide_empty_chats`, and live search query.
 ///
 /// When `query` is non-empty, search scans across all chats (bypassing `hide_empty_chats` and
@@ -45,11 +49,7 @@ pub fn filter_chats<'a>(
     chats
         .iter()
         .filter(|chat| {
-            if hide_empty_chats
-                && chat.last_message_at == 0
-                && chat.unread_count == 0
-                && chat.last_message_preview.is_empty()
-            {
+            if hide_empty_chats && is_empty_chat(chat) {
                 return false;
             }
             match tab {
@@ -89,7 +89,7 @@ pub(crate) fn initial_char(name: &str) -> String {
 /// Render the left-hand chat list sidebar, modern header, capsule search box, segmented filter
 /// pills, SQLite FTS5 search hits, and density-aware chat rows.
 #[allow(clippy::too_many_arguments)]
-pub fn render_chat_list(
+pub(super) fn render_chat_list(
     ui: &mut Ui,
     is_mock: bool,
     chat_density: ChatDensity,
@@ -100,6 +100,11 @@ pub fn render_chat_list(
     focus_search_requested: &mut bool,
     palette: &LinePalette,
     chats: &[ChatSummary],
+    drafts: &std::collections::HashMap<String, String>,
+    outbox: &std::collections::BTreeMap<i64, crate::domain::PendingText>,
+    organizer: &mut super::organizer::Organizer,
+    manager: &mut super::management::Manager,
+    automation: &mut super::automation::AutomationUi,
     tab_manager: &TabManager,
     search_query: &mut String,
     last_searched_query: &mut String,
@@ -142,6 +147,23 @@ pub fn render_chat_list(
                             ui.set_min_width(220.0);
                             ui.spacing_mut().item_spacing.y = 4.0;
 
+                            if ui.button("งานอัตโนมัติ · Ctrl+Shift+A").clicked() {
+                                automation.show(tab_manager.active_chat_mid());
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.button("ค้นหาขั้นสูง · Ctrl+Shift+F").clicked() {
+                                manager.browser.start(None, false, on_cmd);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.button("แกลเลอรีทุกห้อง").clicked() {
+                                manager.browser.start(None, true, on_cmd);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.button("ดาวน์โหลด · Ctrl+D").clicked() {
+                                manager.downloads_open = true;
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            ui.separator();
                             ui.checkbox(hide_empty_chats, "ซ่อนเพื่อนที่ยังไม่เคยคุย");
 
                             let nav_label = if *nav_rail_collapsed {
@@ -340,6 +362,7 @@ pub fn render_chat_list(
     // 3. Modern Segmented Control Filter Tabs
     let total_unread: u32 = chats.iter().map(|c| c.unread_count).sum();
     render_segmented_filter_tabs(ui, active_tab, total_unread, palette);
+    organizer.sidebar(ui);
 
     ui.add_space(8.0);
 
@@ -359,6 +382,10 @@ pub fn render_chat_list(
         .show(ui, |ui| {
             ui.add_space(4.0);
 
+            let search_results: Vec<_> = search_results
+                .iter()
+                .filter(|hit| organizer.includes(&hit.chat_mid))
+                .collect();
             if !trimmed.is_empty() && !search_results.is_empty() {
                 Frame::new()
                     .fill(palette.card_bg)
@@ -418,7 +445,8 @@ pub fn render_chat_list(
                                     .on_hover_cursor(CursorIcon::PointingHand);
 
                                 if row_resp.clicked() {
-                                    on_cmd(UiCommand::SelectChat {
+                                    on_cmd(UiCommand::JumpToMessage {
+                                        message_id: hit.message_id.clone(),
                                         chat_mid: hit.chat_mid.clone(),
                                     });
                                 }
@@ -429,12 +457,36 @@ pub fn render_chat_list(
                 ui.separator();
             }
 
-            let filtered = filter_chats(chats, *active_tab, *hide_empty_chats, &trimmed);
+            let mut previews = std::collections::HashMap::new();
+            for (mid, text) in drafts {
+                if !text.is_empty() {
+                    previews.insert(
+                        mid,
+                        format!("ร่าง · {}", text.chars().take(80).collect::<String>()),
+                    );
+                }
+            }
+            for item in outbox.values().filter(|item| !item.sending) {
+                previews.insert(&item.chat_mid, "รอตรวจสอบการส่ง".to_owned());
+            }
+            let filtered = filter_chats(chats, *active_tab, false, &trimmed);
+            let filtered: Vec<_> = filtered
+                .into_iter()
+                .filter(|chat| organizer.includes(&chat.chat_mid))
+                .filter(|chat| {
+                    !*hide_empty_chats
+                        || !trimmed.is_empty()
+                        || !is_empty_chat(chat)
+                        || previews.contains_key(&chat.chat_mid)
+                })
+                .collect();
 
             if filtered.is_empty() {
                 ui.add_space(28.0);
                 ui.vertical_centered(|ui| {
-                    let msg = if trimmed.is_empty()
+                    let msg = if organizer.folder.is_some() {
+                        "ไม่มีห้องที่ตรงกับตัวกรองในโฟลเดอร์นี้"
+                    } else if trimmed.is_empty()
                         && *active_tab == ChatFilterTab::All
                         && *hide_empty_chats
                         && !chats.is_empty()
@@ -454,6 +506,8 @@ pub fn render_chat_list(
                 render_chat_row(
                     ui,
                     chat,
+                    previews.get(&chat.chat_mid).map(String::as_str),
+                    organizer,
                     chat_density,
                     is_selected,
                     is_pinned,
@@ -604,6 +658,8 @@ fn lerp_alpha(color: Color32, factor: f32) -> Color32 {
 fn render_chat_row(
     ui: &mut Ui,
     chat: &ChatSummary,
+    local_preview: Option<&str>,
+    organizer: &mut super::organizer::Organizer,
     density: ChatDensity,
     is_selected: bool,
     is_pinned: bool,
@@ -765,17 +821,21 @@ fn render_chat_row(
                 }
 
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let preview = if chat.last_message_preview.is_empty() {
+                    let preview = if let Some(local) = local_preview {
+                        local
+                    } else if chat.last_message_preview.is_empty() {
                         " "
                     } else {
                         chat.last_message_preview.as_str()
                     };
                     ui.add(
-                        Label::new(
-                            RichText::new(preview)
-                                .size(13.0)
-                                .color(palette.muted_text),
-                        )
+                        Label::new(RichText::new(preview).size(13.0).color(
+                            if local_preview.is_some() {
+                                palette.error_text
+                            } else {
+                                palette.muted_text
+                            },
+                        ))
                         .truncate()
                         .selectable(false),
                     );
@@ -791,6 +851,7 @@ fn render_chat_row(
     }
 
     resp.context_menu(|ui| {
+        organizer.membership(ui, &chat.chat_mid);
         let fav_label = if chat.is_favorite {
             "เลิกปักหมุดแชท"
         } else {

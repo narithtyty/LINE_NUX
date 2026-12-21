@@ -171,6 +171,7 @@ pub(super) fn render_info_panel(
                     let shared_images: Vec<&PathBuf> = messages
                         .iter()
                         .rev()
+                        .filter(|m| !m.is_unsent)
                         .filter_map(|m| match &m.content {
                             MessageContent::Image {
                                 local_path: Some(p),

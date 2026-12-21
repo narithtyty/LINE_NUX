@@ -87,15 +87,15 @@ pub(super) fn render_composer_panel(
     };
 
     let composer_inner_w =
-        (ui.available_width() - f32::from(COMPOSER_PANEL_PAD_X) * 2.0).max(320.0);
+        (ui.available_width() - f32::from(COMPOSER_PANEL_PAD_X) * 2.0).max(200.0);
     let capsule_outer_w =
         (composer_inner_w - COMPOSER_TOOLBAR_W - COMPOSER_SEND_BTN_D - COMPOSER_ROW_GAP * 2.0)
-            .max(120.0);
+            .max(64.0);
     let capsule_frame_pad_x =
         f32::from(COMPOSER_CAPSULE_PAD_X) * 2.0 + capsule_stroke.width * 2.0;
     let capsule_frame_pad_y =
         f32::from(COMPOSER_CAPSULE_PAD_Y) * 2.0 + capsule_stroke.width * 2.0;
-    let capsule_inner_w = (capsule_outer_w - capsule_frame_pad_x).max(80.0);
+    let capsule_inner_w = (capsule_outer_w - capsule_frame_pad_x).max(36.0);
 
     let body_font = egui::TextStyle::Body.resolve(ui.style());
     let row_height = ui.fonts(|f| f.row_height(&body_font));

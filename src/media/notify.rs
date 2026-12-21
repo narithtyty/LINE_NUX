@@ -1,6 +1,9 @@
+use futures_util::StreamExt;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use ashpd::desktop::notification::{Category, Notification, NotificationProxy, Priority};
@@ -76,7 +79,10 @@ pub fn format_notification_payload(
         _ => preview,
     };
 
-    (title, truncate_chars(&combined, MAX_NOTIFICATION_BODY_CHARS))
+    (
+        title,
+        truncate_chars(&combined, MAX_NOTIFICATION_BODY_CHARS),
+    )
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -95,7 +101,21 @@ pub async fn send_desktop_notification(
     body: &str,
     icon_path: Option<&Path>,
 ) -> Result<()> {
-    let portal_res = send_via_portal(title, body, icon_path).await;
+    deliver(title, body, icon_path, None).await
+}
+
+fn notification_id() -> String {
+    let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("line-nux-{}-{seq}", std::process::id())
+}
+
+async fn deliver(
+    title: &str,
+    body: &str,
+    icon_path: Option<&Path>,
+    target: Option<&str>,
+) -> Result<()> {
+    let portal_res = send_via_portal(title, body, icon_path, target).await;
     if portal_res.is_ok() {
         return Ok(());
     }
@@ -135,18 +155,25 @@ pub async fn send_desktop_notification(
     .context("notify-send task panicked")?
 }
 
-async fn send_via_portal(title: &str, body: &str, icon_path: Option<&Path>) -> Result<()> {
+async fn send_via_portal(
+    title: &str,
+    body: &str,
+    icon_path: Option<&Path>,
+    target: Option<&str>,
+) -> Result<()> {
     let proxy = NotificationProxy::new()
         .await
         .context("failed to connect to XDG Notification portal")?;
-    let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
-    let id = format!("line-nux-{seq}");
+    let id = target.map(str::to_owned).unwrap_or_else(notification_id);
 
     let mut notification = Notification::new(title)
         .body(body)
         .category(Category::ImMessage)
         .priority(Priority::Normal);
 
+    if target.is_some() {
+        notification = notification.default_action("open-chat");
+    }
     let icon = icon_path
         .and_then(|p| std::fs::read(p).ok())
         .filter(|bytes| !bytes.is_empty())
@@ -163,11 +190,65 @@ async fn send_via_portal(title: &str, body: &str, icon_path: Option<&Path>) -> R
 
 /// Non-blocking Linux OS desktop notification dispatcher.
 #[derive(Debug, Default)]
-pub struct DesktopNotifier;
+pub struct DesktopNotifier {
+    targets: Mutex<VecDeque<(String, String)>>,
+}
 
 impl DesktopNotifier {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    fn register(&self, mid: &str) -> String {
+        let id = notification_id();
+        let mut queue = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= 128 {
+            queue.pop_front();
+        }
+        queue.push_back((id.clone(), mid.to_owned()));
+        id
+    }
+
+    fn take_target(&self, id: &str) -> Option<String> {
+        let mut queue = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        let index = queue.iter().position(|(key, _)| key == id)?;
+        queue.remove(index).map(|(_, mid)| mid)
+    }
+
+    pub fn clear(&self) {
+        self.targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub async fn listen(&self, open: impl Fn(String)) -> Result<()> {
+        let proxy = NotificationProxy::new().await?;
+        let mut actions = proxy.receive_action_invoked().await?;
+        while let Some(action) = actions.next().await {
+            if action.name() == "open-chat" {
+                if let Some(mid) = self.take_target(action.id()) {
+                    open(mid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn notify_reminder(&self, mid: &str, count: usize) {
+        let id = self.register(mid);
+        tokio::spawn(async move {
+            if let Err(err) = deliver(
+                "LINE_NUX",
+                &format!("ถึงเวลาเตือน {count} รายการ"),
+                None,
+                Some(&id),
+            )
+            .await
+            {
+                debug!("Reminder notification failed: {err}");
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -191,9 +272,11 @@ impl DesktopNotifier {
         ) {
             return;
         }
-        let (title, body) = format_notification_payload(chat_name.as_deref(), msg, cfg.hide_preview);
+        let (title, body) =
+            format_notification_payload(chat_name.as_deref(), msg, cfg.hide_preview);
+        let id = self.register(&msg.chat_mid);
         tokio::spawn(async move {
-            if let Err(err) = send_desktop_notification(&title, &body, None).await {
+            if let Err(err) = deliver(&title, &body, None, Some(&id)).await {
                 debug!("Desktop notification dispatch failed: {err:#}");
             }
         });
@@ -204,6 +287,22 @@ impl DesktopNotifier {
 mod tests {
     use super::*;
     use crate::domain::MessageContent;
+
+    #[test]
+    fn notification_targets_are_bounded_single_use_and_cleared_on_logout() {
+        let notifier = DesktopNotifier::new();
+        let first = notifier.register("first");
+        for _ in 0..128 {
+            notifier.register("other");
+        }
+        assert_eq!(notifier.take_target(&first), None);
+        let id = notifier.register("room");
+        assert_eq!(notifier.take_target(&id).as_deref(), Some("room"));
+        assert_eq!(notifier.take_target(&id), None);
+        let id = notifier.register("room");
+        notifier.clear();
+        assert_eq!(notifier.take_target(&id), None);
+    }
 
     fn sample_msg(chat_mid: &str, sender: Option<&str>, text: &str) -> ChatMessage {
         ChatMessage {
@@ -232,12 +331,7 @@ mod tests {
             ..cfg
         };
         assert!(!should_send_desktop_notification(
-            disabled,
-            &msg,
-            None,
-            false,
-            false,
-            false
+            disabled, &msg, None, false, false, false
         ));
 
         // Outgoing -> false

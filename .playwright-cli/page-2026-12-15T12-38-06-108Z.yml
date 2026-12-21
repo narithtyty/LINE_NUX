@@ -1,0 +1,425 @@
+- generic [active] [ref=e1]:
+  - banner [ref=e2]:
+    - generic [ref=e3]:
+      - generic [ref=e4]:
+        - link "LINE_NUX LINE_NUX" [ref=e5] [cursor=pointer]:
+          - /url: "#"
+          - img "LINE_NUX" [ref=e6]
+          - generic [ref=e7]: LINE_NUX
+        - generic [ref=e8]: Linux .deb Only
+      - navigation "เมนูหลัก" [ref=e9]:
+        - list [ref=e10]:
+          - listitem [ref=e11]:
+            - link "ฟีเจอร์" [ref=e12] [cursor=pointer]:
+              - /url: "#features"
+          - listitem [ref=e13]:
+            - link "ติดตั้ง .deb" [ref=e14] [cursor=pointer]:
+              - /url: "#install"
+          - listitem [ref=e15]:
+            - link "คอมไพล์เอง" [ref=e16] [cursor=pointer]:
+              - /url: "#build"
+          - listitem [ref=e17]:
+            - link "คีย์ลัด" [ref=e18] [cursor=pointer]:
+              - /url: "#shortcuts"
+      - generic [ref=e19]:
+        - generic "สลับธีมสว่างหรือมืด" [ref=e20] [cursor=pointer]:
+          - checkbox "เปิดโหมดมืด"
+        - link "GitHub" [ref=e25] [cursor=pointer]:
+          - /url: https://github.com/pksofttech/LINE_NUX
+  - main [ref=e29]:
+    - generic [ref=e31]:
+      - generic [ref=e32]:
+        - generic [ref=e33]:
+          - generic [ref=e34]: Linux OS Only
+          - generic [ref=e35]: .deb Package (amd64)
+          - generic [ref=e36]: v0.1.1
+        - generic [ref=e37]:
+          - heading "LINE Desktop เนทีฟสำหรับ Linux" [level=1] [ref=e38]
+          - paragraph [ref=e39]: สร้างด้วย Rust + egui น้ำหนักเบา เปิดไว ไม่กิน RAM พร้อมติดตั้งได้ทันทีด้วยไฟล์ .deb บน Ubuntu, Debian และ Zorin OS
+        - generic [ref=e40]:
+          - link "ดาวน์โหลด .deb (v0.1.1)" [ref=e41] [cursor=pointer]:
+            - /url: https://github.com/pksofttech/LINE_NUX/releases/latest
+          - link "วิธีติดตั้งด้วย apt" [ref=e45] [cursor=pointer]:
+            - /url: "#install"
+        - paragraph [ref=e46]:
+          - generic [ref=e49]: รองรับเฉพาะ Linux ตระกูล Debian/Ubuntu (.deb amd64) เท่านั้น • ขนาดไฟล์ ~11 MB
+      - generic [ref=e52]:
+        - complementary "แถบนำทางตัวอย่าง" [ref=e53]:
+          - generic [ref=e54]:
+            - generic "แชท" [ref=e55]
+            - generic "เพื่อน" [ref=e58]
+            - generic "ค้นหา" [ref=e61]
+          - generic "ตั้งค่า" [ref=e64]
+        - generic [ref=e68]:
+          - generic [ref=e69]:
+            - generic [ref=e70]:
+              - generic [ref=e71]: ค้นหาแชท...
+              - generic [ref=e72]: Ctrl+K
+            - generic [ref=e73]:
+              - generic [ref=e74]: ทั้งหมด
+              - generic [ref=e75]: ยังไม่อ่าน
+              - generic [ref=e76]: กลุ่ม
+          - generic [ref=e77]:
+            - generic [ref=e78]:
+              - generic [ref=e79]: ท
+              - generic [ref=e80]:
+                - generic [ref=e81]:
+                  - generic [ref=e82]: ทีมพัฒนา Linux
+                  - generic [ref=e83]: 10:42
+                - paragraph [ref=e84]: ติดตั้ง .deb ผ่านแล้วครับ เร็วมาก!
+            - generic [ref=e85]:
+              - generic [ref=e86]: น
+              - generic [ref=e87]:
+                - generic [ref=e88]:
+                  - generic [ref=e89]: น้องมายด์
+                  - generic [ref=e90]: "2"
+                - paragraph [ref=e91]: ส่งสติกเกอร์ให้แล้วนะ
+            - generic [ref=e92]:
+              - generic [ref=e93]: ป
+              - generic [ref=e94]:
+                - generic [ref=e95]:
+                  - generic [ref=e96]: ปรีชา (Ubuntu)
+                  - generic [ref=e97]: เมื่อวาน
+                - paragraph [ref=e98]: ลองพิมพ์ภาษาไทยบน Wayland ลื่นเลย
+        - generic [ref=e99]:
+          - generic [ref=e100]:
+            - generic [ref=e101]: ทีมพัฒนา Linux
+            - generic [ref=e104]: น้องมายด์
+          - generic [ref=e106]:
+            - paragraph [ref=e108]: ทีมพัฒนา Linux (4)
+            - generic [ref=e109]: E2EE
+          - generic [ref=e112]:
+            - generic [ref=e113]:
+              - generic [ref=e114]: สมชาย • 10:40
+              - generic [ref=e115]:
+                - text: แพ็กเกจ
+                - code [ref=e116]: line-nux_0.1.1_amd64.deb
+                - text: รันบน Ubuntu 24.04 ลื่นมาก!
+            - generic [ref=e117]:
+              - generic [ref=e118]: ใช่ครับ กิน RAM น้อยกว่าแอป Electron เยอะเลย รองรับแคปหน้าจอ Ctrl+Shift+S ด้วย
+              - generic [ref=e119]: อ่านแล้ว 3 • 10:41
+            - generic [ref=e120]:
+              - generic [ref=e121]: สมชาย • 10:42
+              - generic [ref=e122]: ติดตั้ง .deb ผ่านแล้วครับ เร็วมาก!
+          - generic [ref=e123]:
+            - generic [ref=e124]: พิมพ์ข้อความภาษาไทย...
+            - generic [ref=e125] [cursor=pointer]: ส่ง
+    - generic [ref=e128]:
+      - generic [ref=e130]:
+        - paragraph [ref=e131]: สถาปัตยกรรมเนทีฟ
+        - heading "Native Rust + egui" [level=2] [ref=e132]
+        - paragraph [ref=e133]: ไม่ใช้ Electron/WebView เปิดไว ประหยัด RAM
+      - generic [ref=e135]:
+        - paragraph [ref=e136]: ติดตั้งง่ายด้วย apt
+        - heading "แพ็กเกจ .deb ~11 MB" [level=2] [ref=e137]
+        - paragraph [ref=e138]: ไบนารีเดี่ยวพร้อม Desktop Entry และไอคอน
+      - generic [ref=e140]:
+        - paragraph [ref=e141]: ออกแบบเพื่อผู้ใช้ไทย
+        - heading "Wayland & X11 + ภาษาไทย" [level=2] [ref=e142]
+        - paragraph [ref=e143]: พิมพ์ภาษาไทยต่อเนื่อง + อีโมจิสีจริงจากระบบ
+      - generic [ref=e145]:
+        - paragraph [ref=e146]: แพลตฟอร์มเป้าหมาย
+        - heading "เฉพาะ Linux Debian/Ubuntu" [level=2] [ref=e147]
+        - paragraph [ref=e148]: รองรับ Linux .deb (amd64) เท่านั้น
+    - generic [ref=e149]:
+      - generic [ref=e150]:
+        - generic [ref=e151]: ฟีเจอร์หลัก
+        - heading "ออกแบบมาเพื่อประสบการณ์เดสก์ท็อป Linux โดยเฉพาะ" [level=2] [ref=e152]
+        - paragraph [ref=e153]: ครบทุกฟังก์ชันที่จำเป็นสำหรับการแชทบน Linux โดยไม่ต้องแลกด้วยการใช้หน่วยความจำมหาศาล
+      - generic [ref=e154]:
+        - article [ref=e155]:
+          - generic [ref=e156]:
+            - heading "Rust + egui 0.31 เนทีฟ 100%" [level=3] [ref=e160]
+            - paragraph [ref=e161]: คอมไพล์เป็นไบนารีเนทีฟโดยตรง ไม่พึ่งพา Chromium หรือ Electron กิน RAM น้อย ตอบสนองไว และมีขนาดแพ็กเกจ .deb เพียง ~11 MB
+        - article [ref=e162]:
+          - generic [ref=e163]:
+            - heading "Multi-Tab Chat & Quick Switcher" [level=3] [ref=e167]
+            - paragraph [ref=e168]:
+              - text: เปิดหลายห้องแชทพร้อมกันในรูปแบบแท็บพร้อมปักหมุด ลากวางด้วยเมาส์เพื่อจัดเรียงลำดับแท็บได้ สลับห้องทันใจด้วย
+              - generic [ref=e169]: Ctrl+K
+              - text: กรองแชทตามหมวดหมู่ ปรับขนาดรายการแชทได้พร้อมแผงแกลเลอรีสื่อ
+        - article [ref=e170]:
+          - generic [ref=e171]:
+            - heading "Letter Sealing E2EE & สิทธิ์ 0o600" [level=3] [ref=e175]
+            - paragraph [ref=e176]:
+              - text: เข้าสู่ระบบผ่าน QR Code + ยืนยันรหัส PIN บนมือถือ รองรับการเข้ารหัสข้อความ Letter Sealing และล็อกสิทธิ์ไฟล์เซสชันในเครื่องเป็น
+              - code [ref=e177]: "0o600"
+        - article [ref=e178]:
+          - generic [ref=e179]:
+            - heading "อีโมจิสีจริง สติกเกอร์ & Flex Message" [level=3] [ref=e183]
+            - paragraph [ref=e184]:
+              - text: แสดงอีโมจิสีจริงจาก
+              - code [ref=e185]: NotoColorEmoji.ttf
+              - text: (swash), Emoji Picker, สติกเกอร์มาตรฐานและชุดที่บัญชีเป็นเจ้าของ (
+              - code [ref=e186]: ShopService
+              - text: ), ไฟล์, วิดีโอ, เสียง, พิกัด และ Flex Message
+        - article [ref=e187]:
+          - generic [ref=e188]:
+            - heading "ครอปแคปหน้าจอ & วางภาพจาก Clipboard" [level=3] [ref=e193]
+            - paragraph [ref=e194]:
+              - text: กด
+              - generic [ref=e195]: Ctrl+Shift+S
+              - text: ครอปแคปหน้าจอผ่าน XDG Desktop Portal (
+              - code [ref=e196]: ashpd
+              - text: ) หรือวางรูปจาก Clipboard ด้วย
+              - generic [ref=e197]: Ctrl+V
+              - text: พร้อมพรีวิวซูมและบันทึกภาพ
+        - article [ref=e198]:
+          - generic [ref=e199]:
+            - heading "SQLite FTS5, Wayland IME & ธีมครบ" [level=3] [ref=e203]
+            - paragraph [ref=e204]:
+              - text: ค้นหาข้อความภาษาไทยในเครื่องด้วย SQLite FTS5 รองรับ Wayland
+              - code [ref=e205]: zwp_text_input_v3
+              - text: + IBus และปรับธีม สว่าง/มืด/ตามระบบ สี Accent และตั้งค่า 8 หมวดหมู่
+    - generic [ref=e207]:
+      - generic [ref=e208]:
+        - generic [ref=e209]:
+          - generic [ref=e210]: ติดตั้งบน Linux (.deb Only)
+          - heading "ติดตั้งไฟล์ .deb ด้วยคำสั่งเดียว" [level=2] [ref=e211]
+          - paragraph [ref=e212]:
+            - text: รองรับเฉพาะระบบปฏิบัติการ Linux ตระกูล Debian/Ubuntu สถาปัตยกรรม
+            - code [ref=e213]: amd64
+            - text: (
+            - code [ref=e214]: x86_64
+            - text: ) เท่านั้น
+        - link "ดาวน์โหลด line-nux_0.1.1_amd64.deb" [ref=e215] [cursor=pointer]:
+          - /url: https://github.com/pksofttech/LINE_NUX/releases/latest
+      - generic [ref=e216]:
+        - generic [ref=e217]: "ดิสโทรที่รองรับ:"
+        - generic [ref=e218]: Ubuntu 24.04+
+        - generic [ref=e219]: Debian 12/13+
+        - generic [ref=e220]: Zorin OS 18+
+        - generic [ref=e221]: Linux Mint 22+
+        - generic [ref=e222]: Pop!_OS 24.04+
+      - alert [ref=e223]:
+        - generic [ref=e226]:
+          - strong [ref=e227]: "Linux .deb (amd64) Only:"
+          - text: รุ่นนี้จัดทำแพ็กเกจเฉพาะ
+          - code [ref=e228]: .deb
+          - text: "สำหรับ Linux เท่านั้น (ไม่รองรับ Windows, macOS, RPM, Snap หรือ Flatpak) • Runtime Depends:"
+          - code [ref=e229]: libc6 (>= 2.39)
+          - text: ","
+          - code [ref=e230]: libgcc-s1 (>= 4.2)
+      - generic [ref=e231]:
+        - generic [ref=e232]:
+          - generic [ref=e234]:
+            - generic [ref=e235]:
+              - heading "1. ติดตั้งไฟล์แพ็กเกจ .deb" [level=3] [ref=e236]
+              - button "คัดลอก" [ref=e237] [cursor=pointer]
+            - generic [ref=e239]:
+              - text: $
+              - code [ref=e240]: sudo apt install ./line-nux_0.1.1_amd64.deb
+          - generic [ref=e242]:
+            - generic [ref=e243]:
+              - heading "2. เปิดใช้งาน หรือทดลองโหมดออฟไลน์ (Mock Mode)" [level=3] [ref=e244]
+              - button "คัดลอก" [ref=e245] [cursor=pointer]
+            - generic [ref=e246]:
+              - generic [ref=e247]:
+                - text: $
+                - code [ref=e248]: line-nux
+              - generic [ref=e249]:
+                - text: "#"
+                - code [ref=e250]: หรือทดลองดูหน้าตาโปรแกรมแบบออฟไลน์ไม่ต้องล็อกอิน
+              - generic [ref=e251]:
+                - text: $
+                - code [ref=e252]: line-nux --mock
+          - generic [ref=e254]:
+            - generic [ref=e255]:
+              - heading "3. ถอนการติดตั้ง" [level=3] [ref=e256]
+              - button "คัดลอก" [ref=e257] [cursor=pointer]
+            - generic [ref=e259]:
+              - text: $
+              - code [ref=e260]: sudo apt remove line-nux
+        - generic [ref=e263]:
+          - heading "แพ็กเกจแนะนำบน Linux (Recommends)" [level=3] [ref=e264]
+          - paragraph [ref=e265]: ติดตั้งแพ็กเกจเหล่านี้เพื่อให้ภาษาไทย อีโมจิสี การวางรูปจากคลิปบอร์ด และแคปหน้าจอทำงานได้ครบทุกฟังก์ชัน
+          - table [ref=e267]:
+            - rowgroup [ref=e268]:
+              - row [ref=e269]:
+                - columnheader "แพ็กเกจ" [ref=e270]
+                - columnheader "หน้าที่" [ref=e271]
+            - rowgroup [ref=e272]:
+              - row [ref=e273]:
+                - cell [ref=e274]:
+                  - code [ref=e275]: fonts-noto-core
+                - cell "แสดงอักษรภาษาไทยและละตินคมชัด" [ref=e276]
+              - row [ref=e277]:
+                - cell [ref=e278]:
+                  - code [ref=e279]: fonts-noto-color-emoji
+                - cell "แสดงอีโมจิสีจริงในแชทและ Emoji Picker" [ref=e280]
+              - row [ref=e281]:
+                - cell [ref=e282]:
+                  - code [ref=e283]: xdg-desktop-portal
+                - cell "รองรับแคปหน้าจอและเลือกไฟล์เนทีฟ (Wayland/X11)" [ref=e284]
+              - row [ref=e285]:
+                - cell [ref=e286]:
+                  - code [ref=e287]: wl-clipboard | xclip
+                - cell "วางรูปภาพจาก Clipboard (Wayland / X11)" [ref=e288]
+          - generic [ref=e289]:
+            - paragraph [ref=e290]: "ตำแหน่งไฟล์ข้อมูลตามมาตรฐาน XDG:"
+            - paragraph [ref=e291]:
+              - text: • ข้อมูล & เซสชัน (
+              - code [ref=e292]: "0o600"
+              - text: "):"
+              - code [ref=e293]: ~/.local/share/line-nux/
+            - paragraph [ref=e294]:
+              - text: "• แคชรูปภาพและสติกเกอร์:"
+              - code [ref=e295]: ~/.cache/line-nux/
+            - paragraph [ref=e296]:
+              - text: "• การตั้งค่าโปรแกรม:"
+              - code [ref=e297]: ~/.config/line-nux/
+    - generic [ref=e299]:
+      - generic [ref=e300]:
+        - generic [ref=e301]: Build From Source
+        - heading "คอมไพล์เป็นไฟล์ .deb เอง" [level=2] [ref=e302]
+        - paragraph [ref=e303]:
+          - text: หากต้องการตรวจสอบโค้ดและสร้างแพ็กเกจ
+          - code [ref=e304]: .deb
+          - text: ด้วยตนเอง เพียงมี Rust toolchain (
+          - code [ref=e305]: cargo
+          - text: ","
+          - code [ref=e306]: rustc
+          - text: ) และ
+          - code [ref=e307]: dpkg-deb
+          - text: /
+          - code [ref=e308]: dpkg-dev
+          - text: บนเครื่อง Linux
+        - paragraph [ref=e309]:
+          - text: ไฟล์แพ็กเกจที่สร้างเสร็จจะถูกเก็บไว้ที่
+          - code [ref=e310]: target/debian/line-nux_0.1.1_amd64.deb
+      - generic [ref=e313]:
+        - generic [ref=e314]:
+          - generic [ref=e315]: สร้างแพ็กเกจ .deb จากซอร์สโค้ด
+          - button "คัดลอก" [ref=e316] [cursor=pointer]
+        - generic [ref=e317]:
+          - generic [ref=e318]:
+            - text: $
+            - code [ref=e319]: git clone https://github.com/pksofttech/LINE_NUX.git
+          - generic [ref=e320]:
+            - text: $
+            - code [ref=e321]: cd LINE_NUX
+          - generic [ref=e322]:
+            - text: $
+            - code [ref=e323]: ./packaging/build-deb.sh
+          - generic [ref=e324]:
+            - text: ">"
+            - code [ref=e325]: target/debian/line-nux_0.1.1_amd64.deb
+    - generic [ref=e327]:
+      - generic [ref=e328]:
+        - generic [ref=e329]: Productivity
+        - heading "คีย์ลัดสำหรับใช้งานได้ไวกว่าเดิม" [level=2] [ref=e330]
+        - paragraph [ref=e331]: ควบคุมการสลับห้องแชท ค้นหาข้อความ และส่งภาพหน้าจอได้ทันทีจากคีย์บอร์ด
+      - table [ref=e334]:
+        - rowgroup [ref=e335]:
+          - row [ref=e336]:
+            - columnheader "คีย์ลัด" [ref=e337]
+            - columnheader "การทำงาน" [ref=e338]
+        - rowgroup [ref=e339]:
+          - row [ref=e340]:
+            - cell "Ctrl + K" [ref=e341]:
+              - generic [ref=e342]: Ctrl
+              - text: +
+              - generic [ref=e343]: K
+            - cell "เปิด Quick Switcher เพื่อค้นหาและสลับห้องแชทอย่างรวดเร็ว" [ref=e344]
+          - row [ref=e345]:
+            - cell "Ctrl + F" [ref=e346]:
+              - generic [ref=e347]: Ctrl
+              - text: +
+              - generic [ref=e348]: F
+            - cell "โฟกัสช่องค้นหาแชทและข้อความทั้งหมด (SQLite FTS5)" [ref=e349]
+          - row [ref=e350]:
+            - cell "Ctrl + Tab" [ref=e351]:
+              - generic [ref=e352]: Ctrl
+              - text: +
+              - generic [ref=e353]: Tab
+            - cell "สลับไปยังแท็บห้องแชทถัดไป" [ref=e354]
+          - row [ref=e355]:
+            - cell "Ctrl + Shift + Tab" [ref=e356]:
+              - generic [ref=e357]: Ctrl
+              - text: +
+              - generic [ref=e358]: Shift
+              - text: +
+              - generic [ref=e359]: Tab
+            - cell "สลับไปยังแท็บห้องแชทก่อนหน้า" [ref=e360]
+          - row [ref=e361]:
+            - cell "Ctrl + W" [ref=e362]:
+              - generic [ref=e363]: Ctrl
+              - text: +
+              - generic [ref=e364]: W
+            - cell "ปิดแท็บห้องแชทที่เปิดอยู่" [ref=e365]
+          - row [ref=e366]:
+            - cell "Alt + ↑ / ↓" [ref=e367]:
+              - generic [ref=e368]: Alt
+              - text: +
+              - generic [ref=e369]: ↑
+              - text: /
+              - generic [ref=e370]: ↓
+            - cell "เลื่อนเปลี่ยนห้องแชทก่อนหน้า / ถัดไปในรายการ" [ref=e371]
+          - row [ref=e372]:
+            - cell "Ctrl + Shift + S" [ref=e373]:
+              - generic [ref=e374]: Ctrl
+              - text: +
+              - generic [ref=e375]: Shift
+              - text: +
+              - generic [ref=e376]: S
+            - cell "ครอปแคปหน้าจอเพื่อส่งรูปภาพในห้องแชท" [ref=e377]
+          - row [ref=e378]:
+            - cell "Ctrl + V" [ref=e379]:
+              - generic [ref=e380]: Ctrl
+              - text: +
+              - generic [ref=e381]: V
+            - cell "วางรูปภาพหรือข้อความจาก Clipboard ลงช่องพิมพ์" [ref=e382]
+          - row [ref=e383]:
+            - cell "Enter" [ref=e384]
+            - cell "ส่งข้อความ" [ref=e386]
+          - row [ref=e387]:
+            - cell "Shift + Enter" [ref=e388]:
+              - generic [ref=e389]: Shift
+              - text: +
+              - generic [ref=e390]: Enter
+            - cell "ขึ้นบรรทัดใหม่ในช่องพิมพ์ข้อความ" [ref=e391]
+          - row [ref=e392]:
+            - cell "Esc" [ref=e393]
+            - cell "ปิดหน้าต่างย่อย / ยกเลิกการลากแท็บ การค้นหา หรือพรีวิว" [ref=e395]
+    - alert [ref=e397]:
+      - generic [ref=e400]:
+        - heading "คำเตือนการใช้งาน (Unofficial Client)" [level=3] [ref=e401]
+        - paragraph [ref=e402]:
+          - strong [ref=e403]: LINE_NUX
+          - text: เป็นไคลเอนต์แบบไม่เป็นทางการที่เชื่อมต่อผ่านไลบรารี
+          - code [ref=e404]: line-rs
+          - text: และไม่ได้เกี่ยวข้องกับ LINE Corporation แนะนำให้ทดลองใช้งานกับบัญชีทดสอบเพื่อความปลอดภัยของบัญชีหลักของคุณ
+  - contentinfo [ref=e405]:
+    - generic [ref=e406]:
+      - complementary [ref=e407]:
+        - generic [ref=e408]:
+          - img "LINE_NUX" [ref=e409]
+          - generic [ref=e410]: LINE_NUX
+          - generic [ref=e411]: Linux .deb Only
+        - paragraph [ref=e412]: LINE Desktop เนทีฟสำหรับระบบปฏิบัติการ Linux ตระกูล Debian/Ubuntu สร้างด้วย Rust + egui 0.31
+      - navigation [ref=e413]:
+        - heading "ลิงก์โครงการ" [level=6] [ref=e414]
+        - link "GitHub Repository" [ref=e415] [cursor=pointer]:
+          - /url: https://github.com/pksofttech/LINE_NUX
+        - link "ดาวน์โหลด Releases (.deb)" [ref=e416] [cursor=pointer]:
+          - /url: https://github.com/pksofttech/LINE_NUX/releases/latest
+        - link "วิธีติดตั้งด้วย apt" [ref=e417] [cursor=pointer]:
+          - /url: "#install"
+        - link "คอมไพล์จาก Source" [ref=e418] [cursor=pointer]:
+          - /url: "#build"
+      - navigation [ref=e419]:
+        - heading "ข้อมูลแพ็กเกจ" [level=6] [ref=e420]
+        - generic [ref=e421]:
+          - text: "แพ็กเกจ:"
+          - code [ref=e422]: line-nux
+          - text: (v0.1.1)
+        - generic [ref=e423]:
+          - text: "สถาปัตยกรรม:"
+          - code [ref=e424]: amd64
+          - text: (
+          - code [ref=e425]: x86_64
+          - text: )
+        - generic [ref=e426]:
+          - text: "รูปแบบ: Linux"
+          - code [ref=e427]: .deb
+          - text: Only

@@ -32,6 +32,10 @@ struct MockState {
 /// simulated QR+PIN login, generated PNG images, and real-time auto-replies.
 pub struct MockLineBackend {
     fast_login: bool,
+    #[cfg(test)]
+    pub fail_next_text: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub pause_downloads: std::sync::atomic::AtomicBool,
     state: Arc<Mutex<MockState>>,
 }
 
@@ -43,6 +47,10 @@ impl MockLineBackend {
         let seed = seed_mock_data(base_ts);
         Self {
             fast_login,
+            #[cfg(test)]
+            fail_next_text: Default::default(),
+            #[cfg(test)]
+            pause_downloads: Default::default(),
             state: Arc::new(Mutex::new(MockState {
                 logged_in: false,
                 next_id: 1000,
@@ -315,6 +323,13 @@ impl LineBackend for MockLineBackend {
         text: &str,
         reply_to_message_id: Option<&str>,
     ) -> Result<ChatMessage> {
+        #[cfg(test)]
+        if self
+            .fail_next_text
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("simulated delivery failure");
+        }
         let reply_text = if chat_mid == "u_alice" {
             format!("Got it! Re: \"{text}\" 👍")
         } else {
@@ -408,6 +423,10 @@ impl LineBackend for MockLineBackend {
     }
 
     async fn download_media(&self, message_id: &str, preview: bool) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if self.pause_downloads.load(std::sync::atomic::Ordering::SeqCst){
+            std::future::pending::<()>().await;
+        }
         if preview || message_id.starts_with("mock_img") || message_id.starts_with("mock_out") {
             return generate_mock_png();
         }

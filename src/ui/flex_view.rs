@@ -3,7 +3,7 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use egui::load::TexturePoll;
 use egui::{
-    vec2, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Image, Label, Margin, Rect,
+    vec2, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Image, Label, Margin,
     RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 use serde_json::Value;
@@ -100,7 +100,7 @@ pub fn render_flex_message(
     let scope_resp = ui.scope(|ui| match root.and_then(|v| v.get("type").and_then(Value::as_str)) {
         Some("bubble") => {
             if let Some(bubble) = root {
-                let card_w = max_width.clamp(220.0, 340.0);
+                let card_w = (max_width - 2.0).clamp(96.0, 340.0);
                 render_bubble(ui, chat_mid, bubble, card_w, palette, on_cmd, on_toast);
             }
         }
@@ -109,17 +109,24 @@ pub fn render_flex_message(
                 .and_then(|v| v.get("contents"))
                 .and_then(Value::as_array);
             if let Some(items) = bubbles.filter(|a| !a.is_empty()) {
-                let scroll_max_w = max_width.clamp(260.0, 520.0);
+                let scroll_max_w = max_width.clamp(96.0, 520.0);
+                let item_w = 270.0_f32.min((scroll_max_w - 16.0).max(96.0));
                 ui.set_max_width(scroll_max_w);
                 ScrollArea::horizontal()
-                    .id_salt(("flex_carousel", chat_mid, alt_text.len(), items.len()))
+                    .id_salt((
+                        "flex_carousel",
+                        chat_mid,
+                        alt_text.len(),
+                        items.len(),
+                        flex_json.len(),
+                    ))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             for bubble in items.iter().take(12) {
                                 render_bubble(
-                                    ui, chat_mid, bubble, 270.0, palette, on_cmd, on_toast,
+                                    ui, chat_mid, bubble, item_w, palette, on_cmd, on_toast,
                                 );
                             }
                         });
@@ -161,7 +168,7 @@ fn render_fallback_card(ui: &mut Ui, alt_text: &str, max_width: f32, palette: &L
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.set_max_width(max_width.clamp(200.0, 340.0));
+            ui.set_max_width(max_width.clamp(120.0, 340.0));
             ui.label(
                 RichText::new("Flex Message")
                     .size(10.5)
@@ -290,7 +297,9 @@ fn render_bubble_section(
     }
 
     frame.show(ui, |ui| {
-        ui.set_min_width((card_w - f32::from(margin.left + margin.right)).max(40.0));
+        let inner_w = (card_w - f32::from(margin.left + margin.right)).max(40.0);
+        ui.set_min_width(inner_w);
+        ui.set_max_width(inner_w);
         render_box_contents(
             ui,
             chat_mid,
@@ -317,11 +326,24 @@ fn render_remote_flex_image(
     let remembered_size = if is_icon {
         max_size
     } else {
-        ui.ctx()
+        let raw = ui
+            .ctx()
             .data(|d| d.get_temp::<Vec2>(size_id))
-            .unwrap_or_else(|| vec2(max_size.x.min(220.0), max_size.y.min(130.0)))
+            .unwrap_or_else(|| vec2(max_size.x.min(220.0), max_size.y.min(130.0)));
+        if raw.x > 0.0 && raw.y > 0.0 {
+            let scale = (max_size.x / raw.x).min(max_size.y / raw.y).min(1.0);
+            raw * scale
+        } else {
+            vec2(max_size.x.min(220.0), max_size.y.min(130.0))
+        }
     };
-    let candidate_rect = Rect::from_min_size(ui.cursor().min, remembered_size);
+    let available = ui.available_rect_before_wrap();
+    let anchor = if ui.layout().prefer_right_to_left() {
+        egui::Align2::RIGHT_TOP
+    } else {
+        egui::Align2::LEFT_TOP
+    };
+    let candidate_rect = anchor.align_size_within_rect(remembered_size, available);
     if !crate::ui::is_rect_near_viewport(
         candidate_rect,
         ui.clip_rect(),
@@ -336,7 +358,11 @@ fn render_remote_flex_image(
     }
 
     match Image::new(trimmed).load_for_size(ui.ctx(), max_size) {
-        Ok(TexturePoll::Ready { .. }) => {
+        Ok(TexturePoll::Ready { texture }) => {
+            if !is_icon && texture.size.x > 1.0 && texture.size.y > 1.0 {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(size_id, texture.size));
+            }
             let widget = if is_icon {
                 Image::new(trimmed)
                     .fit_to_exact_size(max_size)
@@ -348,14 +374,7 @@ fn render_remote_flex_image(
                     .max_height(max_size.y)
                     .corner_radius(corner_radius)
             };
-            let resp = ui.add(widget);
-            if !is_icon {
-                let rendered_size = resp.rect.size();
-                if rendered_size.x > 16.0 && rendered_size.y > 16.0 {
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(size_id, rendered_size));
-                }
-            }
+            ui.add(widget);
         }
         Ok(TexturePoll::Pending { .. }) => {
             if is_icon {
@@ -368,6 +387,7 @@ fn render_remote_flex_image(
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_min_size(vec2(max_size.x.min(120.0), 48.0_f32.min(max_size.y)));
+                        ui.set_max_height(48.0_f32.min(max_size.y));
                         ui.centered_and_justified(|ui| {
                             ui.spinner();
                         });
@@ -607,7 +627,7 @@ fn render_flex_component(
                     Button::new(RichText::new(label).strong().color(fg))
                         .fill(fill)
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(ui.available_width().max(120.0), 32.0))
+                        .min_size(vec2(ui.available_width().clamp(60.0, 120.0), 32.0))
                 }
                 "secondary" => {
                     let fill = custom_color.unwrap_or(palette.surface_subtle);
@@ -616,7 +636,7 @@ fn render_flex_component(
                         .fill(fill)
                         .stroke(Stroke::new(1.0_f32, palette.border))
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(ui.available_width().max(120.0), 32.0))
+                        .min_size(vec2(ui.available_width().clamp(60.0, 120.0), 32.0))
                 }
                 _ => {
                     let fg = custom_color
@@ -625,7 +645,7 @@ fn render_flex_component(
                     Button::new(RichText::new(label).strong().color(fg))
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE)
-                        .min_size(vec2(ui.available_width().max(100.0), 28.0))
+                        .min_size(vec2(ui.available_width().clamp(60.0, 100.0), 28.0))
                 }
             };
 

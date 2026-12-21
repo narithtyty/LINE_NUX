@@ -94,6 +94,13 @@ pub struct UiSettings {
     pub mute_active_chat_sound: bool,
     pub desktop_notifications_enabled: bool,
     pub hide_notification_preview: bool,
+    pub close_to_tray: bool,
+    pub minimize_to_tray: bool,
+    pub tray_badge: bool,
+    pub global_shortcut: bool,
+    // The actual XDG entry is authoritative, including changes outside this app.
+    #[serde(skip)]
+    pub autostart: bool,
 }
 
 impl Default for UiSettings {
@@ -115,6 +122,11 @@ impl Default for UiSettings {
             mute_active_chat_sound: false,
             desktop_notifications_enabled: true,
             hide_notification_preview: false,
+            close_to_tray: false,
+            minimize_to_tray: false,
+            tray_badge: true,
+            global_shortcut: false,
+            autostart: false,
         }
     }
 }
@@ -218,6 +230,7 @@ pub struct SettingsModalState {
     pub active_tab: SettingsTab,
     pub confirm_logout: bool,
     pub cached_storage_bytes: Option<StorageStats>,
+    pub desktop: crate::desktop::Status,
 }
 
 impl SettingsModalState {
@@ -361,6 +374,7 @@ pub(crate) fn compute_settings_modal_size(screen_size: egui::Vec2) -> egui::Vec2
 pub fn render_settings_modal(
     ctx: &egui::Context,
     modal: &mut SettingsModalState,
+    privacy: &mut super::privacy::Privacy,
     settings: &mut UiSettings,
     system_dark_mode: bool,
     display_name: &str,
@@ -594,6 +608,7 @@ pub fn render_settings_modal(
                                                 render_shortcuts_tab(ui, palette);
                                             }
                                             SettingsTab::Privacy => {
+                                                privacy.settings(ui, &paths.config_dir);
                                                 render_privacy_tab(ui, paths, palette);
                                             }
                                             SettingsTab::Storage => render_storage_tab(
@@ -798,6 +813,34 @@ fn render_general_tab(
         "ซ่อนแถบนำทางด้านซ้ายสุด (Navigation Rail)",
     );
 
+    ui.add_space(14.0);
+    section_heading(ui, "เดสก์ท็อป Linux", palette);
+    let status = &modal.desktop;
+    ui.small(if !status.tray {
+        "ไม่พบถาดระบบที่รองรับ StatusNotifierItem · ปิดหน้าต่างเพื่อออกตามปกติ"
+    } else if !status.x11 {
+        "ถาดระบบพร้อมใช้ · Wayland จัดการการย่อและเรียกหน้าต่างกลับ"
+    } else {
+        "ถาดระบบพร้อมใช้ · เลือก ออกจากโปรแกรม ในเมนูถาดระบบเพื่อปิดแอป"
+    });
+    ui.add_enabled_ui(status.tray && status.x11, |ui| {
+        ui.checkbox(&mut settings.minimize_to_tray, "ซ่อนลงถาดระบบเมื่อย่อหน้าต่าง");
+        ui.checkbox(&mut settings.close_to_tray, "ซ่อนลงถาดระบบเมื่อกดปิดหน้าต่าง");
+    });
+    ui.checkbox(
+        &mut settings.tray_badge,
+        "แสดงจำนวนข้อความที่ยังไม่ได้อ่านบนไอคอนถาดระบบ",
+    );
+    ui.add_enabled_ui(!is_mock, |ui| {
+        ui.checkbox(&mut settings.autostart, "เปิด LINE_NUX เมื่อเข้าสู่ระบบ Linux");
+    });
+    ui.checkbox(
+        &mut settings.global_shortcut,
+        "เรียกหน้าต่างด้วย Ctrl+Alt+N หรือคีย์ที่เดสก์ท็อปกำหนด",
+    );
+    if settings.global_shortcut {
+        ui.small(&status.shortcut);
+    }
     ui.add_space(14.0);
     section_heading(ui, "การซิงค์ข้อมูล", palette);
     if ui
@@ -1102,6 +1145,8 @@ fn render_notifications_tab(
 fn render_shortcuts_tab(ui: &mut Ui, palette: &LinePalette) {
     section_heading(ui, "คีย์ลัดการใช้งานบนเดสก์ท็อป", palette);
     let shortcuts = [
+        ("Ctrl + L", "ล็อกแอปเมื่อเปิดใช้ App Lock"),
+        ("Ctrl + Shift + P", "เปิดหรือปิดโหมดส่วนตัว"),
         ("Ctrl + K", "เปิด/ปิด Quick Switcher เพื่อสลับห้องแชทอย่างรวดเร็ว"),
         ("Ctrl + F", "โฟกัสช่องค้นหาแชทและข้อความ (SQLite FTS5)"),
         ("Ctrl + Shift + S", "แคปภาพหน้าจอสำหรับส่งในห้องแชทที่เปิดอยู่"),
@@ -1408,10 +1453,15 @@ mod tests {
             mute_active_chat_sound: true,
             desktop_notifications_enabled: false,
             hide_notification_preview: true,
+            close_to_tray: true,
+            minimize_to_tray: true,
+            global_shortcut: true,
+            ..Default::default()
         };
         cfg.save(tmp.path())?;
 
         let loaded = UiSettings::load(tmp.path());
+        assert!(loaded.close_to_tray && loaded.minimize_to_tray && loaded.global_shortcut);
         assert_eq!(loaded.theme_mode, ThemeMode::System);
         assert_eq!(loaded.accent_preset, AccentPreset::Emerald);
         assert_eq!(loaded.font_scale, FontScale::Large);
@@ -1554,6 +1604,7 @@ mod tests {
                     open: true,
                     active_tab: tab,
                     confirm_logout: tab == SettingsTab::General,
+                    desktop: Default::default(),
                     cached_storage_bytes: Some(StorageStats {
                         db_bytes: 1_500_000,
                         avatars_bytes: 256_000,
@@ -1579,6 +1630,7 @@ mod tests {
                         render_settings_modal(
                             ctx,
                             &mut modal,
+                            &mut super::super::privacy::Privacy::load(&paths.config_dir),
                             &mut settings,
                             true,
                             "ผู้ใช้ทดสอบที่มีชื่อยาวมากเป็นพิเศษสำหรับทดสอบการตัดบรรทัดในหน้าต่างตั้งค่า",
