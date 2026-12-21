@@ -3,8 +3,8 @@ use std::sync::mpsc::Sender;
 
 use egui::{
     epaint::Shadow, vec2, Align, Align2, Area, Button, Color32, Context, CornerRadius, CursorIcon,
-    Frame, Id, Image, Key, Label, Layout, Margin, Modifiers, Order, RichText, ScrollArea, Sense,
-    Stroke, UiBuilder, Window,
+    Frame, Id, Image, Key, Label, Layout, Margin, Modifiers, Order, Rect, RichText, ScrollArea,
+    Sense, Stroke, UiBuilder, Vec2, Window,
 };
 use tracing::warn;
 
@@ -30,6 +30,8 @@ pub fn is_valid_png_bytes(bytes: &[u8]) -> bool {
 pub struct ImagePreviewState {
     pub path: Option<PathBuf>,
     pub zoom: f32,
+    /// Original image pixel dimensions, cached when the preview is opened.
+    pub source_size: Option<Vec2>,
 }
 
 impl Default for ImagePreviewState {
@@ -37,6 +39,7 @@ impl Default for ImagePreviewState {
         Self {
             path: None,
             zoom: 1.0,
+            source_size: None,
         }
     }
 }
@@ -44,6 +47,9 @@ impl Default for ImagePreviewState {
 impl ImagePreviewState {
     /// Open `path` in the image preview lightbox and reset zoom to 100%.
     pub fn open(&mut self, path: PathBuf) {
+        self.source_size = image::image_dimensions(&path)
+            .ok()
+            .map(|(w, h)| vec2(w as f32, h as f32));
         self.path = Some(path);
         self.zoom = 1.0;
     }
@@ -52,12 +58,36 @@ impl ImagePreviewState {
     pub fn close(&mut self) {
         self.path = None;
         self.zoom = 1.0;
+        self.source_size = None;
     }
 }
 
 /// Clamp image preview zoom scale between 50% (`0.5`) and 300% (`3.0`).
 pub fn clamp_preview_zoom(zoom: f32) -> f32 {
     zoom.clamp(0.5, 3.0)
+}
+
+/// Compute the displayed image size for the preview modal.
+///
+/// At 100% zoom, large images are fitted inside the viewport while smaller images keep
+/// their natural size. Additional zoom levels scale relative to that fitted base size,
+/// so stepping from 100% to 125% does not jump from viewport-fit down to raw pixels.
+pub fn compute_preview_display_size(
+    original_size: Option<Vec2>,
+    viewport_size: Vec2,
+    zoom: f32,
+) -> Vec2 {
+    let viewport = vec2(viewport_size.x.max(1.0), viewport_size.y.max(1.0));
+    let base = match original_size {
+        Some(original) if original.x > 0.0 && original.y > 0.0 => {
+            let fit_scale = (viewport.x / original.x)
+                .min(viewport.y / original.y)
+                .min(1.0);
+            original * fit_scale
+        }
+        _ => viewport,
+    };
+    base * clamp_preview_zoom(zoom)
 }
 
 /// Render a full-screen lightbox modal displaying a zoomable, saveable preview of a chat image.
@@ -327,32 +357,60 @@ pub fn render_image_preview_modal(
                 .show(ui, |ui| {
                     ui.set_min_size(viewport_size);
                     ui.set_max_size(viewport_size);
+                    let display_size = compute_preview_display_size(
+                        preview.source_size,
+                        viewport_size,
+                        preview.zoom,
+                    );
+                    let canvas_size = vec2(
+                        display_size.x.max(viewport_size.x),
+                        display_size.y.max(viewport_size.y),
+                    );
                     ScrollArea::both()
                         .id_salt(("image_preview_scroll", &path))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            if (preview.zoom - 1.0).abs() < 0.001 {
-                                ui.centered_and_justified(|ui| {
-                                    ui.add(
-                                        Image::new(file_uri(&path))
-                                            .max_size(viewport_size)
-                                            .corner_radius(CornerRadius::same(8)),
-                                    );
-                                });
-                            } else {
-                                ui.vertical_centered(|ui| {
-                                    ui.add(
-                                        Image::new(file_uri(&path))
-                                            .fit_to_original_size(preview.zoom)
-                                            .corner_radius(CornerRadius::same(8)),
-                                    );
-                                });
-                            }
+                            let (canvas_rect, _) =
+                                ui.allocate_exact_size(canvas_size, Sense::hover());
+                            let image_rect =
+                                Rect::from_center_size(canvas_rect.center(), display_size);
+                            Image::new(file_uri(&path))
+                                .fit_to_exact_size(display_size)
+                                .corner_radius(CornerRadius::same(8))
+                                .paint_at(ui, image_rect);
                         });
                 });
         });
 
     if close_requested {
         preview.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_display_size_fits_viewport_at_100_and_scales_relative_to_fit() {
+        // Large screenshot: fitted width at 100%, only 25% larger at 125%.
+        let viewport = vec2(600.0, 500.0);
+        let original = Some(vec2(1920.0, 1080.0));
+        let at_100 = compute_preview_display_size(original, viewport, 1.0);
+        assert!(at_100.x <= 600.0 + 0.01 && at_100.y <= 500.0 + 0.01);
+        assert!((at_100.x - 600.0).abs() < 0.01);
+        assert!((at_100.x / at_100.y - 1920.0 / 1080.0).abs() < 0.01);
+
+        let at_125 = compute_preview_display_size(original, viewport, 1.25);
+        assert!((at_125.x - at_100.x * 1.25).abs() < 0.01);
+        assert!((at_125.y - at_100.y * 1.25).abs() < 0.01);
+
+        let at_50 = compute_preview_display_size(original, viewport, 0.5);
+        assert!((at_50.x - at_100.x * 0.5).abs() < 0.01);
+
+        // Small image keeps natural size at 100%.
+        let small = Some(vec2(120.0, 80.0));
+        assert_eq!(compute_preview_display_size(small, viewport, 1.0), vec2(120.0, 80.0));
+        assert_eq!(compute_preview_display_size(small, viewport, 2.0), vec2(240.0, 160.0));
     }
 }
