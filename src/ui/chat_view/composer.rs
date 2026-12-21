@@ -676,6 +676,11 @@ pub(super) fn render_composer_panel(
                         egui::Area::new(Id::new(("mention_popup", &chat.chat_mid)))
                             .order(egui::Order::Foreground)
                             .fixed_pos(mention_popup_pos)
+                            // Anchor exactly above the composer; egui's default area
+                            // constraint uses the previous frame's cached size and can
+                            // jump upward after the suggestion list shrinks.
+                            .constrain(false)
+                            .default_size(vec2(mention_popup_w, mention_popup_h))
                             .show(ui.ctx(), |ui| {
                                 Frame::new()
                                     .fill(palette.card_bg)
@@ -1412,6 +1417,98 @@ mod tests {
         // Emails/words containing @ are not treated as mentions.
         assert!(active_mention_query("a@b", 3).is_none());
         assert!(active_mention_query("@Raw hello", 10).is_none());
+    }
+
+    #[test]
+    fn mention_popup_stays_above_composer_after_list_shrinks() {
+        let ctx = egui::Context::default();
+        let group = chat("c_group", "Group", ChatType::Group);
+        let mut messages = vec![msg("1", "u_andaman", Some("Andaman Maurel"))];
+        for idx in 0..8 {
+            messages.push(msg(
+                &format!("extra_{idx}"),
+                &format!("u_extra_{idx}"),
+                Some(&format!("Member {idx}")),
+            ));
+        }
+        let many_candidates = collect_mention_candidates(&group, &messages, Some("u_me"));
+        let few_candidates: Vec<MentionCandidate> = many_candidates
+            .iter()
+            .filter(|c| c.mid.is_none() || c.display == "@Andaman Maurel")
+            .cloned()
+            .collect();
+        let palette = LinePalette::for_theme(false);
+        let mut draft = "@".to_string();
+        let mut view_state = ChatViewState::default();
+        let mut staged: Option<StagedAttachment> = None;
+        let mut sticker_open = false;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut cmds: Vec<UiCommand> = Vec::new();
+        let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
+
+        // First render the full 6-row popup (caches the larger area size), then shrink
+        // the list the way selecting/removing a mention does.
+        for (frame, candidates) in [&many_candidates, &many_candidates]
+            .into_iter()
+            .chain([&few_candidates, &few_candidates])
+            .enumerate()
+        {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(800.0, 300.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_composer_panel(
+                        ui,
+                        &group,
+                        &mut view_state,
+                        &palette,
+                        &mut draft,
+                        candidates,
+                        &mut staged,
+                        &mut sticker_open,
+                        Path::new("/tmp"),
+                        &tx,
+                        &mut |cmd| cmds.push(cmd),
+                    );
+                });
+            });
+            if frame >= 2 {
+                texts.clear();
+                for clipped in &output.shapes {
+                    if let egui::epaint::Shape::Text(ts) = &clipped.shape {
+                        texts.push((ts.galley.text().to_string(), ts.pos));
+                    }
+                }
+            }
+        }
+        let (_, comp_pos) = texts
+            .iter()
+            .find(|(t, _)| t == "@")
+            .expect("composer input text");
+        let (_, all_pos) = texts
+            .iter()
+            .find(|(t, _)| t.contains("@All"))
+            .expect("mention popup row");
+        let (_, andaman_pos) = texts
+            .iter()
+            .find(|(t, _)| t.contains("@Andaman"))
+            .expect("mention popup row");
+        eprintln!(
+            "composer input pos={comp_pos:?} @All pos={all_pos:?} @Andaman pos={andaman_pos:?}"
+        );
+        // In normal layout the second row sits ~46pt above the composer input text.
+        // A stale cached-area constraint would push it much higher.
+        assert!(
+            comp_pos.y - andaman_pos.y < 60.0,
+            "popup should stay just above the composer; popup row y={} composer input y={}",
+            andaman_pos.y,
+            comp_pos.y
+        );
     }
 
     #[test]
