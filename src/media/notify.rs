@@ -241,6 +241,7 @@ mod linux_portal {
     use super::push_clicked_chat;
     use ashpd::desktop::notification::NotificationProxy;
     use futures_util::StreamExt;
+    use tracing::debug;
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
