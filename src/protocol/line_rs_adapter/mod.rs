@@ -10,8 +10,8 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use line_rs::base::ClientEvent as BaseEvent;
 use line_rs::client::{
-    ClientEvent as HighLevelEvent, InitOptions, ListenHandle, ListenOptions, MessageInput,
-    SentMedia, TalkEvent, TalkMessage,
+    ClientEvent as HighLevelEvent, Decoration, InitOptions, ListenHandle, ListenOptions,
+    MessageInput, SentMedia, TalkEvent, TalkMessage,
 };
 use line_rs::obs::{MediaOptions, ObjType, ObsFile};
 use line_rs::service::talk::{GetChatsOptions, MessageBoxQuery};
@@ -24,7 +24,7 @@ use tracing::{debug, warn};
 use crate::config::set_private_permissions;
 use crate::domain::{
     ChatAnnouncement, ChatMessage, ChatSummary, ChatType, ConnectionState, MessageContent,
-    ReactionKind, ReadReceipt, StickerPack,
+    ReactionKind, ReadReceipt, StickerPack, TextMentionSpan,
 };
 use crate::media::avatar_cdn_url;
 use crate::protocol::{LineBackend, LoginProfile, ProtocolEvent};
@@ -914,12 +914,28 @@ impl LineBackend for LineRsAdapter {
         text: &str,
         reply_to_message_id: Option<&str>,
     ) -> Result<ChatMessage> {
+        self.send_text_with_mentions(chat_mid, text, reply_to_message_id, &[])
+            .await
+    }
+
+    async fn send_text_with_mentions(
+        &self,
+        chat_mid: &str,
+        text: &str,
+        reply_to_message_id: Option<&str>,
+        mentions: &[TextMentionSpan],
+    ) -> Result<ChatMessage> {
         let client = self.active_client().await?;
         let reply_id = reply_to_message_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let mut input = MessageInput::text(text);
+        let mut input = if mentions.is_empty() {
+            MessageInput::text(text)
+        } else {
+            let decorations = build_mention_decorations(text, mentions);
+            MessageInput::decorated(&decorations)
+        };
         input.related_message_id = reply_id.clone();
         let sent = client
             .send_message(chat_mid, input)
@@ -1818,6 +1834,55 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn utf16_offset_to_byte_index(text: &str, target_utf16: usize) -> Option<usize> {
+    let mut utf16 = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if utf16 == target_utf16 {
+            return Some(byte_idx);
+        }
+        utf16 += ch.len_utf16();
+        if utf16 > target_utf16 {
+            return None;
+        }
+    }
+    (utf16 == target_utf16).then_some(text.len())
+}
+
+fn build_mention_decorations(text: &str, mentions: &[TextMentionSpan]) -> Vec<Decoration> {
+    let mut spans: Vec<&TextMentionSpan> = mentions
+        .iter()
+        .filter(|m| m.end_utf16 > m.start_utf16)
+        .collect();
+    spans.sort_by_key(|m| m.start_utf16);
+
+    let mut decorations = Vec::new();
+    let mut byte_cursor = 0usize;
+    for span in spans {
+        let Some(start_byte) = utf16_offset_to_byte_index(text, span.start_utf16) else {
+            continue;
+        };
+        let Some(end_byte) = utf16_offset_to_byte_index(text, span.end_utf16) else {
+            continue;
+        };
+        if start_byte < byte_cursor || end_byte <= start_byte {
+            continue;
+        }
+        if start_byte > byte_cursor {
+            decorations.push(Decoration::text(text[byte_cursor..start_byte].to_string()));
+        }
+        let mention_text = text[start_byte..end_byte].to_string();
+        match span.mid.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            Some(mid) => decorations.push(Decoration::mention(mid, mention_text)),
+            None => decorations.push(Decoration::mention_all(mention_text)),
+        }
+        byte_cursor = end_byte;
+    }
+    if byte_cursor < text.len() {
+        decorations.push(Decoration::text(text[byte_cursor..].to_string()));
+    }
+    decorations
 }
 
 #[cfg(test)]

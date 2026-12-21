@@ -716,6 +716,7 @@ fn dispatch_flex_action(
                     chat_mid: chat_mid.to_string(),
                     text,
                     reply_to_message_id: None,
+                    mentions: Vec::new(),
                 });
             }
         }

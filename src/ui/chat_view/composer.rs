@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
@@ -10,7 +11,7 @@ use egui::{
 };
 use tracing::warn;
 
-use crate::domain::{ChatMessage, ChatSummary, UiCommand};
+use crate::domain::{ChatMessage, ChatSummary, ChatType, TextMentionSpan, UiCommand};
 use crate::ui::emoji::ColorEmojiCache;
 use crate::ui::file_uri;
 use crate::ui::icons::{self, IconKind};
@@ -65,6 +66,203 @@ const EMOJI_CATEGORIES: [(&str, &[&str]); 4] = [
     ),
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MentionCandidate {
+    /// Mentioned user MID; `None` represents an `@All` mention.
+    pub mid: Option<String>,
+    /// Text inserted into the draft, e.g. `@Alice` or `@All`.
+    pub display: String,
+    /// Friendly label shown next to the display text in the suggestion list.
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveMention {
+    at_char: usize,
+    cursor_char: usize,
+    query: String,
+}
+
+/// Build mention suggestions from recent chat participants (and `@All` for groups/rooms).
+pub(super) fn collect_mention_candidates(
+    chat: &ChatSummary,
+    messages: &[ChatMessage],
+    my_mid: Option<&str>,
+) -> Vec<MentionCandidate> {
+    let mut candidates = Vec::new();
+    let mut seen_mids = HashSet::new();
+
+    if matches!(chat.chat_type, ChatType::Group | ChatType::Room) {
+        candidates.push(MentionCandidate {
+            mid: None,
+            display: "@All".to_string(),
+            label: "ทุกคนในแชท".to_string(),
+        });
+    }
+
+    // For 1:1 chats offer the peer directly when their display name is known.
+    if matches!(chat.chat_type, ChatType::User) && chat.chat_mid.starts_with('u') {
+        let peer_name = chat.name.trim();
+        if !peer_name.is_empty()
+            && peer_name != chat.chat_mid
+            && my_mid != Some(chat.chat_mid.as_str())
+        {
+            seen_mids.insert(chat.chat_mid.clone());
+            candidates.push(MentionCandidate {
+                mid: Some(chat.chat_mid.clone()),
+                display: format!("@{peer_name}"),
+                label: peer_name.to_string(),
+            });
+        }
+    }
+
+    for msg in messages.iter().rev() {
+        if msg.is_outgoing {
+            continue;
+        }
+        let mid = msg.sender_mid.trim();
+        if mid.is_empty() || my_mid == Some(mid) || !seen_mids.insert(mid.to_string()) {
+            continue;
+        }
+        let Some(name) = msg
+            .sender_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display = format!("@{name}");
+        if candidates.iter().any(|c| c.display == display) {
+            continue;
+        }
+        candidates.push(MentionCandidate {
+            mid: Some(mid.to_string()),
+            display,
+            label: name.to_string(),
+        });
+        if candidates.len() >= 24 {
+            break;
+        }
+    }
+
+    candidates
+}
+
+fn active_mention_query(draft: &str, cursor_char: usize) -> Option<ActiveMention> {
+    let chars: Vec<char> = draft.chars().collect();
+    let cursor = cursor_char.min(chars.len());
+    let mut at = None;
+    let mut scanned = 0usize;
+    for i in (0..cursor).rev() {
+        let ch = chars[i];
+        if ch == '@' {
+            if i == 0 || chars[i - 1].is_whitespace() {
+                at = Some(i);
+            }
+            break;
+        }
+        if ch.is_whitespace() || ch == '\n' {
+            break;
+        }
+        scanned += 1;
+        if scanned > 64 {
+            return None;
+        }
+    }
+    let at = at?;
+    let query: String = chars[at + 1..cursor].iter().collect();
+    Some(ActiveMention {
+        at_char: at,
+        cursor_char: cursor,
+        query,
+    })
+}
+
+fn filter_mention_candidates(candidates: &[MentionCandidate], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            needle.is_empty()
+                || candidate.label.to_lowercase().contains(&needle)
+                || candidate.display.to_lowercase().contains(&needle)
+        })
+        .map(|(idx, _)| idx)
+        .take(20)
+        .collect()
+}
+
+fn apply_mention_to_draft(
+    draft: &mut String,
+    at_char: usize,
+    cursor_char: usize,
+    insert: &str,
+) -> usize {
+    let mut chars: Vec<char> = draft.chars().collect();
+    let end = cursor_char.min(chars.len());
+    let start = at_char.min(end);
+    let replacement: Vec<char> = format!("{insert} ").chars().collect();
+    let inserted_len = replacement.len();
+    chars.splice(start..end, replacement);
+    *draft = chars.into_iter().collect();
+    start + inserted_len
+}
+
+/// Find `@DisplayName` occurrences in the outgoing text and convert them to LINE
+/// UTF-16 mention spans.
+pub(super) fn extract_text_mentions(
+    text: &str,
+    candidates: &[MentionCandidate],
+) -> Vec<TextMentionSpan> {
+    if candidates.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut utf16_at_byte = vec![0usize; text.len() + 1];
+    let mut utf16_pos = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        utf16_at_byte[byte_idx] = utf16_pos;
+        utf16_pos += ch.len_utf16();
+    }
+    utf16_at_byte[text.len()] = utf16_pos;
+
+    let mut sorted: Vec<&MentionCandidate> = candidates.iter().collect();
+    sorted.sort_by(|a, b| b.display.len().cmp(&a.display.len()));
+
+    let mut mentions = Vec::new();
+    let mut byte_idx = 0usize;
+    while let Some(rel) = text[byte_idx..].find('@') {
+        let at = byte_idx + rel;
+        let boundary = at == 0
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        if boundary {
+            let rest = &text[at..];
+            let matched = sorted.iter().find_map(|candidate| {
+                let prefix = rest.get(..candidate.display.len())?;
+                prefix
+                    .eq_ignore_ascii_case(&candidate.display)
+                    .then_some((candidate, candidate.display.len()))
+            });
+            if let Some((candidate, len)) = matched {
+                mentions.push(TextMentionSpan {
+                    start_utf16: utf16_at_byte[at],
+                    end_utf16: utf16_at_byte[at + len],
+                    mid: candidate.mid.clone(),
+                });
+                byte_idx = at + len;
+                continue;
+            }
+        }
+        byte_idx = at + 1;
+    }
+    mentions
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_composer_panel(
     ui: &mut Ui,
@@ -72,6 +270,7 @@ pub(super) fn render_composer_panel(
     view_state: &mut ChatViewState,
     palette: &LinePalette,
     draft: &mut String,
+    mention_candidates: &[MentionCandidate],
     staged_attachment: &mut Option<StagedAttachment>,
     sticker_picker_open: &mut bool,
     images_dir: &Path,
@@ -163,6 +362,65 @@ pub(super) fn render_composer_panel(
                     file_picker_tx.clone(),
                     ui.ctx().clone(),
                 );
+            }
+
+            // Active @mention suggestion state (based on the current caret position).
+            let cursor_char = if editor_focused {
+                egui::widgets::text_edit::TextEditState::load(ui.ctx(), editor_id)
+                    .and_then(|state| state.cursor.char_range())
+                    .map(|range| range.primary.index)
+                    .unwrap_or_else(|| draft.chars().count())
+            } else {
+                draft.chars().count()
+            };
+            let active_mention = if editor_focused {
+                active_mention_query(draft, cursor_char)
+            } else {
+                None
+            };
+            let filtered_mentions = active_mention
+                .as_ref()
+                .map(|am| filter_mention_candidates(mention_candidates, &am.query))
+                .unwrap_or_default();
+            let mut mention_popup_open = active_mention.is_some() && !filtered_mentions.is_empty();
+
+            let mut mention_selection: Option<usize> = None;
+            if mention_popup_open {
+                let len = filtered_mentions.len();
+                let mut selected = view_state.mention_selected_idx.min(len - 1);
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                    selected = (selected + 1) % len;
+                }
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                    selected = (selected + len - 1) % len;
+                }
+                view_state.mention_selected_idx = selected;
+                let accept = ui.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Enter)
+                        || i.consume_key(Modifiers::NONE, Key::Tab)
+                });
+                if accept {
+                    mention_selection = Some(filtered_mentions[selected]);
+                }
+            }
+            if let (Some(am), Some(candidate_idx)) = (active_mention.as_ref(), mention_selection) {
+                let candidate = &mention_candidates[candidate_idx];
+                let new_cursor =
+                    apply_mention_to_draft(draft, am.at_char, am.cursor_char, &candidate.display);
+                if let Some(mut state) =
+                    egui::widgets::text_edit::TextEditState::load(ui.ctx(), editor_id)
+                {
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(new_cursor),
+                        )));
+                    state.store(ui.ctx(), editor_id);
+                }
+                view_state.mention_selected_idx = 0;
+                mention_popup_open = false;
+                ui.memory_mut(|m| m.request_focus(editor_id));
+                ui.ctx().request_repaint();
             }
 
             // Consume plain Enter before TextEdit processes it so Enter sends without inserting '\n'.
@@ -350,6 +608,108 @@ pub(super) fn render_composer_panel(
                         ui.memory_mut(|m| m.request_focus(editor_id));
                     }
 
+                    // @mention suggestion popup above the composer input.
+                    if mention_popup_open {
+                        let len = filtered_mentions.len();
+                        let selected = view_state.mention_selected_idx.min(len.saturating_sub(1));
+                        let mention_row_h = 30.0_f32;
+                        let visible_rows = len.min(6) as f32;
+                        let popup_w = capsule_rect.width().clamp(200.0, 380.0);
+                        let popup_h = visible_rows * mention_row_h + 12.0;
+                        let popup_pos = egui::pos2(
+                            capsule_rect.left(),
+                            (capsule_rect.top() - popup_h - 6.0).max(8.0),
+                        );
+                        let mut clicked_candidate: Option<usize> = None;
+                        egui::Area::new(Id::new(("mention_popup", &chat.chat_mid)))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(popup_pos)
+                            .show(ui.ctx(), |ui| {
+                                Frame::new()
+                                    .fill(palette.card_bg)
+                                    .stroke(Stroke::new(1.0_f32, palette.border))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(5))
+                                    .show(ui, |ui| {
+                                        ui.set_width((popup_w - 12.0).max(180.0));
+                                        ScrollArea::vertical()
+                                            .id_salt(("mention_popup_scroll", &chat.chat_mid))
+                                            .max_height(visible_rows * mention_row_h)
+                                            .show(ui, |ui| {
+                                                for (row_idx, candidate_idx) in
+                                                    filtered_mentions.iter().enumerate()
+                                                {
+                                                    let candidate =
+                                                        &mention_candidates[*candidate_idx];
+                                                    let is_selected = row_idx == selected;
+                                                    let fill = if is_selected {
+                                                        palette.selected_chat_bg
+                                                    } else {
+                                                        Color32::TRANSPARENT
+                                                    };
+                                                    let text = if candidate.mid.is_none() {
+                                                        format!(
+                                                            "{}  ({})",
+                                                            candidate.display, candidate.label
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{}  ·  {}",
+                                                            candidate.display, candidate.label
+                                                        )
+                                                    };
+                                                    let resp = ui.add_sized(
+                                                        [
+                                                            ui.available_width(),
+                                                            mention_row_h - 2.0,
+                                                        ],
+                                                        Button::new(
+                                                            RichText::new(text)
+                                                                .color(palette.primary_text),
+                                                        )
+                                                        .fill(fill)
+                                                        .stroke(Stroke::NONE)
+                                                        .corner_radius(CornerRadius::same(6)),
+                                                    );
+                                                    if resp.hovered() {
+                                                        view_state.mention_selected_idx = row_idx;
+                                                    }
+                                                    if resp.clicked() {
+                                                        clicked_candidate = Some(*candidate_idx);
+                                                    }
+                                                }
+                                            });
+                                    });
+                            });
+                        if let Some(candidate_idx) = clicked_candidate {
+                            if let Some(am) = active_mention.as_ref() {
+                                let candidate = &mention_candidates[candidate_idx];
+                                let new_cursor = apply_mention_to_draft(
+                                    draft,
+                                    am.at_char,
+                                    am.cursor_char,
+                                    &candidate.display,
+                                );
+                                if let Some(mut state) =
+                                    egui::widgets::text_edit::TextEditState::load(
+                                        ui.ctx(),
+                                        editor_id,
+                                    )
+                                {
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::one(egui::text::CCursor::new(
+                                            new_cursor,
+                                        )),
+                                    ));
+                                    state.store(ui.ctx(), editor_id);
+                                }
+                                view_state.mention_selected_idx = 0;
+                                ui.memory_mut(|m| m.request_focus(editor_id));
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+
                     // Right circular Paper Plane Send Button (42x42)
                     let can_send = !draft.trim().is_empty() || staged_attachment.is_some();
                     let (send_fill, send_hover, send_icon_color) = if can_send {
@@ -402,10 +762,13 @@ pub(super) fn render_composer_panel(
                         state.store(ui.ctx(), editor_id);
                     }
                     let reply_to_message_id = view_state.reply_target_id.take();
+                    let mentions = extract_text_mentions(&text, mention_candidates);
+                    view_state.mention_selected_idx = 0;
                     on_cmd(UiCommand::SendText {
                         chat_mid: chat.chat_mid.clone(),
                         text,
                         reply_to_message_id,
+                        mentions,
                     });
                 }
                 if let Some(att) = staged_attachment.take() {
@@ -938,5 +1301,90 @@ pub(super) fn render_emoji_picker_drawer(
         }
         ui.memory_mut(|m| m.request_focus(editor_id));
         ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::MessageContent;
+
+    fn chat(mid: &str, name: &str, chat_type: ChatType) -> ChatSummary {
+        ChatSummary {
+            chat_mid: mid.to_string(),
+            name: name.to_string(),
+            chat_type,
+            avatar_url: None,
+            avatar_local_path: None,
+            last_message_preview: String::new(),
+            last_message_at: 0,
+            unread_count: 0,
+            is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
+        }
+    }
+
+    fn msg(mid: &str, sender_mid: &str, sender_name: Option<&str>) -> ChatMessage {
+        ChatMessage {
+            id: format!("m_{mid}"),
+            chat_mid: "u_raw".to_string(),
+            sender_mid: sender_mid.to_string(),
+            sender_name: sender_name.map(str::to_string),
+            is_outgoing: false,
+            content: MessageContent::Text("hello".to_string()),
+            created_at: 0,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mention_query_detects_at_token_and_filters_candidates() {
+        let direct = chat("u_raw", "Rawinn", ChatType::User);
+        let messages = vec![msg("1", "u_raw", Some("Rawinn"))];
+        let candidates = collect_mention_candidates(&direct, &messages, Some("u_me"));
+        assert!(!candidates.is_empty());
+        let am = active_mention_query("@Raw", 4).expect("active mention");
+        assert_eq!(am.at_char, 0);
+        assert_eq!(am.query, "Raw");
+        assert_eq!(filter_mention_candidates(&candidates, &am.query), vec![0]);
+        // Emails/words containing @ are not treated as mentions.
+        assert!(active_mention_query("a@b", 3).is_none());
+        assert!(active_mention_query("@Raw hello", 10).is_none());
+    }
+
+    #[test]
+    fn mention_insert_and_extract_uses_utf16_offsets() {
+        let group = chat("c_group", "Group", ChatType::Group);
+        let messages = vec![
+            msg("1", "u_alice", Some("Alice")),
+            msg("2", "u_bob", Some("สมชาย")),
+        ];
+        let candidates = collect_mention_candidates(&group, &messages, Some("u_me"));
+        let alice = candidates
+            .iter()
+            .find(|c| c.display == "@Alice")
+            .expect("alice candidate");
+        assert!(alice.mid.as_deref() == Some("u_alice"));
+
+        let mut draft = "hi @Al".to_string();
+        let am = active_mention_query(&draft, draft.chars().count()).expect("query");
+        let new_cursor =
+            apply_mention_to_draft(&mut draft, am.at_char, am.cursor_char, &alice.display);
+        assert_eq!(draft, "hi @Alice ");
+        assert_eq!(new_cursor, draft.chars().count());
+
+        // Thai text before the mention still resolves to the right UTF-16 span.
+        let text = "สวัสดี @Alice และ @All";
+        let spans = extract_text_mentions(text, &candidates);
+        assert_eq!(spans.len(), 2);
+        let utf16_before = "สวัสดี ".encode_utf16().count();
+        assert_eq!(spans[0].start_utf16, utf16_before);
+        assert_eq!(spans[0].end_utf16, utf16_before + "@Alice".len());
+        assert_eq!(spans[0].mid.as_deref(), Some("u_alice"));
+        assert_eq!(spans[1].mid, None);
     }
 }

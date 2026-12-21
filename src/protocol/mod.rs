@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::domain::{
     ChatAnnouncement, ChatMessage, ChatSummary, ChatType, ConnectionState, ReactionKind,
-    ReadReceipt, StickerPack,
+    ReadReceipt, StickerPack, TextMentionSpan,
 };
 
 /// Basic identity returned after a successful login or session restoration.
@@ -64,6 +64,19 @@ pub trait LineBackend: Send + Sync {
         text: &str,
         reply_to_message_id: Option<&str>,
     ) -> Result<ChatMessage>;
+
+    /// Send a text message with optional `@mention` metadata.
+    /// Backends that do not support mentions fall back to plain text.
+    async fn send_text_with_mentions(
+        &self,
+        chat_mid: &str,
+        text: &str,
+        reply_to_message_id: Option<&str>,
+        mentions: &[TextMentionSpan],
+    ) -> Result<ChatMessage> {
+        let _ = mentions;
+        self.send_text(chat_mid, text, reply_to_message_id).await
+    }
 
     async fn send_image(&self, chat_mid: &str, file_path: &Path) -> Result<ChatMessage>;
 

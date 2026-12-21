@@ -313,6 +313,17 @@ pub struct ChatMessage {
     pub reactions: Vec<MessageReaction>,
 }
 
+/// One `@mention` span inside an outgoing message.
+///
+/// Offsets are UTF-16 code units, matching LINE's `MENTION` metadata format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextMentionSpan {
+    pub start_utf16: usize,
+    pub end_utf16: usize,
+    /// Mentioned user MID, or `None` for an `@All` mention.
+    pub mid: Option<String>,
+}
+
 /// A single user's reaction on a chat message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageReaction {
@@ -662,6 +673,7 @@ pub enum UiCommand {
         chat_mid: String,
         text: String,
         reply_to_message_id: Option<String>,
+        mentions: Vec<TextMentionSpan>,
     },
     ReactMessage {
         chat_mid: String,

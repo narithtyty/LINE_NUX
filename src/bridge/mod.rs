@@ -939,12 +939,18 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
             chat_mid,
             text,
             reply_to_message_id,
+            mentions,
         } => {
             let worker = ctx.clone();
             tokio::spawn(async move {
                 match worker
                     .backend
-                    .send_text(&chat_mid, &text, reply_to_message_id.as_deref())
+                    .send_text_with_mentions(
+                        &chat_mid,
+                        &text,
+                        reply_to_message_id.as_deref(),
+                        &mentions,
+                    )
                     .await
                 {
                     Ok(msg) => {
@@ -2164,6 +2170,7 @@ mod tests {
             chat_mid: "u_mint".to_string(),
             text: "สั่งกาแฟเย็นแก้วหนึ่งครับ".to_string(),
             reply_to_message_id: None,
+            mentions: Vec::new(),
         });
 
         let got_both = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
@@ -2658,6 +2665,7 @@ mod tests {
             chat_mid: "u_mint".to_string(),
             text: "เช็คอ่านแล้วหน่อยครับ".to_string(),
             reply_to_message_id: None,
+            mentions: Vec::new(),
         });
 
         let got_receipt = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
@@ -2758,6 +2766,7 @@ mod tests {
             chat_mid: "u_mint".to_string(),
             text: "ตอบกลับข้อความแรกครับ".to_string(),
             reply_to_message_id: Some("mock_mint_1".to_string()),
+            mentions: Vec::new(),
         });
 
         let got_reply = wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {

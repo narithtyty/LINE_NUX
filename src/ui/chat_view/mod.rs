@@ -185,6 +185,7 @@ pub struct ChatViewState {
     pub confirm_unsend_msg_id: Option<String>,
     pub announcements_expanded: bool,
     pub requested_media_keys: HashSet<String>,
+    pub mention_selected_idx: usize,
 }
 
 impl ChatViewState {
@@ -891,12 +892,14 @@ pub fn render_chat_view(
     }
 
     // 2a. Modern Message Composer pinned at very bottom
+    let mention_candidates = composer::collect_mention_candidates(chat, messages, my_mid);
     let editor_id = composer::render_composer_panel(
         ui,
         chat,
         view_state,
         palette,
         draft,
+        &mention_candidates,
         staged_attachment,
         sticker_picker_open,
         images_dir,
@@ -1764,10 +1767,12 @@ mod tests {
                 chat_mid,
                 text,
                 reply_to_message_id,
+                mentions,
             } => {
                 assert_eq!(chat_mid, "c_1");
                 assert_eq!(text, "Hello สวัสดี\nบรรทัด 2");
                 assert_eq!(*reply_to_message_id, None);
+                assert!(mentions.is_empty());
             }
             other => panic!("expected UiCommand::SendText, got {other:?}"),
         }
