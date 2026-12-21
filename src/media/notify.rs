@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
@@ -17,6 +18,215 @@ use crate::domain::{ChatMessage, DesktopNotificationConfig};
 const MAX_NOTIFICATION_BODY_CHARS: usize = 140;
 #[cfg(target_os = "linux")]
 static NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+static CLICKED_NOTIFICATION_CHATS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn clicked_chat_queue() -> &'static Mutex<Vec<String>> {
+    CLICKED_NOTIFICATION_CHATS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn push_clicked_chat(chat_mid: &str) {
+    let chat_mid = chat_mid.trim();
+    if chat_mid.is_empty() {
+        return;
+    }
+    match clicked_chat_queue().lock() {
+        Ok(mut queue) => queue.push(chat_mid.to_string()),
+        Err(poisoned) => poisoned.into_inner().push(chat_mid.to_string()),
+    }
+}
+
+/// Drain chat IDs for desktop notifications the user has clicked.
+pub fn drain_clicked_notification_chats() -> Vec<String> {
+    match clicked_chat_queue().lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    }
+}
+
+/// Initialize OS notification click handling once when the backend worker starts.
+pub fn init_desktop_notification_listener(rt: &tokio::runtime::Handle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = rt;
+        macos_notify::init();
+    }
+    #[cfg(target_os = "linux")]
+    linux_portal::init(rt);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = rt;
+}
+
+#[cfg(target_os = "macos")]
+mod macos_notify {
+    use super::push_clicked_chat;
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    type ClickCallback = extern "C" fn(*const c_char);
+
+    #[derive(Clone, Copy)]
+    struct NotifyApi {
+        init: unsafe extern "C" fn(Option<ClickCallback>),
+        post: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char),
+    }
+    unsafe impl Send for NotifyApi {}
+    unsafe impl Sync for NotifyApi {}
+
+    static API: OnceLock<Option<NotifyApi>> = OnceLock::new();
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    const RTLD_NOW: i32 = 2;
+
+    fn candidates() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(path) = std::env::var_os("LINE_NUX_NOTIFY_DYLIB") {
+            out.push(PathBuf::from(path));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                out.push(dir.join("../Frameworks/libline_nux_notify.dylib"));
+                out.push(dir.join("../Resources/libline_nux_notify.dylib"));
+                out.push(dir.join("libline_nux_notify.dylib"));
+            }
+        }
+        out
+    }
+
+    fn load_api() -> Option<NotifyApi> {
+        let init_sym = CString::new("line_nux_notify_init").ok()?;
+        let post_sym = CString::new("line_nux_notify_post").ok()?;
+        for path in candidates() {
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            unsafe {
+                let handle = dlopen(cpath.as_ptr(), RTLD_NOW);
+                if handle.is_null() {
+                    continue;
+                }
+                let init_ptr = dlsym(handle, init_sym.as_ptr());
+                let post_ptr = dlsym(handle, post_sym.as_ptr());
+                if init_ptr.is_null() || post_ptr.is_null() {
+                    continue;
+                }
+                let init: unsafe extern "C" fn(Option<ClickCallback>) =
+                    std::mem::transmute(init_ptr);
+                let post: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) =
+                    std::mem::transmute(post_ptr);
+                tracing::debug!(path = %path.display(), "Loaded macOS notification bridge");
+                return Some(NotifyApi { init, post });
+            }
+        }
+        None
+    }
+
+    fn api() -> Option<NotifyApi> {
+        *API.get_or_init(load_api)
+    }
+
+    extern "C" fn on_click(chat_mid: *const c_char) {
+        if chat_mid.is_null() {
+            return;
+        }
+        if let Ok(mid) = unsafe { CStr::from_ptr(chat_mid) }.to_str() {
+            push_clicked_chat(mid);
+        }
+    }
+
+    pub(super) fn init() {
+        if let Some(api) = api() {
+            unsafe {
+                (api.init)(Some(on_click));
+            }
+        }
+    }
+
+    pub(super) fn post(title: &str, body: &str, chat_mid: Option<&str>) -> bool {
+        let Some(api) = api() else {
+            return false;
+        };
+        let Ok(title) = CString::new(title) else {
+            return false;
+        };
+        let Ok(body) = CString::new(body) else {
+            return false;
+        };
+        let Ok(chat_mid) = CString::new(chat_mid.unwrap_or("")) else {
+            return false;
+        };
+        unsafe {
+            (api.post)(title.as_ptr(), body.as_ptr(), chat_mid.as_ptr());
+        }
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_portal {
+    use super::push_clicked_chat;
+    use ashpd::desktop::notification::NotificationProxy;
+    use futures_util::StreamExt;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    static PENDING: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+    fn pending() -> &'static Mutex<HashMap<String, String>> {
+        PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn register(id: &str, chat_mid: &str) {
+        let mut map = match pending().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.insert(id.to_string(), chat_mid.to_string());
+    }
+
+    fn take(id: &str) -> Option<String> {
+        let mut map = match pending().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.remove(id)
+    }
+
+    pub(super) fn init(rt: &tokio::runtime::Handle) {
+        rt.spawn(async {
+            loop {
+                match NotificationProxy::new().await {
+                    Ok(proxy) => match proxy.receive_action_invoked().await {
+                        Ok(mut stream) => {
+                            while let Some(action) = stream.next().await {
+                                if action.name() == "default" {
+                                    if let Some(chat_mid) = take(action.id()) {
+                                        push_clicked_chat(&chat_mid);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            debug!("Notification portal action stream failed: {err}");
+                        }
+                    },
+                    Err(err) => {
+                        debug!("Notification portal listener unavailable: {err}");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+}
 
 /// Determine whether an incoming message should trigger a Linux OS desktop notification.
 pub fn should_send_desktop_notification(
@@ -102,10 +312,11 @@ pub async fn send_desktop_notification(
     title: &str,
     body: &str,
     icon_path: Option<&Path>,
+    chat_mid: Option<&str>,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let portal_res = send_via_portal(title, body, icon_path).await;
+        let portal_res = send_via_portal(title, body, icon_path, chat_mid).await;
         if portal_res.is_ok() {
             return Ok(());
         }
@@ -116,6 +327,7 @@ pub async fn send_desktop_notification(
         let title_owned = title.to_string();
         let body_owned = body.to_string();
         let icon_owned = icon_path.map(Path::to_path_buf);
+        let _ = chat_mid;
 
         tokio::task::spawn_blocking(move || {
             let icon_arg = icon_owned
@@ -148,6 +360,12 @@ pub async fn send_desktop_notification(
     #[cfg(target_os = "macos")]
     {
         let _ = icon_path;
+        // Prefer the bundled UserNotifications bridge so clicking the banner activates
+        // LINE_NUX and reports the chat back to the app.
+        if macos_notify::post(title, body, chat_mid) {
+            return Ok(());
+        }
+
         let title_owned = title.to_string();
         let body_owned = body.to_string();
         tokio::task::spawn_blocking(move || {
@@ -170,13 +388,18 @@ pub async fn send_desktop_notification(
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (title, body, icon_path);
+        let _ = (title, body, icon_path, chat_mid);
         anyhow::bail!("desktop notifications are not supported on this platform")
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn send_via_portal(title: &str, body: &str, icon_path: Option<&Path>) -> Result<()> {
+async fn send_via_portal(
+    title: &str,
+    body: &str,
+    icon_path: Option<&Path>,
+    chat_mid: Option<&str>,
+) -> Result<()> {
     let proxy = NotificationProxy::new()
         .await
         .context("failed to connect to XDG Notification portal")?;
@@ -187,6 +410,11 @@ async fn send_via_portal(title: &str, body: &str, icon_path: Option<&Path>) -> R
         .body(body)
         .category(Category::ImMessage)
         .priority(Priority::Normal);
+
+    if let Some(chat_mid) = chat_mid.filter(|s| !s.trim().is_empty()) {
+        linux_portal::register(&id, chat_mid);
+        notification = notification.default_action("default");
+    }
 
     let icon = icon_path
         .and_then(|p| std::fs::read(p).ok())
@@ -233,8 +461,11 @@ impl DesktopNotifier {
             return;
         }
         let (title, body) = format_notification_payload(chat_name.as_deref(), msg, cfg.hide_preview);
+        let chat_mid = msg.chat_mid.clone();
         tokio::spawn(async move {
-            if let Err(err) = send_desktop_notification(&title, &body, None).await {
+            if let Err(err) =
+                send_desktop_notification(&title, &body, None, Some(chat_mid.as_str())).await
+            {
                 debug!("Desktop notification dispatch failed: {err:#}");
             }
         });
@@ -260,6 +491,19 @@ mod tests {
             is_unsent: false,
             reactions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn clicked_notification_chats_are_queued_and_drained() {
+        let _ = drain_clicked_notification_chats();
+        push_clicked_chat("chat_1");
+        push_clicked_chat("   ");
+        push_clicked_chat(" chat_2 ");
+        assert_eq!(
+            drain_clicked_notification_chats(),
+            vec!["chat_1".to_string(), "chat_2".to_string()]
+        );
+        assert!(drain_clicked_notification_chats().is_empty());
     }
 
     #[test]

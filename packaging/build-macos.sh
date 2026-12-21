@@ -67,6 +67,27 @@ sed "s/__VERSION__/${VERSION}/g" \
     "$ROOT_DIR/packaging/macos/Info.plist" > "$CONTENTS/Info.plist"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 
+# Compile the Swift UserNotifications bridge so clicking a notification activates
+# LINE_NUX and opens the corresponding chat. Falls back to osascript if unavailable.
+NOTIFY_SWIFT="$ROOT_DIR/packaging/macos/notify_bridge.swift"
+if [[ -f "$NOTIFY_SWIFT" ]] && command -v swiftc >/dev/null 2>&1; then
+    echo "==> Compiling macOS notification bridge..."
+    mkdir -p "$CONTENTS/Frameworks"
+    if [[ "$TARGET" == arm64* ]]; then
+        SWIFT_TARGET="arm64-apple-macosx14.0"
+    else
+        SWIFT_TARGET="x86_64-apple-macosx14.0"
+    fi
+    if swiftc -emit-library -O -module-name LineNuxNotify -target "$SWIFT_TARGET" \
+        "$NOTIFY_SWIFT" -framework UserNotifications -framework AppKit \
+        -o "$CONTENTS/Frameworks/libline_nux_notify.dylib"; then
+        echo "==> Created notification bridge"
+    else
+        echo "Warning: failed to compile notification bridge; clickable notifications disabled" >&2
+        rm -rf "$CONTENTS/Frameworks"
+    fi
+fi
+
 # Generate AppIcon.icns from the existing PNG icon when macOS icon tools are present.
 ICON_SRC="$ROOT_DIR/packaging/line-nux.png"
 if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
@@ -87,6 +108,9 @@ fi
 
 # Ad-hoc sign so macOS can launch the locally built app without signing identities.
 if command -v codesign >/dev/null 2>&1; then
+    if [[ -f "$CONTENTS/Frameworks/libline_nux_notify.dylib" ]]; then
+        codesign --force --sign - "$CONTENTS/Frameworks/libline_nux_notify.dylib" >/dev/null 2>&1 || true
+    fi
     codesign --force --deep --sign - "$BUNDLE" >/dev/null 2>&1 || true
 fi
 

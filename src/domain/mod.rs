@@ -754,6 +754,9 @@ pub enum BackendEvent {
         prepend: bool,
     },
     MessageReceived(ChatMessage),
+    NotificationClicked {
+        chat_mid: String,
+    },
     MediaReady {
         key: String,
         local_path: PathBuf,

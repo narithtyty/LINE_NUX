@@ -2666,6 +2666,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "futures-util",
  "image",
  "line-rs",
  "qrcode",

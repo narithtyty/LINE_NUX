@@ -600,6 +600,11 @@ impl UiState {
                 }
             }
 
+            BackendEvent::NotificationClicked { .. } => {
+                // Handled directly by `LineNuxApp::drain_channels` to open the chat tab
+                // and bring the window to the foreground.
+            }
+
             BackendEvent::ConnectionStateChanged(state) => {
                 self.connection_state = state;
             }
@@ -728,6 +733,7 @@ pub struct LineNuxApp {
     last_applied_theme: Option<(bool, AccentPreset, FontScale, bool)>,
     last_window_title: String,
     last_window_focused: Option<bool>,
+    focus_from_notification: bool,
     active_tab: ChatFilterTab,
     quick_switcher: QuickSwitcherState,
     focus_search_requested: bool,
@@ -772,6 +778,7 @@ impl LineNuxApp {
             last_applied_theme: None,
             last_window_title: format_window_title(is_mock, 0),
             last_window_focused: None,
+            focus_from_notification: false,
             active_tab: ChatFilterTab::All,
             quick_switcher: QuickSwitcherState::default(),
             focus_search_requested: false,
@@ -886,6 +893,11 @@ impl LineNuxApp {
 
     fn drain_channels(&mut self) {
         for event in self.bridge.drain_events() {
+            if let BackendEvent::NotificationClicked { chat_mid } = event {
+                self.dispatch_command(UiCommand::SelectChat { chat_mid });
+                self.focus_from_notification = true;
+                continue;
+            }
             let is_tabs_restored = matches!(event, BackendEvent::OpenTabsRestored { .. });
             if matches!(event, BackendEvent::AuthStateChanged(AuthState::LoggedOut)) {
                 self.qr_state.clear();
@@ -1163,6 +1175,12 @@ impl LineNuxApp {
 impl eframe::App for LineNuxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_channels();
+        if self.focus_from_notification {
+            self.focus_from_notification = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         ctx.input_mut(|i| normalize_ime_commit_events(&mut i.events));
 
         // Sync native window unread badge title when total unread count changes

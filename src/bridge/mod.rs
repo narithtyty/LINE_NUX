@@ -11,7 +11,10 @@ use crate::domain::{
     AuthState, BackendEvent, ChatMessage, ChatSummary, ChatType, DesktopNotificationConfig,
     MediaKind, MessageContent, NotificationSoundConfig, UiCommand,
 };
-use crate::media::notify::{send_desktop_notification, DesktopNotifier};
+use crate::media::notify::{
+    drain_clicked_notification_chats, init_desktop_notification_listener,
+    send_desktop_notification, DesktopNotifier,
+};
 use crate::media::sound::NotificationSoundPlayer;
 use crate::media::MediaCacheManager;
 use crate::protocol::{LineBackend, ProtocolEvent};
@@ -643,6 +646,19 @@ pub fn spawn_backend(
         repaint,
         incoming_tx,
     };
+
+    init_desktop_notification_listener(rt);
+    let notification_click_ctx = ctx.clone();
+    rt.spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(150));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            for chat_mid in drain_clicked_notification_chats() {
+                notification_click_ctx.emit(BackendEvent::NotificationClicked { chat_mid });
+            }
+        }
+    });
 
     rt.spawn(async move {
         let mut active_chat_mid: Option<String> = None;
@@ -1529,7 +1545,7 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
             };
             let worker = ctx.clone();
             tokio::spawn(async move {
-                match send_desktop_notification("LINE_NUX", body, None).await {
+                match send_desktop_notification("LINE_NUX", body, None, None).await {
                     Ok(()) => {
                         worker.emit(BackendEvent::InfoToast(
                             "ส่งการแจ้งเตือนเดสก์ท็อปทดสอบแล้ว".to_string(),
