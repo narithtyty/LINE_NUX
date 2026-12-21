@@ -365,18 +365,16 @@ pub(super) fn render_composer_panel(
             }
 
             // Active @mention suggestion state (based on the current caret position).
-            let cursor_char = if editor_focused {
-                egui::widgets::text_edit::TextEditState::load(ui.ctx(), editor_id)
-                    .and_then(|state| state.cursor.char_range())
-                    .map(|range| range.primary.index)
-                    .unwrap_or_else(|| draft.chars().count())
-            } else {
-                draft.chars().count()
-            };
-            let active_mention = if editor_focused {
-                active_mention_query(draft, cursor_char)
-            } else {
+            // Keep it active even if the TextEdit momentarily loses focus when the
+            // user presses the mouse on a suggestion row, so the click can complete.
+            let cursor_char = egui::widgets::text_edit::TextEditState::load(ui.ctx(), editor_id)
+                .and_then(|state| state.cursor.char_range())
+                .map(|range| range.primary.index)
+                .unwrap_or_else(|| draft.chars().count());
+            let active_mention = if view_state.mention_dismissed {
                 None
+            } else {
+                active_mention_query(draft, cursor_char)
             };
             let filtered_mentions = active_mention
                 .as_ref()
@@ -418,6 +416,7 @@ pub(super) fn render_composer_panel(
                     state.store(ui.ctx(), editor_id);
                 }
                 view_state.mention_selected_idx = 0;
+                view_state.mention_dismissed = false;
                 mention_popup_open = false;
                 ui.memory_mut(|m| m.request_focus(editor_id));
                 ui.ctx().request_repaint();
@@ -596,6 +595,7 @@ pub(super) fn render_composer_panel(
                     let capsule_rect = capsule_resp.response.rect;
                     if editor_resp.changed() {
                         ui.ctx().request_repaint();
+                        view_state.mention_dismissed = false;
                     }
                     if !editor_resp.clicked()
                         && ui.input(|i| {
@@ -605,25 +605,47 @@ pub(super) fn render_composer_panel(
                                     .is_some_and(|pos| capsule_rect.contains(pos))
                         })
                     {
+                        view_state.mention_dismissed = false;
                         ui.memory_mut(|m| m.request_focus(editor_id));
                     }
 
                     // @mention suggestion popup above the composer input.
+                    let mention_row_h = 30.0_f32;
+                    let mention_len = filtered_mentions.len();
+                    let mention_visible_rows = mention_len.min(6) as f32;
+                    let mention_popup_w = capsule_rect.width().clamp(200.0, 380.0);
+                    let mention_popup_h = mention_visible_rows * mention_row_h + 12.0;
+                    let mention_popup_pos = egui::pos2(
+                        capsule_rect.left(),
+                        (capsule_rect.top() - mention_popup_h - 6.0).max(8.0),
+                    );
+                    let mention_popup_rect =
+                        Rect::from_min_size(mention_popup_pos, vec2(mention_popup_w, mention_popup_h));
                     if mention_popup_open {
-                        let len = filtered_mentions.len();
-                        let selected = view_state.mention_selected_idx.min(len.saturating_sub(1));
-                        let mention_row_h = 30.0_f32;
-                        let visible_rows = len.min(6) as f32;
-                        let popup_w = capsule_rect.width().clamp(200.0, 380.0);
-                        let popup_h = visible_rows * mention_row_h + 12.0;
-                        let popup_pos = egui::pos2(
-                            capsule_rect.left(),
-                            (capsule_rect.top() - popup_h - 6.0).max(8.0),
-                        );
+                        let clicked_outside = ui.input(|i| {
+                            i.pointer.any_click()
+                                && i.pointer.interact_pos().is_some_and(|pos| {
+                                    !mention_popup_rect.contains(pos)
+                                        && !capsule_rect.contains(pos)
+                                })
+                        });
+                        if clicked_outside
+                            || ui.input_mut(|i| {
+                                i.consume_key(Modifiers::NONE, Key::Escape)
+                            })
+                        {
+                            view_state.mention_dismissed = true;
+                            mention_popup_open = false;
+                        }
+                    }
+                    if mention_popup_open {
+                        let selected = view_state
+                            .mention_selected_idx
+                            .min(mention_len.saturating_sub(1));
                         let mut clicked_candidate: Option<usize> = None;
                         egui::Area::new(Id::new(("mention_popup", &chat.chat_mid)))
                             .order(egui::Order::Foreground)
-                            .fixed_pos(popup_pos)
+                            .fixed_pos(mention_popup_pos)
                             .show(ui.ctx(), |ui| {
                                 Frame::new()
                                     .fill(palette.card_bg)
@@ -631,10 +653,10 @@ pub(super) fn render_composer_panel(
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(Margin::same(5))
                                     .show(ui, |ui| {
-                                        ui.set_width((popup_w - 12.0).max(180.0));
+                                        ui.set_width((mention_popup_w - 12.0).max(180.0));
                                         ScrollArea::vertical()
                                             .id_salt(("mention_popup_scroll", &chat.chat_mid))
-                                            .max_height(visible_rows * mention_row_h)
+                                            .max_height(mention_visible_rows * mention_row_h)
                                             .show(ui, |ui| {
                                                 for (row_idx, candidate_idx) in
                                                     filtered_mentions.iter().enumerate()
@@ -704,6 +726,7 @@ pub(super) fn render_composer_panel(
                                     state.store(ui.ctx(), editor_id);
                                 }
                                 view_state.mention_selected_idx = 0;
+                                view_state.mention_dismissed = false;
                                 ui.memory_mut(|m| m.request_focus(editor_id));
                                 ui.ctx().request_repaint();
                             }

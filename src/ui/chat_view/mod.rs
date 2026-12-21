@@ -186,6 +186,7 @@ pub struct ChatViewState {
     pub announcements_expanded: bool,
     pub requested_media_keys: HashSet<String>,
     pub mention_selected_idx: usize,
+    pub mention_dismissed: bool,
 }
 
 impl ChatViewState {
