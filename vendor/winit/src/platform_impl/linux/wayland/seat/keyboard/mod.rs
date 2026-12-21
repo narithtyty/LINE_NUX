@@ -38,9 +38,6 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             },
         };
         let text_input_v1 = seat_state.text_input_v1.clone();
-        let suppress_text = text_input_v1
-            .as_ref()
-            .is_some_and(|text_input| text_input.is_active());
         let keyboard_state = match seat_state.keyboard_state.as_mut() {
             Some(keyboard_state) => keyboard_state,
             None => {
@@ -48,7 +45,6 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 return;
             },
         };
-        keyboard_state.suppress_text = suppress_text;
 
         match event {
             WlKeyboardEvent::Keymap { format, fd, size } => match format {
@@ -150,7 +146,6 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     key,
                     ElementState::Pressed,
                     false,
-                    suppress_text,
                 );
 
                 let delay = match keyboard_state.repeat_info {
@@ -203,7 +198,6 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                             repeat_keycode,
                             ElementState::Pressed,
                             true,
-                            keyboard_state.suppress_text,
                         );
 
                         // NOTE: the gap could change dynamically while repeat is going.
@@ -224,7 +218,6 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     key,
                     ElementState::Released,
                     false,
-                    suppress_text,
                 );
 
                 if keyboard_state.repeat_info != RepeatInfo::Disable
@@ -303,8 +296,6 @@ pub struct KeyboardState {
     /// The current repeat raw key.
     pub current_repeat: Option<u32>,
 
-    /// Whether raw XKB text should be suppressed because a v1 IME is active.
-    pub suppress_text: bool,
 }
 
 impl KeyboardState {
@@ -316,7 +307,6 @@ impl KeyboardState {
             repeat_info: RepeatInfo::default(),
             repeat_token: None,
             current_repeat: None,
-            suppress_text: false,
         }
     }
 }
@@ -381,7 +371,6 @@ fn key_input(
     keycode: u32,
     state: ElementState,
     repeat: bool,
-    suppress_text: bool,
 ) {
     let window_id = match *data.window_id.lock().unwrap() {
         Some(window_id) => window_id,
@@ -390,10 +379,7 @@ fn key_input(
 
     let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
     if let Some(mut key_context) = keyboard_state.xkb_context.key_context() {
-        let mut event = key_context.process_key_event(keycode, state, repeat);
-        if suppress_text {
-            event.text = None;
-        }
+        let event = key_context.process_key_event(keycode, state, repeat);
         let event = WindowEvent::KeyboardInput { device_id, event, is_synthetic: false };
         event_sink.push_window_event(event, window_id);
     }
