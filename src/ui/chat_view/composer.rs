@@ -179,6 +179,16 @@ fn active_mention_query(draft: &str, cursor_char: usize) -> Option<ActiveMention
     })
 }
 
+fn mention_candidate_text(candidate: &MentionCandidate) -> String {
+    if candidate.mid.is_none() {
+        format!("{}  ({})", candidate.display, candidate.label)
+    } else if candidate.display.trim_start_matches('@') == candidate.label {
+        candidate.display.clone()
+    } else {
+        format!("{}  ·  {}", candidate.display, candidate.label)
+    }
+}
+
 fn filter_mention_candidates(candidates: &[MentionCandidate], query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     candidates
@@ -596,6 +606,7 @@ pub(super) fn render_composer_panel(
                     if editor_resp.changed() {
                         ui.ctx().request_repaint();
                         view_state.mention_dismissed = false;
+                        view_state.mention_selected_idx = 0;
                     }
                     if !editor_resp.clicked()
                         && ui.input(|i| {
@@ -613,7 +624,26 @@ pub(super) fn render_composer_panel(
                     let mention_row_h = 30.0_f32;
                     let mention_len = filtered_mentions.len();
                     let mention_visible_rows = mention_len.min(6) as f32;
-                    let mention_popup_w = capsule_rect.width().clamp(200.0, 380.0);
+                    let mention_row_font = FontId::proportional(13.5);
+                    let max_mention_text_w = filtered_mentions
+                        .iter()
+                        .map(|idx| {
+                            let text = mention_candidate_text(&mention_candidates[*idx]);
+                            ui.fonts(|fonts| {
+                                fonts
+                                    .layout_no_wrap(
+                                        text,
+                                        mention_row_font.clone(),
+                                        Color32::WHITE,
+                                    )
+                                    .size()
+                                    .x
+                            })
+                        })
+                        .fold(0.0_f32, f32::max);
+                    let mention_popup_w = (max_mention_text_w + 34.0)
+                        .clamp(160.0, 360.0)
+                        .min(capsule_rect.width().max(160.0));
                     let mention_popup_h = mention_visible_rows * mention_row_h + 12.0;
                     let mention_popup_pos = egui::pos2(
                         capsule_rect.left(),
@@ -664,34 +694,39 @@ pub(super) fn render_composer_panel(
                                                     let candidate =
                                                         &mention_candidates[*candidate_idx];
                                                     let is_selected = row_idx == selected;
+                                                    let text = mention_candidate_text(candidate);
+                                                    let (row_rect, resp) = ui.allocate_exact_size(
+                                                        vec2(
+                                                            ui.available_width(),
+                                                            mention_row_h - 2.0,
+                                                        ),
+                                                        Sense::click(),
+                                                    );
+                                                    let resp = resp
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
                                                     let fill = if is_selected {
                                                         palette.selected_chat_bg
+                                                    } else if resp.hovered() {
+                                                        palette.hover_chat_bg
                                                     } else {
                                                         Color32::TRANSPARENT
                                                     };
-                                                    let text = if candidate.mid.is_none() {
-                                                        format!(
-                                                            "{}  ({})",
-                                                            candidate.display, candidate.label
-                                                        )
-                                                    } else {
-                                                        format!(
-                                                            "{}  ·  {}",
-                                                            candidate.display, candidate.label
-                                                        )
-                                                    };
-                                                    let resp = ui.add_sized(
-                                                        [
-                                                            ui.available_width(),
-                                                            mention_row_h - 2.0,
-                                                        ],
-                                                        Button::new(
-                                                            RichText::new(text)
-                                                                .color(palette.primary_text),
-                                                        )
-                                                        .fill(fill)
-                                                        .stroke(Stroke::NONE)
-                                                        .corner_radius(CornerRadius::same(6)),
+                                                    if fill != Color32::TRANSPARENT {
+                                                        ui.painter().rect_filled(
+                                                            row_rect,
+                                                            CornerRadius::same(6),
+                                                            fill,
+                                                        );
+                                                    }
+                                                    ui.painter().text(
+                                                        egui::pos2(
+                                                            row_rect.left() + 10.0,
+                                                            row_rect.center().y,
+                                                        ),
+                                                        Align2::LEFT_CENTER,
+                                                        text,
+                                                        mention_row_font.clone(),
+                                                        palette.primary_text,
                                                     );
                                                     if resp.hovered() {
                                                         view_state.mention_selected_idx = row_idx;
