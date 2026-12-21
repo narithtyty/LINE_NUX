@@ -90,6 +90,25 @@ pub fn compute_preview_display_size(
     base * clamp_preview_zoom(zoom)
 }
 
+/// Cursor icon for the image preview pan area:
+/// open hand when hovering a pannable (zoomed) image, grabbing while dragging.
+pub fn preview_pan_cursor_icon(
+    pannable: bool,
+    pointer_over_viewport: bool,
+    dragging: bool,
+) -> Option<CursorIcon> {
+    if !pannable {
+        return None;
+    }
+    if dragging {
+        Some(CursorIcon::Grabbing)
+    } else if pointer_over_viewport {
+        Some(CursorIcon::Grab)
+    } else {
+        None
+    }
+}
+
 /// Render a full-screen lightbox modal displaying a zoomable, saveable preview of a chat image.
 pub fn render_image_preview_modal(
     ctx: &Context,
@@ -366,9 +385,12 @@ pub fn render_image_preview_modal(
                         display_size.x.max(viewport_size.x),
                         display_size.y.max(viewport_size.y),
                     );
+                    let pannable = canvas_size.x > viewport_size.x + 0.5
+                        || canvas_size.y > viewport_size.y + 0.5;
                     ScrollArea::both()
                         .id_salt(("image_preview_scroll", &path))
                         .auto_shrink([false, false])
+                        .drag_to_scroll(true)
                         .show(ui, |ui| {
                             let (canvas_rect, _) =
                                 ui.allocate_exact_size(canvas_size, Sense::hover());
@@ -378,6 +400,26 @@ pub fn render_image_preview_modal(
                                 .fit_to_exact_size(display_size)
                                 .corner_radius(CornerRadius::same(8))
                                 .paint_at(ui, image_rect);
+
+                            // Hand cursor for panning the zoomed image; switches to a
+                            // grabbing hand while the user drags it.
+                            let viewport_rect = ui.clip_rect();
+                            let (pointer_pos, primary_down, decidedly_dragging) = ui.input(|i| {
+                                (
+                                    i.pointer.hover_pos(),
+                                    i.pointer.primary_down(),
+                                    i.pointer.is_decidedly_dragging(),
+                                )
+                            });
+                            let over_viewport = pointer_pos
+                                .is_some_and(|pos| viewport_rect.contains(pos));
+                            if let Some(icon) = preview_pan_cursor_icon(
+                                pannable,
+                                over_viewport,
+                                primary_down && decidedly_dragging,
+                            ) {
+                                ui.ctx().set_cursor_icon(icon);
+                            }
                         });
                 });
         });
@@ -412,5 +454,24 @@ mod tests {
         let small = Some(vec2(120.0, 80.0));
         assert_eq!(compute_preview_display_size(small, viewport, 1.0), vec2(120.0, 80.0));
         assert_eq!(compute_preview_display_size(small, viewport, 2.0), vec2(240.0, 160.0));
+    }
+
+    #[test]
+    fn preview_pan_cursor_shows_grab_only_when_pannable_and_hovered() {
+        assert_eq!(preview_pan_cursor_icon(false, true, false), None);
+        assert_eq!(preview_pan_cursor_icon(false, true, true), None);
+        assert_eq!(
+            preview_pan_cursor_icon(true, true, false),
+            Some(CursorIcon::Grab)
+        );
+        assert_eq!(
+            preview_pan_cursor_icon(true, true, true),
+            Some(CursorIcon::Grabbing)
+        );
+        assert_eq!(
+            preview_pan_cursor_icon(true, false, true),
+            Some(CursorIcon::Grabbing)
+        );
+        assert_eq!(preview_pan_cursor_icon(true, false, false), None);
     }
 }
