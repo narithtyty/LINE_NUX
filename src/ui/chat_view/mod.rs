@@ -1794,4 +1794,134 @@ mod tests {
         assert_composer_flow(false);
         assert_composer_flow(true);
     }
+
+    #[test]
+    fn mention_popup_geometry_inside_full_chat_view() {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(2.0);
+        let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 740.0));
+        let chat = ChatSummary {
+            chat_mid: "c_group".to_string(),
+            name: "Group".to_string(),
+            chat_type: ChatType::Group,
+            avatar_url: None,
+            avatar_local_path: None,
+            last_message_preview: String::new(),
+            last_message_at: 0,
+            unread_count: 0,
+            is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
+        };
+        let messages: Vec<ChatMessage> = [
+            ("u_andaman", "Andaman Maurel"),
+            ("u_tongpol", "Tongpol Tan VRB"),
+            ("u_ang", "Ang"),
+            ("u_woranit", "Woranit"),
+            ("u_more", "More Member"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (mid, name))| ChatMessage {
+            id: format!("m{idx}"),
+            chat_mid: chat.chat_mid.clone(),
+            sender_mid: mid.to_string(),
+            sender_name: Some(name.to_string()),
+            is_outgoing: false,
+            content: MessageContent::Text("hello".to_string()),
+            created_at: 1_700_000_000_000 + idx as i64 * 1000,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
+        })
+        .collect();
+        let palette = LinePalette::for_theme(true);
+        let mut view_state = ChatViewState::default();
+        let mut emoji_cache = ColorEmojiCache::default();
+        let mut selected_sticker_pack = 0usize;
+        let sticker_paths = HashMap::new();
+        let mut prefetched_stickers = HashSet::new();
+        let mut draft = "@".to_string();
+        let mut staged_attachment = None;
+        let mut sticker_picker_open = false;
+        let mut preview_image = ImagePreviewState::default();
+        let images_dir = PathBuf::from("/tmp");
+        let (file_picker_tx, _file_picker_rx) = std::sync::mpsc::channel();
+        let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
+        let mut rects: Vec<Rect> = Vec::new();
+        for _ in 0..3 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            };
+            let output = ctx.run(raw_input, |ctx| {
+                CentralPanel::default()
+                    .show(ctx, |ui| {
+                        // Simulate the tab bar above the chat view in the real app.
+                        let _ = ui.allocate_space(vec2(ui.available_width(), 40.0));
+                        let mut on_cmd = |_cmd: UiCommand| {};
+                        let mut on_toast = |_msg: String, _kind: ToastKind| {};
+                        render_chat_view(
+                            ui,
+                            Some(&chat),
+                            &messages,
+                            &[],
+                            &[],
+                            Some("u_me"),
+                            ChatDensity::Comfortable,
+                            false,
+                            false,
+                            &mut view_state,
+                            &[],
+                            &mut selected_sticker_pack,
+                            &sticker_paths,
+                            &mut prefetched_stickers,
+                            &palette,
+                            &mut emoji_cache,
+                            &mut draft,
+                            &mut staged_attachment,
+                            &mut sticker_picker_open,
+                            &mut preview_image,
+                            &images_dir,
+                            false,
+                            &file_picker_tx,
+                            &mut on_cmd,
+                            &mut on_toast,
+                        );
+                    });
+            });
+            texts.clear();
+            rects.clear();
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::epaint::Shape::Text(ts) => {
+                        texts.push((ts.galley.text().to_string(), ts.pos));
+                    }
+                    egui::epaint::Shape::Rect(rs) => rects.push(rs.rect),
+                    _ => {}
+                }
+            }
+        }
+        for (t, p) in &texts {
+            eprintln!("  text {p:?} {t:?}");
+        }
+        for r in &rects {
+            eprintln!("  rect {r:?} size={:?}", r.size());
+        }
+        let (_, input_pos) = texts
+            .iter()
+            .find(|(t, _)| t == "@")
+            .expect("composer input text");
+        let (_, all_pos) = texts
+            .iter()
+            .find(|(t, _)| t.contains("@All"))
+            .expect("mention popup row");
+        assert!(
+            input_pos.y - all_pos.y < 260.0,
+            "popup too high: @All y={} composer input y={}",
+            all_pos.y,
+            input_pos.y
+        );
+    }
 }

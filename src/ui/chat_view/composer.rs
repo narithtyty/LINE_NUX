@@ -673,12 +673,19 @@ pub(super) fn render_composer_panel(
                             .mention_selected_idx
                             .min(mention_len.saturating_sub(1));
                         let mut clicked_candidate: Option<usize> = None;
-                        egui::Area::new(Id::new(("mention_popup", &chat.chat_mid)))
+                        // Include the popup size in the area id: egui reuses the cached
+                        // area size as the next frame's max_rect, so a new id whenever the
+                        // list resizes guarantees the popup is never clipped to an older
+                        // smaller height.
+                        let popup_area_id = Id::new((
+                            "mention_popup",
+                            &chat.chat_mid,
+                            mention_popup_w.to_bits(),
+                            mention_popup_h.to_bits(),
+                        ));
+                        egui::Area::new(popup_area_id)
                             .order(egui::Order::Foreground)
                             .fixed_pos(mention_popup_pos)
-                            // Anchor exactly above the composer; egui's default area
-                            // constraint uses the previous frame's cached size and can
-                            // jump upward after the suggestion list shrinks.
                             .constrain(false)
                             .default_size(vec2(mention_popup_w, mention_popup_h))
                             .show(ui.ctx(), |ui| {
@@ -1420,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn mention_popup_stays_above_composer_after_list_shrinks() {
+    fn mention_popup_stays_above_composer_after_list_grows() {
         let ctx = egui::Context::default();
         let group = chat("c_group", "Group", ChatType::Group);
         let mut messages = vec![msg("1", "u_andaman", Some("Andaman Maurel"))];
@@ -1445,12 +1452,13 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut cmds: Vec<UiCommand> = Vec::new();
         let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
+        let mut popup_rects: Vec<Rect> = Vec::new();
 
-        // First render the full 6-row popup (caches the larger area size), then shrink
-        // the list the way selecting/removing a mention does.
-        for (frame, candidates) in [&many_candidates, &many_candidates]
+        // Reproduce selecting a mention (short 2-row list), removing it, then reopening
+        // the full 6-row list. The area must not stay clipped to the old small height.
+        for (frame, candidates) in [&few_candidates, &few_candidates]
             .into_iter()
-            .chain([&few_candidates, &few_candidates])
+            .chain([&many_candidates, &many_candidates])
             .enumerate()
         {
             let raw_input = egui::RawInput {
@@ -1479,9 +1487,16 @@ mod tests {
             });
             if frame >= 2 {
                 texts.clear();
+                popup_rects.clear();
                 for clipped in &output.shapes {
-                    if let egui::epaint::Shape::Text(ts) = &clipped.shape {
-                        texts.push((ts.galley.text().to_string(), ts.pos));
+                    match &clipped.shape {
+                        egui::epaint::Shape::Text(ts) => {
+                            texts.push((ts.galley.text().to_string(), ts.pos));
+                        }
+                        egui::epaint::Shape::Rect(rs) if rs.rect.width() < 420.0 => {
+                            popup_rects.push(rs.rect);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1490,23 +1505,29 @@ mod tests {
             .iter()
             .find(|(t, _)| t == "@")
             .expect("composer input text");
-        let (_, all_pos) = texts
-            .iter()
-            .find(|(t, _)| t.contains("@All"))
-            .expect("mention popup row");
         let (_, andaman_pos) = texts
             .iter()
             .find(|(t, _)| t.contains("@Andaman"))
             .expect("mention popup row");
+        let popup_rect = popup_rects
+            .iter()
+            .copied()
+            .max_by(|a, b| {
+                (a.width() * a.height())
+                    .partial_cmp(&(b.width() * b.height()))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("popup frame rect");
         eprintln!(
-            "composer input pos={comp_pos:?} @All pos={all_pos:?} @Andaman pos={andaman_pos:?}"
+            "composer input pos={comp_pos:?} @Andaman pos={andaman_pos:?} popup_rect={popup_rect:?}"
         );
-        // In normal layout the second row sits ~46pt above the composer input text.
-        // A stale cached-area constraint would push it much higher.
         assert!(
-            comp_pos.y - andaman_pos.y < 60.0,
-            "popup should stay just above the composer; popup row y={} composer input y={}",
-            andaman_pos.y,
+            popup_rect.height() > 180.0,
+            "popup should grow to the full 6-row height, got {popup_rect:?}"
+        );
+        assert!(
+            comp_pos.y - popup_rect.bottom() < 40.0,
+            "popup bottom should sit directly above the composer, popup={popup_rect:?} composer_y={}",
             comp_pos.y
         );
     }
