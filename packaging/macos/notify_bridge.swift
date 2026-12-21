@@ -7,6 +7,12 @@ public typealias LineNuxClickCallback = @convention(c) (UnsafePointer<CChar>?) -
 /// Notification banners/entries are automatically removed after this delay.
 private let lineNuxAutoHideDelay: TimeInterval = 8.0
 
+private let lineNuxStateLock = NSLock()
+private var lineNuxAuthorized = false
+/// Generation counter per notification identifier so a newer message in the same
+/// chat replaces the older notification without the old auto-hide timer removing it.
+private var lineNuxGenerations: [String: Int] = [:]
+
 private final class LineNuxNotifyDelegate: NSObject, UNUserNotificationCenterDelegate {
     var onClick: LineNuxClickCallback?
 
@@ -48,9 +54,41 @@ public func lineNuxNotifyInit(_ callback: LineNuxClickCallback?) {
         delegate.onClick = callback
         lineNuxDelegate = delegate
         center.delegate = delegate
-        center.requestAuthorization(options: [.alert, .sound]) { _, error in
+        center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+            lineNuxStateLock.lock()
+            lineNuxAuthorized = granted
+            lineNuxStateLock.unlock()
             if let error = error {
                 NSLog("LINE_NUX notification authorization error: \(error)")
+            }
+            center.getNotificationSettings { settings in
+                lineNuxStateLock.lock()
+                lineNuxAuthorized = settings.authorizationStatus == .authorized
+                    || settings.authorizationStatus == .provisional
+                lineNuxStateLock.unlock()
+            }
+        }
+    }
+}
+
+@_cdecl("line_nux_notify_is_authorized")
+public func lineNuxNotifyIsAuthorized() -> Int32 {
+    lineNuxStateLock.lock()
+    let authorized = lineNuxAuthorized
+    lineNuxStateLock.unlock()
+    return authorized ? 1 : 0
+}
+
+@_cdecl("line_nux_notify_open_settings")
+public func lineNuxNotifyOpenSettings() {
+    DispatchQueue.main.async {
+        let urls = [
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?io.linenux.line-nux",
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+        ]
+        for raw in urls {
+            if let url = URL(string: raw), NSWorkspace.shared.open(url) {
+                break
             }
         }
     }
@@ -70,10 +108,18 @@ public func lineNuxNotifyPost(
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
+        let identifier: String
         if !chatMid.isEmpty {
             content.userInfo = ["chat_mid": chatMid]
+            // One live notification per chat: newer messages replace the older banner.
+            identifier = "line-nux-chat-\(chatMid)"
+            content.threadIdentifier = chatMid
+        } else {
+            identifier = "line-nux-\(UUID().uuidString)"
         }
-        let identifier = "line-nux-\(UUID().uuidString)"
+        let generation = (lineNuxGenerations[identifier] ?? 0) + 1
+        lineNuxGenerations[identifier] = generation
+
         let request = UNNotificationRequest(
             identifier: identifier,
             content: content,
@@ -86,7 +132,10 @@ public func lineNuxNotifyPost(
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + lineNuxAutoHideDelay) {
-            center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            if lineNuxGenerations[identifier] == generation {
+                lineNuxGenerations.removeValue(forKey: identifier)
+                center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            }
         }
     }
 }

@@ -44,6 +44,31 @@ pub fn drain_clicked_notification_chats() -> Vec<String> {
     }
 }
 
+/// Whether OS desktop notifications are currently authorized.
+/// Returns `true` when the platform cannot report authorization (e.g. Linux portal).
+pub fn desktop_notifications_authorized() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_notify::is_authorized().unwrap_or(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Open the OS notification settings for LINE_NUX. Returns `true` if requested.
+pub fn open_desktop_notification_settings() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_notify::open_settings()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Initialize OS notification click handling once when the backend worker starts.
 pub fn init_desktop_notification_listener(rt: &tokio::runtime::Handle) {
     #[cfg(target_os = "macos")]
@@ -70,6 +95,8 @@ mod macos_notify {
     struct NotifyApi {
         init: unsafe extern "C" fn(Option<ClickCallback>),
         post: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char),
+        is_authorized: Option<unsafe extern "C" fn() -> i32>,
+        open_settings: Option<unsafe extern "C" fn()>,
     }
     unsafe impl Send for NotifyApi {}
     unsafe impl Sync for NotifyApi {}
@@ -100,6 +127,8 @@ mod macos_notify {
     fn load_api() -> Option<NotifyApi> {
         let init_sym = CString::new("line_nux_notify_init").ok()?;
         let post_sym = CString::new("line_nux_notify_post").ok()?;
+        let auth_sym = CString::new("line_nux_notify_is_authorized").ok()?;
+        let open_sym = CString::new("line_nux_notify_open_settings").ok()?;
         for path in candidates() {
             if !path.is_file() {
                 continue;
@@ -121,8 +150,27 @@ mod macos_notify {
                     std::mem::transmute(init_ptr);
                 let post: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) =
                     std::mem::transmute(post_ptr);
+                let auth_ptr = dlsym(handle, auth_sym.as_ptr());
+                let is_authorized = if auth_ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(
+                        auth_ptr,
+                    ))
+                };
+                let open_ptr = dlsym(handle, open_sym.as_ptr());
+                let open_settings = if open_ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(open_ptr))
+                };
                 tracing::debug!(path = %path.display(), "Loaded macOS notification bridge");
-                return Some(NotifyApi { init, post });
+                return Some(NotifyApi {
+                    init,
+                    post,
+                    is_authorized,
+                    open_settings,
+                });
             }
         }
         None
@@ -147,6 +195,25 @@ mod macos_notify {
                 (api.init)(Some(on_click));
             }
         }
+    }
+
+    pub(super) fn is_authorized() -> Option<bool> {
+        let api = api()?;
+        let f = api.is_authorized?;
+        Some(unsafe { f() != 0 })
+    }
+
+    pub(super) fn open_settings() -> bool {
+        let Some(api) = api() else {
+            return false;
+        };
+        let Some(f) = api.open_settings else {
+            return false;
+        };
+        unsafe {
+            f();
+        }
+        true
     }
 
     pub(super) fn post(title: &str, body: &str, chat_mid: Option<&str>) -> bool {

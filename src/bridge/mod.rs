@@ -1545,6 +1545,16 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
             };
             let worker = ctx.clone();
             tokio::spawn(async move {
+                if !crate::media::notify::desktop_notifications_authorized() {
+                    let opened = crate::media::notify::open_desktop_notification_settings();
+                    let message = if opened {
+                        "การแจ้งเตือนถูกปิดอยู่: เปิดการตั้งค่าระบบแล้ว กรุณาเปิดอนุญาต LINE_NUX"
+                    } else {
+                        "การแจ้งเตือนถูกปิดอยู่: กรุณาเปิดในการตั้งค่าระบบ > การแจ้งเตือน > LINE_NUX"
+                    };
+                    worker.emit(BackendEvent::ErrorToast(message.to_string()));
+                    return;
+                }
                 match send_desktop_notification("LINE_NUX", body, None, None).await {
                     Ok(()) => {
                         worker.emit(BackendEvent::InfoToast(
