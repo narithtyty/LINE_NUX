@@ -11,7 +11,9 @@ use egui::{
 };
 use tracing::warn;
 
-use crate::domain::{ChatMessage, ChatSummary, ChatType, TextMentionSpan, UiCommand};
+use crate::domain::{
+    ChatMessage, ChatSummary, ChatType, OutgoingAttachment, TextMentionSpan, UiCommand,
+};
 use crate::ui::emoji::ColorEmojiCache;
 use crate::ui::file_uri;
 use crate::ui::icons::{self, IconKind};
@@ -281,7 +283,7 @@ pub(super) fn render_composer_panel(
     palette: &LinePalette,
     draft: &mut String,
     mention_candidates: &[MentionCandidate],
-    staged_attachment: &mut Option<StagedAttachment>,
+    staged_attachments: &mut Vec<StagedAttachment>,
     sticker_picker_open: &mut bool,
     images_dir: &Path,
     file_picker_tx: &Sender<(String, StagedAttachment)>,
@@ -351,7 +353,7 @@ pub(super) fn render_composer_panel(
                 Stroke::new(1.0_f32, palette.border),
             );
 
-            let can_enter_send_staged = staged_attachment.is_some()
+            let can_enter_send_staged = !staged_attachments.is_empty()
                 && draft.trim().is_empty()
                 && !ui.ctx().wants_keyboard_input();
 
@@ -453,13 +455,13 @@ pub(super) fn render_composer_panel(
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
 
-                            // Paperclip: non-blocking general file dialog
+                            // Paperclip: non-blocking general file dialog (multiple files)
                             if icons::icon_button(
                                 ui,
                                 IconKind::Paperclip,
                                 34.0,
                                 18.0,
-                                "แนบไฟล์",
+                                "แนบไฟล์ (เลือกได้หลายไฟล์)",
                                 false,
                                 palette,
                             )
@@ -469,20 +471,25 @@ pub(super) fn render_composer_panel(
                                 let chat_mid = chat.chat_mid.clone();
                                 let ctx = ui.ctx().clone();
                                 std::thread::spawn(move || {
-                                    if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                        let _ = tx.send((chat_mid, StagedAttachment::File(path)));
+                                    if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                        for path in paths {
+                                            let _ = tx.send((
+                                                chat_mid.clone(),
+                                                StagedAttachment::File(path),
+                                            ));
+                                        }
                                         ctx.request_repaint();
                                     }
                                 });
                             }
 
-                            // Image: non-blocking image file dialog
+                            // Image: non-blocking image file dialog (multiple images)
                             if icons::icon_button(
                                 ui,
                                 IconKind::Image,
                                 34.0,
                                 18.0,
-                                "ส่งรูปภาพ",
+                                "ส่งรูปภาพ (เลือกได้หลายรูป)",
                                 false,
                                 palette,
                             )
@@ -492,12 +499,16 @@ pub(super) fn render_composer_panel(
                                 let chat_mid = chat.chat_mid.clone();
                                 let ctx = ui.ctx().clone();
                                 std::thread::spawn(move || {
-                                    if let Some(path) = rfd::FileDialog::new()
+                                    if let Some(paths) = rfd::FileDialog::new()
                                         .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                                        .pick_file()
+                                        .pick_files()
                                     {
-                                        let _ =
-                                            tx.send((chat_mid, StagedAttachment::from_path(path)));
+                                        for path in paths {
+                                            let _ = tx.send((
+                                                chat_mid.clone(),
+                                                StagedAttachment::from_path(path),
+                                            ));
+                                        }
                                         ctx.request_repaint();
                                     }
                                 });
@@ -781,7 +792,7 @@ pub(super) fn render_composer_panel(
                     }
 
                     // Right circular Paper Plane Send Button (42x42)
-                    let can_send = !draft.trim().is_empty() || staged_attachment.is_some();
+                    let can_send = !draft.trim().is_empty() || !staged_attachments.is_empty();
                     let (send_fill, send_hover, send_icon_color) = if can_send {
                         (palette.accent, palette.accent_hover, palette.on_accent)
                     } else {
@@ -817,7 +828,7 @@ pub(super) fn render_composer_panel(
             );
 
             // Atomic send guard
-            if trigger_send && (!draft.trim().is_empty() || staged_attachment.is_some()) {
+            if trigger_send && (!draft.trim().is_empty() || !staged_attachments.is_empty()) {
                 let text = draft.trim().to_string();
                 if !text.is_empty() {
                     draft.clear();
@@ -841,20 +852,23 @@ pub(super) fn render_composer_panel(
                         mentions,
                     });
                 }
-                if let Some(att) = staged_attachment.take() {
-                    match att {
-                        StagedAttachment::Image(file_path) => {
-                            on_cmd(UiCommand::SendImage {
-                                chat_mid: chat.chat_mid.clone(),
-                                file_path,
-                            });
-                        }
-                        StagedAttachment::File(file_path) => {
-                            on_cmd(UiCommand::SendFile {
-                                chat_mid: chat.chat_mid.clone(),
-                                file_path,
-                            });
-                        }
+                if !staged_attachments.is_empty() {
+                    let items: Vec<OutgoingAttachment> = std::mem::take(staged_attachments)
+                        .into_iter()
+                        .map(|att| match att {
+                            StagedAttachment::Image(file_path) => {
+                                OutgoingAttachment::Image(file_path)
+                            }
+                            StagedAttachment::File(file_path) => {
+                                OutgoingAttachment::File(file_path)
+                            }
+                        })
+                        .collect();
+                    if !items.is_empty() {
+                        on_cmd(UiCommand::SendAttachments {
+                            chat_mid: chat.chat_mid.clone(),
+                            items,
+                        });
                     }
                 }
             }
@@ -970,18 +984,17 @@ pub(super) fn render_reply_preview_bar(
 pub(super) fn render_staged_attachment_strip(
     ui: &mut Ui,
     chat_mid: &str,
-    staged_attachment: &mut Option<StagedAttachment>,
+    staged_attachments: &mut Vec<StagedAttachment>,
     palette: &LinePalette,
     on_cmd: &mut dyn FnMut(UiCommand),
 ) {
-    let Some(staged) = staged_attachment.clone() else {
+    if staged_attachments.is_empty() {
         return;
-    };
+    }
 
-    let mut send_staged = false;
-    let mut cancel_staged = false;
-    let is_image = matches!(staged, StagedAttachment::Image(_));
-    let staged_path = staged.path().to_path_buf();
+    let mut send_all = false;
+    let mut cancel_all = false;
+    let mut remove_idx: Option<usize> = None;
 
     TopBottomPanel::bottom("chat_staged_attachment_bar")
         .frame(
@@ -992,107 +1005,153 @@ pub(super) fn render_staged_attachment_strip(
         )
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                if is_image {
-                    ui.add(
-                        Image::new(file_uri(&staged_path))
-                            .fit_to_exact_size(vec2(52.0, 52.0))
-                            .corner_radius(CornerRadius::same(8)),
-                    );
-                } else {
-                    let ext_badge = staged_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.chars().take(4).collect::<String>().to_ascii_uppercase())
-                        .unwrap_or_else(|| "FILE".to_string());
-                    Frame::new()
-                        .fill(palette.card_bg)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .show(ui, |ui| {
-                            let (badge_rect, _) =
-                                ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
-                            ui.painter().text(
-                                badge_rect.center(),
-                                Align2::CENTER_CENTER,
-                                ext_badge,
-                                FontId::proportional(13.0),
-                                palette.accent,
-                            );
-                        });
-                }
-
-                ui.add_space(8.0);
-
-                let file_name = staged_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(if is_image { "image" } else { "file" });
-
-                let subtitle = if is_image {
-                    "พร้อมส่งรูปภาพ — กด Enter หรือคลิก \"ส่งรูป\"".to_string()
-                } else {
-                    let size_prefix = std::fs::metadata(&staged_path)
-                        .map(|m| format!("{}  •  ", format_file_size(m.len())))
-                        .unwrap_or_default();
-                    format!("{size_prefix}พร้อมส่งไฟล์ — กด Enter หรือคลิก \"ส่งไฟล์\"")
-                };
-
-                let action_label = if is_image { "ส่งรูป" } else { "ส่งไฟล์" };
-
+                ui.label(
+                    RichText::new(format!("ไฟล์แนบ {} รายการ", staged_attachments.len()))
+                        .strong()
+                        .color(palette.primary_text),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("ยกเลิก").clicked() {
-                        cancel_staged = true;
+                    if ui.button("ยกเลิกทั้งหมด").clicked() {
+                        cancel_all = true;
                     }
-                    let send_att_btn = Button::new(
-                        RichText::new(action_label)
-                            .strong()
-                            .color(palette.on_accent),
+                    let label = if staged_attachments.len() > 1 {
+                        "ส่งทั้งหมด"
+                    } else {
+                        "ส่งไฟล์แนบ"
+                    };
+                    let send_btn = Button::new(
+                        RichText::new(label).strong().color(palette.on_accent),
                     )
                     .fill(palette.accent);
-                    if ui.add(send_att_btn).clicked() {
-                        send_staged = true;
+                    if ui.add(send_btn).clicked() {
+                        send_all = true;
                     }
-
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.vertical(|ui| {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(file_name)
-                                        .strong()
-                                        .color(palette.primary_text),
-                                )
-                                .truncate(),
-                            );
-                            ui.label(
-                                RichText::new(subtitle)
-                                    .small()
-                                    .color(palette.muted_text),
-                            );
-                        });
-                    });
                 });
             });
+            ui.add_space(6.0);
+
+            ScrollArea::horizontal()
+                .id_salt(("staged_attachment_scroll", chat_mid))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for (idx, staged) in staged_attachments.iter().enumerate() {
+                            let is_image = matches!(staged, StagedAttachment::Image(_));
+                            let path = staged.path();
+                            Frame::new()
+                                .fill(palette.card_bg)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if is_image {
+                                            ui.add(
+                                                Image::new(file_uri(path))
+                                                    .fit_to_exact_size(vec2(44.0, 44.0))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                            );
+                                        } else {
+                                            let ext_badge = path
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .filter(|s| !s.is_empty())
+                                                .map(|s| {
+                                                    s.chars().take(4).collect::<String>().to_ascii_uppercase()
+                                                })
+                                                .unwrap_or_else(|| "FILE".to_string());
+                                            Frame::new()
+                                                .fill(palette.surface_subtle)
+                                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .show(ui, |ui| {
+                                                    let (badge_rect, _) = ui.allocate_exact_size(
+                                                        vec2(44.0, 44.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    ui.painter().text(
+                                                        badge_rect.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        ext_badge,
+                                                        FontId::proportional(12.0),
+                                                        palette.accent,
+                                                    );
+                                                });
+                                        }
+
+                                        ui.vertical(|ui| {
+                                            let file_name = path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or(if is_image { "image" } else { "file" });
+                                            ui.scope(|ui| {
+                                                ui.set_max_width(140.0);
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(file_name)
+                                                            .strong()
+                                                            .color(palette.primary_text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                            let size = std::fs::metadata(path)
+                                                .map(|m| format_file_size(m.len()))
+                                                .unwrap_or_default();
+                                            let subtitle = if is_image {
+                                                format!("รูปภาพ  •  {size}")
+                                            } else {
+                                                size
+                                            };
+                                            ui.label(
+                                                RichText::new(subtitle)
+                                                    .small()
+                                                    .color(palette.muted_text),
+                                            );
+                                        });
+
+                                        if icons::icon_button(
+                                            ui,
+                                            IconKind::Close,
+                                            22.0,
+                                            11.0,
+                                            "เอาไฟล์นี้ออกจากรายการ",
+                                            false,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                });
         });
 
-    if send_staged {
-        *staged_attachment = None;
-        match staged {
-            StagedAttachment::Image(file_path) => {
-                on_cmd(UiCommand::SendImage {
-                    chat_mid: chat_mid.to_string(),
-                    file_path,
-                });
-            }
-            StagedAttachment::File(file_path) => {
-                on_cmd(UiCommand::SendFile {
-                    chat_mid: chat_mid.to_string(),
-                    file_path,
-                });
-            }
+    if let Some(idx) = remove_idx {
+        if idx < staged_attachments.len() {
+            staged_attachments.remove(idx);
         }
-    } else if cancel_staged {
-        *staged_attachment = None;
+    } else if cancel_all {
+        staged_attachments.clear();
+    } else if send_all {
+        let items: Vec<OutgoingAttachment> = std::mem::take(staged_attachments)
+            .into_iter()
+            .map(|att| match att {
+                StagedAttachment::Image(file_path) => OutgoingAttachment::Image(file_path),
+                StagedAttachment::File(file_path) => OutgoingAttachment::File(file_path),
+            })
+            .collect();
+        if !items.is_empty() {
+            on_cmd(UiCommand::SendAttachments {
+                chat_mid: chat_mid.to_string(),
+                items,
+            });
+        }
     }
 }
 
@@ -1447,7 +1506,7 @@ mod tests {
         let palette = LinePalette::for_theme(false);
         let mut draft = "@".to_string();
         let mut view_state = ChatViewState::default();
-        let mut staged: Option<StagedAttachment> = None;
+        let mut staged: Vec<StagedAttachment> = Vec::new();
         let mut sticker_open = false;
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut cmds: Vec<UiCommand> = Vec::new();

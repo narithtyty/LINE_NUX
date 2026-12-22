@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 use crate::config::AppPaths;
 use crate::domain::{
     AuthState, BackendEvent, ChatMessage, ChatSummary, ChatType, DesktopNotificationConfig,
-    MediaKind, MessageContent, NotificationSoundConfig, UiCommand,
+    MediaKind, MessageContent, NotificationSoundConfig, OutgoingAttachment, UiCommand,
 };
 use crate::media::notify::{
     drain_clicked_notification_chats, init_desktop_notification_listener,
@@ -684,6 +684,114 @@ pub fn spawn_backend(
     Ok(BridgeHandle { cmd_tx, evt_rx })
 }
 
+async fn send_outgoing_image_message(
+    worker: &WorkerCtx,
+    chat_mid: &str,
+    file_path: &std::path::Path,
+) -> Result<()> {
+    let mut msg = worker.backend.send_image(chat_mid, file_path).await?;
+    let mut cached_path_opt = None;
+    match worker.media.copy_outgoing_image(&msg.id, file_path).await {
+        Ok(cached_path) => {
+            msg.content = MessageContent::Image {
+                message_id: msg.id.clone(),
+                local_path: Some(cached_path.clone()),
+            };
+            cached_path_opt = Some(cached_path);
+        }
+        Err(err) => {
+            warn!("Failed to copy outgoing image to cache: {err}");
+        }
+    }
+    let to_save = msg.clone();
+    if let Err(err) = worker.with_store(move |s| s.upsert_message(&to_save)).await {
+        warn!("Failed to store outgoing image message: {err}");
+    }
+    if let Some(cached_path) = cached_path_opt {
+        worker.emit(BackendEvent::MediaReady {
+            key: format!("img:{}", msg.id),
+            local_path: cached_path,
+        });
+    }
+    worker.emit(BackendEvent::MessageReceived(msg));
+    Ok(())
+}
+
+async fn send_outgoing_file_message(
+    worker: &WorkerCtx,
+    chat_mid: &str,
+    file_path: &std::path::Path,
+) -> Result<()> {
+    let mut msg = worker.backend.send_file(chat_mid, file_path).await?;
+    let (file_name, file_size) = match &msg.content {
+        MessageContent::File {
+            file_name,
+            file_size,
+            ..
+        } => (file_name.clone(), *file_size),
+        _ => (
+            file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file")
+                .to_string(),
+            0,
+        ),
+    };
+
+    let mut cached_path_opt = None;
+    match tokio::fs::read(file_path).await {
+        Ok(bytes) if !bytes.is_empty() => {
+            match worker
+                .media
+                .save_media_file(&msg.id, MediaKind::File, Some(&file_name), &bytes)
+                .await
+            {
+                Ok(cached_path) => {
+                    msg.content = MessageContent::File {
+                        message_id: msg.id.clone(),
+                        file_name: file_name.clone(),
+                        file_size: if file_size > 0 {
+                            file_size
+                        } else {
+                            bytes.len() as u64
+                        },
+                        local_path: Some(cached_path.clone()),
+                    };
+                    cached_path_opt = Some(cached_path);
+                }
+                Err(err) => {
+                    warn!(
+                        "Failed to cache outgoing file {}: {err}",
+                        file_path.display()
+                    );
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(
+                "Failed to read outgoing file {} for caching: {err}",
+                file_path.display()
+            );
+        }
+    }
+
+    let to_save = msg.clone();
+    if let Err(err) = worker.with_store(move |s| s.upsert_message(&to_save)).await {
+        warn!("Failed to store outgoing file message: {err}");
+    }
+    if let Some(cached_path) = cached_path_opt {
+        worker.emit(BackendEvent::MediaReady {
+            key: format!("media:{}", msg.id),
+            local_path: cached_path,
+        });
+    }
+    worker.emit(BackendEvent::MessageReceived(msg));
+    Ok(())
+}
+
 async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, cmd: UiCommand) {
     match cmd {
         UiCommand::RestoreSession => {
@@ -1062,33 +1170,8 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
             ctx.emit(BackendEvent::InfoToast("กำลังส่งรูปภาพ...".to_string()));
             let worker = ctx.clone();
             tokio::spawn(async move {
-                match worker.backend.send_image(&chat_mid, &file_path).await {
-                    Ok(mut msg) => {
-                        let mut cached_path_opt = None;
-                        match worker.media.copy_outgoing_image(&msg.id, &file_path).await {
-                            Ok(cached_path) => {
-                                msg.content = MessageContent::Image {
-                                    message_id: msg.id.clone(),
-                                    local_path: Some(cached_path.clone()),
-                                };
-                                cached_path_opt = Some(cached_path);
-                            }
-                            Err(err) => {
-                                warn!("Failed to copy outgoing image to cache: {err}");
-                            }
-                        }
-                        let to_save = msg.clone();
-                        if let Err(err) = worker.with_store(move |s| s.upsert_message(&to_save)).await
-                        {
-                            warn!("Failed to store outgoing image message: {err}");
-                        }
-                        if let Some(cached_path) = cached_path_opt {
-                            worker.emit(BackendEvent::MediaReady {
-                                key: format!("img:{}", msg.id),
-                                local_path: cached_path,
-                            });
-                        }
-                        worker.emit(BackendEvent::MessageReceived(msg));
+                match send_outgoing_image_message(&worker, &chat_mid, &file_path).await {
+                    Ok(()) => {
                         worker.emit_cached_chats().await;
                         worker.emit(BackendEvent::InfoToast("ส่งรูปภาพแล้ว".to_string()));
                     }
@@ -1108,80 +1191,8 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
             ctx.emit(BackendEvent::InfoToast("กำลังส่งไฟล์...".to_string()));
             let worker = ctx.clone();
             tokio::spawn(async move {
-                match worker.backend.send_file(&chat_mid, &file_path).await {
-                    Ok(mut msg) => {
-                        let (file_name, file_size) = match &msg.content {
-                            MessageContent::File {
-                                file_name,
-                                file_size,
-                                ..
-                            } => (file_name.clone(), *file_size),
-                            _ => (
-                                file_path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("file")
-                                    .to_string(),
-                                0,
-                            ),
-                        };
-
-                        let mut cached_path_opt = None;
-                        match tokio::fs::read(&file_path).await {
-                            Ok(bytes) if !bytes.is_empty() => {
-                                match worker
-                                    .media
-                                    .save_media_file(
-                                        &msg.id,
-                                        MediaKind::File,
-                                        Some(&file_name),
-                                        &bytes,
-                                    )
-                                    .await
-                                {
-                                    Ok(cached_path) => {
-                                        msg.content = MessageContent::File {
-                                            message_id: msg.id.clone(),
-                                            file_name: file_name.clone(),
-                                            file_size: if file_size > 0 {
-                                                file_size
-                                            } else {
-                                                bytes.len() as u64
-                                            },
-                                            local_path: Some(cached_path.clone()),
-                                        };
-                                        cached_path_opt = Some(cached_path);
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            "Failed to cache outgoing file {}: {err}",
-                                            file_path.display()
-                                        );
-                                    }
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                warn!(
-                                    "Failed to read outgoing file {} for caching: {err}",
-                                    file_path.display()
-                                );
-                            }
-                        }
-
-                        let to_save = msg.clone();
-                        if let Err(err) = worker.with_store(move |s| s.upsert_message(&to_save)).await
-                        {
-                            warn!("Failed to store outgoing file message: {err}");
-                        }
-                        if let Some(cached_path) = cached_path_opt {
-                            worker.emit(BackendEvent::MediaReady {
-                                key: format!("media:{}", msg.id),
-                                local_path: cached_path,
-                            });
-                        }
-                        worker.emit(BackendEvent::MessageReceived(msg));
+                match send_outgoing_file_message(&worker, &chat_mid, &file_path).await {
+                    Ok(()) => {
                         worker.emit_cached_chats().await;
                         worker.emit(BackendEvent::InfoToast("ส่งไฟล์แล้ว".to_string()));
                     }
@@ -1190,6 +1201,55 @@ async fn handle_command(ctx: &WorkerCtx, active_chat_mid: &mut Option<String>, c
                             "Failed to send file: {err}"
                         )));
                     }
+                }
+            });
+        }
+
+        UiCommand::SendAttachments { chat_mid, items } => {
+            if items.is_empty() {
+                return;
+            }
+            let total = items.len();
+            let start_toast = if total == 1 {
+                "กำลังส่งไฟล์แนบ...".to_string()
+            } else {
+                format!("กำลังส่ง {total} ไฟล์...")
+            };
+            ctx.emit(BackendEvent::InfoToast(start_toast));
+            let worker = ctx.clone();
+            tokio::spawn(async move {
+                let mut failed = 0usize;
+                for item in items {
+                    let result = match &item {
+                        OutgoingAttachment::Image(path) => {
+                            send_outgoing_image_message(&worker, &chat_mid, path).await
+                        }
+                        OutgoingAttachment::File(path) => {
+                            send_outgoing_file_message(&worker, &chat_mid, path).await
+                        }
+                    };
+                    if let Err(err) = result {
+                        failed += 1;
+                        let path = match &item {
+                            OutgoingAttachment::Image(p) | OutgoingAttachment::File(p) => p,
+                        };
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        worker.emit(BackendEvent::ErrorToast(format!(
+                            "ส่งไฟล์แนบ {name} ไม่สำเร็จ: {err}"
+                        )));
+                    }
+                }
+                worker.emit_cached_chats().await;
+                if failed == 0 {
+                    let done = if total == 1 {
+                        "ส่งไฟล์แนบแล้ว".to_string()
+                    } else {
+                        format!("ส่งไฟล์แนบแล้ว {total} ไฟล์")
+                    };
+                    worker.emit(BackendEvent::InfoToast(done));
                 }
             });
         }
@@ -2535,6 +2595,81 @@ mod tests {
             other => anyhow::bail!("unexpected stored content: {other:?}"),
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_attachments_batch_sends_multiple_files_and_images_in_order() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = test_paths(tmp.path());
+        let img_path = tmp.path().join("photo.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nmock-image-bytes")?;
+        let file_a = tmp.path().join("a.pdf");
+        std::fs::write(&file_a, b"%PDF-1.4\nA\n")?;
+        let file_b = tmp.path().join("b.txt");
+        std::fs::write(&file_b, b"hello")?;
+
+        let backend: Arc<dyn LineBackend> = Arc::new(MockLineBackend::new(true));
+        let bridge = spawn_backend(
+            &tokio::runtime::Handle::current(),
+            backend,
+            paths.clone(),
+            Arc::new(|| {}),
+        )?;
+
+        bridge.send(UiCommand::StartQrLogin);
+        let mut events = Vec::new();
+        assert!(
+            wait_for_event(&bridge, &mut events, Duration::from_secs(3), |evts| {
+                evts.iter()
+                    .any(|e| matches!(e, BackendEvent::ChatsLoaded(chats) if !chats.is_empty()))
+            })
+            .await
+        );
+
+        events.clear();
+        bridge.send(UiCommand::SendAttachments {
+            chat_mid: "u_mint".to_string(),
+            items: vec![
+                OutgoingAttachment::Image(img_path.clone()),
+                OutgoingAttachment::File(file_a.clone()),
+                OutgoingAttachment::File(file_b.clone()),
+            ],
+        });
+
+        let ok = wait_for_event(&bridge, &mut events, Duration::from_secs(5), |evts| {
+            let outgoing: Vec<&ChatMessage> = evts
+                .iter()
+                .filter_map(|e| match e {
+                    BackendEvent::MessageReceived(m) if m.is_outgoing => Some(m),
+                    _ => None,
+                })
+                .collect();
+            let has_done = evts.iter().any(|e| {
+                matches!(e, BackendEvent::InfoToast(t) if t.contains("ส่งไฟล์แนบแล้ว 3 ไฟล์"))
+            });
+            outgoing.len() >= 3
+                && has_done
+                && matches!(outgoing[0].content, MessageContent::Image { .. })
+                && matches!(
+                    &outgoing[1].content,
+                    MessageContent::File { file_name, .. } if file_name == "a.pdf"
+                )
+                && matches!(
+                    &outgoing[2].content,
+                    MessageContent::File { file_name, .. } if file_name == "b.txt"
+                )
+        })
+        .await;
+        assert!(ok, "expected ordered batch of 3 attachments, got {events:?}");
+
+        let store = SqliteStore::open(&paths.db_path)?;
+        let msgs = store.list_messages_paged("u_mint", None, 20)?;
+        let saved_outgoing = msgs
+            .iter()
+            .filter(|m| m.is_outgoing && !matches!(m.content, MessageContent::Text(_)))
+            .count();
+        assert!(saved_outgoing >= 3, "expected 3 persisted outgoing attachments");
         Ok(())
     }
 

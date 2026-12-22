@@ -292,7 +292,7 @@ pub fn render_chat_view(
     palette: &LinePalette,
     emoji_cache: &mut ColorEmojiCache,
     draft: &mut String,
-    staged_attachment: &mut Option<StagedAttachment>,
+    staged_attachments: &mut Vec<StagedAttachment>,
     sticker_picker_open: &mut bool,
     preview_image: &mut ImagePreviewState,
     images_dir: &Path,
@@ -351,11 +351,20 @@ pub fn render_chat_view(
         }
     }
 
-    // Handle dropped files onto the active chat window (supports both images and any general file)
+    // Handle dropped files onto the active chat window (supports multiple images/files)
     let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
     if !dropped_files.is_empty() {
-        if let Some(path) = dropped_files.iter().filter_map(|f| f.path.as_ref()).next() {
-            *staged_attachment = Some(StagedAttachment::from_path(path.clone()));
+        let paths: Vec<PathBuf> = dropped_files
+            .iter()
+            .filter_map(|f| f.path.clone())
+            .collect();
+        if !paths.is_empty() {
+            for path in paths {
+                let attachment = StagedAttachment::from_path(path);
+                if !staged_attachments.contains(&attachment) {
+                    staged_attachments.push(attachment);
+                }
+            }
         } else {
             on_toast(
                 "ไม่สามารถอ่านพาธไฟล์ที่ลากวางได้".to_string(),
@@ -901,7 +910,7 @@ pub fn render_chat_view(
         palette,
         draft,
         &mention_candidates,
-        staged_attachment,
+        staged_attachments,
         sticker_picker_open,
         images_dir,
         file_picker_tx,
@@ -915,7 +924,7 @@ pub fn render_chat_view(
     composer::render_staged_attachment_strip(
         ui,
         &chat.chat_mid,
-        staged_attachment,
+        staged_attachments,
         palette,
         on_cmd,
     );
@@ -1585,7 +1594,7 @@ mod tests {
         let sticker_paths = HashMap::new();
         let mut prefetched_stickers = HashSet::new();
         let mut draft = String::new();
-        let mut staged_attachment = None;
+        let mut staged_attachments: Vec<StagedAttachment> = Vec::new();
         let mut sticker_picker_open = false;
         let mut preview_image = ImagePreviewState::default();
         let images_dir = PathBuf::from("/tmp");
@@ -1629,7 +1638,7 @@ mod tests {
                             &palette,
                             &mut emoji_cache,
                             draft,
-                            &mut staged_attachment,
+                            &mut staged_attachments,
                             &mut sticker_picker_open,
                             &mut preview_image,
                             &images_dir,
@@ -1843,7 +1852,7 @@ mod tests {
         let sticker_paths = HashMap::new();
         let mut prefetched_stickers = HashSet::new();
         let mut draft = "@".to_string();
-        let mut staged_attachment = None;
+        let mut staged_attachments: Vec<StagedAttachment> = Vec::new();
         let mut sticker_picker_open = false;
         let mut preview_image = ImagePreviewState::default();
         let images_dir = PathBuf::from("/tmp");
@@ -1880,7 +1889,7 @@ mod tests {
                             &palette,
                             &mut emoji_cache,
                             &mut draft,
-                            &mut staged_attachment,
+                            &mut staged_attachments,
                             &mut sticker_picker_open,
                             &mut preview_image,
                             &images_dir,

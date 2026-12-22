@@ -313,6 +313,13 @@ pub struct ChatMessage {
     pub reactions: Vec<MessageReaction>,
 }
 
+/// One pending attachment to send together in a single ordered batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutgoingAttachment {
+    Image(PathBuf),
+    File(PathBuf),
+}
+
 /// One `@mention` span inside an outgoing message.
 ///
 /// Offsets are UTF-16 code units, matching LINE's `MENTION` metadata format.
@@ -691,6 +698,10 @@ pub enum UiCommand {
     SendFile {
         chat_mid: String,
         file_path: PathBuf,
+    },
+    SendAttachments {
+        chat_mid: String,
+        items: Vec<OutgoingAttachment>,
     },
     CaptureScreenshot {
         chat_mid: String,

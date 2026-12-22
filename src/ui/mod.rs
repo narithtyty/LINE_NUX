@@ -183,7 +183,7 @@ pub(crate) struct UiState {
     pub last_searched_query: String,
     pub search_results: Vec<SearchHit>,
     pub drafts_by_chat: HashMap<String, String>,
-    pub staged_attachments_by_chat: HashMap<String, StagedAttachment>,
+    pub staged_attachments_by_chat: HashMap<String, Vec<StagedAttachment>>,
     pub scroll_to_bottom_frames: HashMap<String, u8>,
     pub sticker_picker_open_by_chat: HashSet<String>,
     pub chat_view_states: HashMap<String, ChatViewState>,
@@ -534,10 +534,13 @@ impl UiState {
                 file_path,
             } => {
                 if chat_view::is_supported_image_path(&file_path) {
-                    self.staged_attachments_by_chat
-                        .insert(chat_mid, StagedAttachment::Image(file_path));
+                    let staged = StagedAttachment::Image(file_path);
+                    let list = self.staged_attachments_by_chat.entry(chat_mid).or_default();
+                    if !list.contains(&staged) {
+                        list.push(staged);
+                    }
                     self.toast = Some((
-                        "แคปหน้าจอแล้ว — กด Enter หรือคลิก \"ส่งรูป\" เพื่อส่ง".to_string(),
+                        "แคปหน้าจอแล้ว — กด Enter หรือคลิก \"ส่งไฟล์แนบ\" เพื่อส่ง".to_string(),
                         ToastKind::Info,
                         Instant::now(),
                     ));
@@ -913,9 +916,14 @@ impl LineNuxApp {
         }
 
         while let Ok((chat_mid, attachment)) = self.file_picker_rx.try_recv() {
-            self.state
+            let list = self
+                .state
                 .staged_attachments_by_chat
-                .insert(chat_mid, attachment);
+                .entry(chat_mid)
+                .or_default();
+            if !list.contains(&attachment) {
+                list.push(attachment);
+            }
         }
 
         while let Ok((msg, kind)) = self.toast_rx.try_recv() {
@@ -1473,9 +1481,10 @@ impl eframe::App for LineNuxApp {
                     &mut fallback_draft
                 };
 
-                let mut active_staged_attachment = active_mid
+                let mut active_staged_attachments = active_mid
                     .as_ref()
-                    .and_then(|mid| self.state.staged_attachments_by_chat.remove(mid));
+                    .and_then(|mid| self.state.staged_attachments_by_chat.remove(mid))
+                    .unwrap_or_default();
                 let mut active_sticker_open = active_mid
                     .as_deref()
                     .is_some_and(|mid| self.state.sticker_picker_open_by_chat.contains(mid));
@@ -1577,7 +1586,7 @@ impl eframe::App for LineNuxApp {
                                 &palette,
                                 &mut self.emoji_cache,
                                 draft_ref,
-                                &mut active_staged_attachment,
+                                &mut active_staged_attachments,
                                 &mut active_sticker_open,
                                 &mut self.state.preview_image,
                                 &self.paths.images_dir,
@@ -1609,15 +1618,12 @@ impl eframe::App for LineNuxApp {
                             .announcements_by_chat
                             .insert(mid.clone(), announcements_slice);
                     }
-                    match active_staged_attachment {
-                        Some(attachment) => {
-                            self.state
-                                .staged_attachments_by_chat
-                                .insert(mid.clone(), attachment);
-                        }
-                        None => {
-                            self.state.staged_attachments_by_chat.remove(&mid);
-                        }
+                    if active_staged_attachments.is_empty() {
+                        self.state.staged_attachments_by_chat.remove(&mid);
+                    } else {
+                        self.state
+                            .staged_attachments_by_chat
+                            .insert(mid.clone(), active_staged_attachments);
                     }
                     if active_sticker_open {
                         self.state.sticker_picker_open_by_chat.insert(mid.clone());
@@ -2020,7 +2026,7 @@ mod tests {
         let img_a = StagedAttachment::Image(PathBuf::from("/tmp/photo_a.png"));
         state
             .staged_attachments_by_chat
-            .insert("chat_a".to_string(), img_a.clone());
+            .insert("chat_a".to_string(), vec![img_a.clone()]);
         state
             .sticker_picker_open_by_chat
             .insert("chat_a".to_string());
@@ -2034,13 +2040,19 @@ mod tests {
         let file_b = StagedAttachment::File(PathBuf::from("/tmp/report_b.pdf"));
         state
             .staged_attachments_by_chat
-            .insert("chat_b".to_string(), file_b.clone());
+            .insert("chat_b".to_string(), vec![file_b.clone()]);
 
         // Switching back to chat_a restores its exact staged attachment and sticker picker state.
         assert!(state.tab_manager.open_or_focus("chat_a".to_string()));
-        assert_eq!(state.staged_attachments_by_chat.get("chat_a"), Some(&img_a));
+        assert_eq!(
+            state.staged_attachments_by_chat.get("chat_a"),
+            Some(&vec![img_a])
+        );
         assert!(state.sticker_picker_open_by_chat.contains("chat_a"));
-        assert_eq!(state.staged_attachments_by_chat.get("chat_b"), Some(&file_b));
+        assert_eq!(
+            state.staged_attachments_by_chat.get("chat_b"),
+            Some(&vec![file_b])
+        );
         assert!(!state.sticker_picker_open_by_chat.contains("chat_b"));
 
         // Logout clears tabs and per-tab composer state.
@@ -2065,7 +2077,7 @@ mod tests {
 
         assert_eq!(
             state.staged_attachments_by_chat.get("chat_a"),
-            Some(&StagedAttachment::Image(shot_path))
+            Some(&vec![StagedAttachment::Image(shot_path)])
         );
         assert!(!state.staged_attachments_by_chat.contains_key("chat_b"));
 
