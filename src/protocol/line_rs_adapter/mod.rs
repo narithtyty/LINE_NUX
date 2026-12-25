@@ -2,7 +2,9 @@ mod mapper;
 mod stickers;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +17,7 @@ use line_rs::client::{
 };
 use line_rs::obs::{MediaOptions, ObjType, ObsFile};
 use line_rs::service::talk::{GetChatsOptions, MessageBoxQuery};
-use line_rs::storage::{FileStorage, Storage, StorageValue};
+use line_rs::storage::{Storage, StorageValue};
 use line_rs::{tv, Client, Device, Value};
 use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -26,8 +28,8 @@ use crate::domain::{
     ChatAnnouncement, ChatMessage, ChatSummary, ChatType, ConnectionState, MessageContent,
     ReactionKind, ReadReceipt, StickerPack,
 };
-use crate::media::avatar_cdn_url;
-use crate::protocol::{LineBackend, LoginProfile, ProtocolEvent};
+use crate::media::{avatar_cdn_url, is_allowed_line_cdn_url};
+use crate::protocol::{ChatSyncReport, LineBackend, LoginProfile, ProtocolEvent};
 
 pub use mapper::reconnect_backoff_secs;
 use mapper::{
@@ -35,28 +37,357 @@ use mapper::{
     extract_room_display_name, map_line_reaction, map_talk_message_with_caches, non_empty_trimmed,
     parse_announcements_response, parse_chat_type, parse_read_range_response, ResolvedContact,
 };
-use stickers::{extract_shop_pack_candidates, merge_pack_candidates, parse_product_info_meta};
+use stickers::{
+    extract_shop_pack_candidates, is_valid_package_id, merge_pack_candidates,
+    parse_product_info_meta,
+};
 
 const AUTH_TOKEN_KEY: &str = "line_nux_auth_token";
+const MAX_THRIFT_DECODE_DEPTH: usize = 64;
+pub(super) const MAX_RAW_MESSAGES_CACHE: usize = 512;
+const MAX_MESSAGE_BOX_PAGES: usize = 10;
+const MAX_IMAGE_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_FILE_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_STICKER_META_BYTES: usize = 4 * 1024 * 1024;
 
-/// Wrapper around `line_rs::storage::FileStorage` that enforces `0o600` file
-/// permissions on Unix after creation and after every mutating write.
+static SYNTHETIC_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_synthetic_id(prefix: &str) -> String {
+    let seq = SYNTHETIC_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{}_{seq}", now_ms())
+}
+
+pub(super) fn cache_raw_message_locked(cache: &mut HashMap<String, Value>, id: String, raw: Value) {
+    if id.is_empty() {
+        return;
+    }
+    if !cache.contains_key(&id) && cache.len() >= MAX_RAW_MESSAGES_CACHE {
+        // Evict the smallest key(s) (oldest snowflake IDs) to keep memory strictly bounded;
+        // SQLite `media_raw_cache` persists entries and re-hydrates on demand.
+        let remove_count = cache.len().saturating_sub(MAX_RAW_MESSAGES_CACHE - 1);
+        let mut keys: Vec<String> = cache.keys().cloned().collect();
+        keys.sort_unstable();
+        for old_key in keys.into_iter().take(remove_count) {
+            cache.remove(&old_key);
+        }
+    }
+    cache.insert(id, raw);
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(anyhow!("invalid hex length: {}", hex.len()));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let raw = hex.as_bytes();
+    for pair in raw.as_chunks::<2>().0 {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(anyhow!("invalid hex byte: {b}")),
+    }
+}
+
+pub(crate) fn encode_thrift_value(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Null => serde_json::json!({ "t": "null" }),
+        Value::Bool(b) => serde_json::json!({ "t": "bool", "v": b }),
+        Value::Int(i) => serde_json::json!({ "t": "int", "v": i }),
+        Value::Double(d) => {
+            if d.is_finite() {
+                serde_json::json!({ "t": "double", "v": d })
+            } else if d.is_nan() {
+                serde_json::json!({ "t": "double", "v": "NaN" })
+            } else if d.is_sign_positive() {
+                serde_json::json!({ "t": "double", "v": "Infinity" })
+            } else {
+                serde_json::json!({ "t": "double", "v": "-Infinity" })
+            }
+        }
+        Value::String(s) => serde_json::json!({ "t": "str", "v": s }),
+        Value::Binary(bytes) => serde_json::json!({ "t": "bin", "v": bytes_to_hex(bytes) }),
+        Value::List(items) => {
+            let arr: Vec<serde_json::Value> = items.iter().map(encode_thrift_value).collect();
+            serde_json::json!({ "t": "list", "v": arr })
+        }
+        Value::Map(entries) => {
+            let arr: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|(k, v)| serde_json::json!([encode_thrift_value(k), encode_thrift_value(v)]))
+                .collect();
+            serde_json::json!({ "t": "map", "v": arr })
+        }
+        Value::Struct(fields) => {
+            let mut obj = serde_json::Map::with_capacity(fields.len());
+            for (k, v) in fields {
+                obj.insert(k.clone(), encode_thrift_value(v));
+            }
+            serde_json::json!({ "t": "struct", "v": obj })
+        }
+    }
+}
+
+pub(crate) fn decode_thrift_value(json: &serde_json::Value) -> Result<Value> {
+    decode_thrift_value_depth(json, 0)
+}
+
+fn decode_thrift_value_depth(json: &serde_json::Value, depth: usize) -> Result<Value> {
+    if depth > MAX_THRIFT_DECODE_DEPTH {
+        return Err(anyhow!(
+            "Thrift Value nesting depth exceeds limit ({MAX_THRIFT_DECODE_DEPTH})"
+        ));
+    }
+    let obj = json
+        .as_object()
+        .ok_or_else(|| anyhow!("expected tagged JSON object for Thrift Value"))?;
+    let tag = obj
+        .get("t")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("missing 't' type tag in Thrift Value JSON"))?;
+    match tag {
+        "null" => Ok(Value::Null),
+        "bool" => Ok(Value::Bool(
+            obj.get("v")
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| anyhow!("invalid bool value"))?,
+        )),
+        "int" => Ok(Value::Int(
+            obj.get("v")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("invalid int value"))?,
+        )),
+        "double" => {
+            let val = obj
+                .get("v")
+                .ok_or_else(|| anyhow!("missing double value"))?;
+            let parsed = if let Some(n) = val.as_f64() {
+                n
+            } else if let Some(s) = val.as_str() {
+                match s {
+                    "NaN" => f64::NAN,
+                    "Infinity" => f64::INFINITY,
+                    "-Infinity" => f64::NEG_INFINITY,
+                    _ => return Err(anyhow!("invalid non-finite double tag: {s}")),
+                }
+            } else {
+                return Err(anyhow!("invalid double value"));
+            };
+            Ok(Value::Double(parsed))
+        }
+        "str" => Ok(Value::String(
+            obj.get("v")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("invalid str value"))?
+                .to_string(),
+        )),
+        "bin" => {
+            let hex = obj
+                .get("v")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("invalid bin hex value"))?;
+            Ok(Value::Binary(hex_to_bytes(hex)?))
+        }
+        "list" => {
+            let arr = obj
+                .get("v")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("invalid list value"))?;
+            let mut items = Vec::with_capacity(arr.len());
+            for item in arr {
+                items.push(decode_thrift_value_depth(item, depth + 1)?);
+            }
+            Ok(Value::List(items))
+        }
+        "map" => {
+            let arr = obj
+                .get("v")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("invalid map value"))?;
+            let mut entries = Vec::with_capacity(arr.len());
+            for pair in arr {
+                let pair_arr = pair
+                    .as_array()
+                    .ok_or_else(|| anyhow!("invalid map entry pair"))?;
+                if pair_arr.len() != 2 {
+                    return Err(anyhow!("map entry pair must have length 2"));
+                }
+                entries.push((
+                    decode_thrift_value_depth(&pair_arr[0], depth + 1)?,
+                    decode_thrift_value_depth(&pair_arr[1], depth + 1)?,
+                ));
+            }
+            Ok(Value::Map(entries))
+        }
+        "struct" => {
+            let fields = obj
+                .get("v")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| anyhow!("invalid struct value"))?;
+            let mut out = Value::object();
+            for (k, v) in fields {
+                out.insert(k.clone(), decode_thrift_value_depth(v, depth + 1)?);
+            }
+            Ok(out)
+        }
+        other => Err(anyhow!("unknown Thrift Value tag: {other}")),
+    }
+}
+
+static SESSION_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Coordinated, atomic JSON file storage that enforces `0o700` parent directory and
+/// `0o600` file permissions on Unix from temp-file creation through atomic rename
+/// (zero TOCTOU permission window, zero concurrent temp-file collision).
+#[derive(Clone)]
 pub struct PrivateFileStorage {
-    inner: FileStorage,
     path: PathBuf,
+    lock: Arc<Mutex<()>>,
 }
 
 impl PrivateFileStorage {
+    /// Create a cloneable handle for `path` without touching the filesystem yet.
+    pub fn for_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
     /// Open or create the session storage file at `path` and lock down permissions to `0o600`.
     pub fn new(path: impl AsRef<Path>) -> line_rs::Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let inner = FileStorage::new(&path)?;
-        enforce_private(&path)?;
-        Ok(Self { inner, path })
+        let storage = Self::for_path(path.as_ref().to_path_buf());
+        storage.ensure_initialized_sync()?;
+        Ok(storage)
     }
+
+    fn ensure_initialized_sync(&self) -> line_rs::Result<()> {
+        ensure_private_parent(&self.path)?;
+        if !self.path.exists() {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&self.path) {
+                Ok(mut f) => {
+                    f.write_all(b"{}")?;
+                    f.sync_all()?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        enforce_private(&self.path)?;
+        Ok(())
+    }
+
+    async fn read_locked(&self) -> line_rs::Result<serde_json::Map<String, StorageValue>> {
+        let text = match tokio::fs::read_to_string(&self.path).await {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        if text.trim().is_empty() {
+            return Ok(Default::default());
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    async fn write_locked(&self, data: &serde_json::Map<String, StorageValue>) -> line_rs::Result<()> {
+        let bytes = serde_json::to_vec(data)?;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || write_private_atomic_sync(&path, &bytes))
+            .await
+            .map_err(|err| line_rs::Error::Internal {
+                kind: "StorageJoin".to_string(),
+                message: err.to_string(),
+            })?
+    }
+
+    /// Remove the backing session file while holding the storage mutex so no
+    /// concurrent writer can race with logout deletion.
+    pub async fn remove_file(&self) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        match tokio::fs::remove_file(&self.path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| {
+                format!("failed to remove session file {}", self.path.display())
+            }),
+        }
+    }
+}
+
+fn ensure_private_parent(path: &Path) -> line_rs::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_private_atomic_sync(path: &Path, bytes: &[u8]) -> line_rs::Result<()> {
+    ensure_private_parent(path)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "session.json".to_string());
+    let seq = SESSION_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let res = (|| -> line_rs::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        enforce_private(path)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 fn enforce_private(path: &Path) -> line_rs::Result<()> {
@@ -69,36 +400,57 @@ fn enforce_private(path: &Path) -> line_rs::Result<()> {
 #[async_trait]
 impl Storage for PrivateFileStorage {
     async fn set(&self, key: &str, value: StorageValue) -> line_rs::Result<()> {
-        self.inner.set(key, value).await?;
-        enforce_private(&self.path)
+        let _guard = self.lock.lock().await;
+        let mut data = self.read_locked().await?;
+        data.insert(key.to_string(), value);
+        self.write_locked(&data).await
     }
 
     async fn get(&self, key: &str) -> line_rs::Result<Option<StorageValue>> {
-        self.inner.get(key).await
+        let _guard = self.lock.lock().await;
+        Ok(self.read_locked().await?.remove(key))
     }
 
     async fn delete(&self, key: &str) -> line_rs::Result<()> {
-        self.inner.delete(key).await?;
-        enforce_private(&self.path)
+        let _guard = self.lock.lock().await;
+        let mut data = self.read_locked().await?;
+        data.remove(key);
+        self.write_locked(&data).await
     }
 
     async fn clear(&self) -> line_rs::Result<()> {
-        self.inner.clear().await?;
-        enforce_private(&self.path)
+        let _guard = self.lock.lock().await;
+        self.write_locked(&Default::default()).await
     }
 
     async fn get_all(&self) -> line_rs::Result<serde_json::Map<String, StorageValue>> {
-        self.inner.get_all().await
+        let _guard = self.lock.lock().await;
+        self.read_locked().await
     }
+}
+
+fn validate_resolved_mid(primary: Option<&str>, fallback: Option<String>) -> Result<String> {
+    let pick = |raw: &str| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty() && trimmed != "unknown_mid").then(|| trimmed.to_string())
+    };
+    primary
+        .and_then(pick)
+        .or_else(|| fallback.as_deref().and_then(pick))
+        .ok_or_else(|| anyhow!("ไม่สามารถระบุรหัสบัญชี LINE (MID) ที่ถูกต้องได้"))
 }
 
 /// Real LINE protocol adapter backed by `line-rs`.
 pub struct LineRsAdapter {
     session_path: PathBuf,
+    session_storage: PrivateFileStorage,
     http: reqwest::Client,
     client: Arc<RwLock<Option<Client>>>,
+    my_mid: Arc<RwLock<Option<String>>>,
+    listen_lock: Arc<Mutex<()>>,
     listen_handle: Arc<Mutex<Option<ListenHandle>>>,
     forward_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    listener_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     raw_messages: Arc<RwLock<HashMap<String, Value>>>,
     contact_names: Arc<RwLock<HashMap<String, String>>>,
 }
@@ -107,17 +459,41 @@ impl LineRsAdapter {
     pub fn new(session_path: PathBuf) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 3 {
+                    attempt.error("too many redirects")
+                } else if is_allowed_line_cdn_url(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("blocked unsafe redirect")
+                }
+            }))
             .build()
-            .unwrap_or_default();
+            .unwrap_or_else(|err| {
+                warn!("Failed to build configured HTTP client for LineRsAdapter: {err}");
+                reqwest::Client::new()
+            });
+        let session_storage = PrivateFileStorage::for_path(session_path.clone());
         Self {
             session_path,
+            session_storage,
             http,
             client: Arc::new(RwLock::new(None)),
+            my_mid: Arc::new(RwLock::new(None)),
+            listen_lock: Arc::new(Mutex::new(())),
             listen_handle: Arc::new(Mutex::new(None)),
             forward_tasks: Arc::new(Mutex::new(Vec::new())),
+            listener_cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             raw_messages: Arc::new(RwLock::new(HashMap::new())),
             contact_names: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    async fn resolve_sender_mid(&self, client: &Client) -> String {
+        if let Some(mid) = client.mid().filter(|m| !m.trim().is_empty()) {
+            return mid;
+        }
+        self.my_mid.read().await.clone().unwrap_or_default()
     }
 
     async fn active_client(&self) -> Result<Client> {
@@ -128,52 +504,50 @@ impl LineRsAdapter {
     }
 
     fn build_init_options(&self) -> Result<InitOptions> {
-        let storage = PrivateFileStorage::new(&self.session_path).with_context(|| {
-            format!(
-                "failed to initialize private session storage at {}",
-                self.session_path.display()
-            )
-        })?;
+        self.session_storage
+            .ensure_initialized_sync()
+            .with_context(|| {
+                format!(
+                    "failed to initialize private session storage at {}",
+                    self.session_path.display()
+                )
+            })?;
         Ok(InitOptions::new(Device::DesktopWin)
             .device_name("LINE_NUX Ubuntu")
-            .storage(storage))
+            .storage(self.session_storage.clone()))
     }
 
     async fn persist_auth_token(&self, token: &str) -> Result<()> {
-        let storage = PrivateFileStorage::new(&self.session_path)
-            .context("failed to open session storage to persist auth token")?;
-        storage
+        self.session_storage
             .set(AUTH_TOKEN_KEY, StorageValue::String(token.to_string()))
             .await
             .context("failed to persist auth token")?;
         Ok(())
     }
 
-    async fn resolve_profile(client: &Client) -> LoginProfile {
+    async fn resolve_profile(client: &Client) -> Result<LoginProfile> {
         match client.get_my_profile().await {
             Ok(profile) => {
-                let my_mid = profile["mid"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| client.mid())
-                    .unwrap_or_else(|| "unknown_mid".to_string());
+                let my_mid = validate_resolved_mid(profile["mid"].as_str(), client.mid())?;
                 let display_name = profile["displayName"]
                     .as_str()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| "LINE User".to_string());
-                LoginProfile {
+                Ok(LoginProfile {
                     my_mid,
                     display_name,
-                }
+                })
             }
             Err(err) => {
                 warn!("get_my_profile failed, falling back to client.mid(): {err}");
-                LoginProfile {
-                    my_mid: client.mid().unwrap_or_else(|| "unknown_mid".to_string()),
+                let my_mid = validate_resolved_mid(None, client.mid())
+                    .with_context(|| format!("get_my_profile failed: {err}"))?;
+                Ok(LoginProfile {
+                    my_mid,
                     display_name: "LINE User".to_string(),
-                }
+                })
             }
         }
     }
@@ -192,19 +566,32 @@ impl LineRsAdapter {
         .await
     }
 
-    async fn stop_listening(&self) {
+    async fn stop_listening_locked(&self) {
+        {
+            let cancel = self.listener_cancel.lock().await;
+            cancel.store(true, Ordering::Release);
+        }
         {
             let mut handle = self.listen_handle.lock().await;
             if let Some(h) = handle.take() {
                 h.abort();
             }
         }
-        {
-            let mut tasks = self.forward_tasks.lock().await;
-            for task in tasks.drain(..) {
-                task.abort();
-            }
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut guard = self.forward_tasks.lock().await;
+            guard.drain(..).collect()
+        };
+        for task in &tasks {
+            task.abort();
         }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    async fn stop_listening(&self) {
+        let _lock = self.listen_lock.lock().await;
+        self.stop_listening_locked().await;
     }
 
     /// Resolve a batch of user MIDs (`u...`) into [`ResolvedContact`] metadata using
@@ -237,7 +624,7 @@ impl LineRsAdapter {
                         let (name_opt, pic_opt) = extract_contact_info(entry);
                         if let Some(name) = name_opt {
                             let (is_muted, is_favorite) = extract_contact_flags(entry);
-                            let avatar_url = pic_opt.map(|p| avatar_cdn_url(&p));
+                            let avatar_url = pic_opt.and_then(|p| avatar_cdn_url(&p).ok());
                             resolved.insert(
                                 mid,
                                 ResolvedContact {
@@ -274,7 +661,7 @@ impl LineRsAdapter {
                             let (name_opt, pic_opt) = extract_contact_info(item);
                             if let Some(name) = name_opt {
                                 let (is_muted, is_favorite) = extract_contact_flags(item);
-                                let avatar_url = pic_opt.map(|p| avatar_cdn_url(&p));
+                                let avatar_url = pic_opt.and_then(|p| avatar_cdn_url(&p).ok());
                                 resolved.insert(
                                     mid,
                                     ResolvedContact {
@@ -310,7 +697,7 @@ impl LineRsAdapter {
                         let (name_opt, pic_opt) = extract_contact_info(&val);
                         if let Some(name) = name_opt {
                             let (is_muted, is_favorite) = extract_contact_flags(&val);
-                            let avatar_url = pic_opt.map(|p| avatar_cdn_url(&p));
+                            let avatar_url = pic_opt.and_then(|p| avatar_cdn_url(&p).ok());
                             resolved.insert(
                                 mid.clone(),
                                 ResolvedContact {
@@ -347,17 +734,14 @@ impl LineBackend for LineRsAdapter {
             return Ok(None);
         }
 
-        let storage = match PrivateFileStorage::new(&self.session_path) {
-            Ok(s) => s,
-            Err(err) => {
-                warn!("Unable to open session file for restoration: {err}");
-                return Ok(None);
-            }
-        };
+        if let Err(err) = self.session_storage.ensure_initialized_sync() {
+            warn!("Unable to open session file for restoration: {err}");
+            return Ok(None);
+        }
 
-        let saved_token = match storage.get_string(AUTH_TOKEN_KEY).await {
+        let saved_token = match self.session_storage.get_string(AUTH_TOKEN_KEY).await {
             Ok(Some(t)) if !t.trim().is_empty() => t,
-            Ok(_) => match storage.get_string("authToken").await {
+            Ok(_) => match self.session_storage.get_string("authToken").await {
                 Ok(Some(t)) if !t.trim().is_empty() => t,
                 _ => return Ok(None),
             },
@@ -367,7 +751,12 @@ impl LineBackend for LineRsAdapter {
             }
         };
 
-        let refresh_token = storage.get_string("refreshToken").await.ok().flatten();
+        let refresh_token = self
+            .session_storage
+            .get_string("refreshToken")
+            .await
+            .ok()
+            .flatten();
         let token_input = match refresh_token {
             Some(rt) if !rt.trim().is_empty() => serde_json::json!({
                 "accessToken": saved_token,
@@ -385,7 +774,11 @@ impl LineBackend for LineRsAdapter {
                         warn!("Failed to re-persist refreshed auth token: {err}");
                     }
                 }
-                let profile = Self::resolve_profile(&client).await;
+                let profile = Self::resolve_profile(&client).await?;
+                {
+                    let mut cached_mid = self.my_mid.write().await;
+                    *cached_mid = Some(profile.my_mid.clone());
+                }
                 if !profile.my_mid.is_empty() && !profile.display_name.is_empty() {
                     let mut names = self.contact_names.write().await;
                     names.insert(profile.my_mid.clone(), profile.display_name.clone());
@@ -426,7 +819,11 @@ impl LineBackend for LineRsAdapter {
             }
         }
 
-        let profile = Self::resolve_profile(&client).await;
+        let profile = Self::resolve_profile(&client).await?;
+        {
+            let mut cached_mid = self.my_mid.write().await;
+            *cached_mid = Some(profile.my_mid.clone());
+        }
         if !profile.my_mid.is_empty() && !profile.display_name.is_empty() {
             let mut names = self.contact_names.write().await;
             names.insert(profile.my_mid.clone(), profile.display_name.clone());
@@ -439,8 +836,15 @@ impl LineBackend for LineRsAdapter {
     }
 
     async fn fetch_chats(&self) -> Result<Vec<ChatSummary>> {
+        Ok(self.fetch_chats_with_status().await?.chats)
+    }
+
+    async fn fetch_chats_with_status(&self) -> Result<ChatSyncReport> {
         let client = self.active_client().await?;
         let mut by_mid: HashMap<String, ChatSummary> = HashMap::new();
+        let mut friends_ok = false;
+        let mut groups_ok = false;
+        let mut boxes_ok = false;
 
         // 1. Fetch contacts / friends using strictly chunked <=100-MID contact RPCs
         // (avoids LINE's INVALID_LENGTH LIMIT=100 rejection on accounts with >100 friends).
@@ -450,19 +854,22 @@ impl LineBackend for LineRsAdapter {
             .call("getUserFriendIds", tv!({"request": {"blockStatus": "ALL"}}))
             .await
         {
-            Ok(res) => res["userFriendMids"]
-                .as_list()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(non_empty_trimmed)
-                .collect(),
+            Ok(res) => {
+                friends_ok = true;
+                res["userFriendMids"]
+                    .as_list()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(non_empty_trimmed)
+                    .collect()
+            }
             Err(err) => {
                 debug!("getUserFriendIds failed; falling back to get_all_contact_ids: {err}");
                 Vec::new()
             }
         };
 
-        if friend_mids.is_empty() {
+        if friend_mids.is_empty() && !friends_ok {
             match client
                 .base
                 .talk()
@@ -470,6 +877,7 @@ impl LineBackend for LineRsAdapter {
                 .await
             {
                 Ok(res) => {
+                    friends_ok = true;
                     friend_mids = res
                         .as_list()
                         .unwrap_or_default()
@@ -517,6 +925,7 @@ impl LineBackend for LineRsAdapter {
         // 2. Fetch joined group chats
         match client.fetch_joined_chats().await {
             Ok(groups) => {
+                groups_ok = true;
                 for group in groups {
                     let mid = if !group.mid().is_empty() {
                         group.mid().to_string()
@@ -534,8 +943,8 @@ impl LineBackend for LineRsAdapter {
                             .or_else(|| non_empty_trimmed(&group.raw["name"]))
                             .unwrap_or_else(|| mid.clone())
                     };
-                    let avatar_url =
-                        non_empty_trimmed(&group.raw["picturePath"]).map(|p| avatar_cdn_url(&p));
+                    let avatar_url = non_empty_trimmed(&group.raw["picturePath"])
+                        .and_then(|p| avatar_cdn_url(&p).ok());
                     let is_muted = group.raw["notificationDisabled"].as_bool().unwrap_or(false);
                     let is_favorite = group.raw["favoriteTimestamp"]
                         .as_i64()
@@ -574,95 +983,129 @@ impl LineBackend for LineRsAdapter {
             }
         }
 
-        // 3. Fetch message boxes (unread counts + latest message preview/timestamps)
-        let query = MessageBoxQuery {
-            active_only: true,
-            limit: 100,
-            with_unread_count: true,
-            last_messages: 1,
-            ..Default::default()
-        };
-        match client.base.talk().message_box_page(&query).await {
-            Ok(page) => {
-                let boxes = page["messageBoxes"].as_list().unwrap_or_default();
-                let names_snapshot = self.contact_names.read().await.clone();
+        // 3. Fetch message boxes (unread counts + latest message preview/timestamps) with pagination
+        let mut min_chat_id: Option<String> = None;
+        let mut seen_box_ids: HashSet<String> = HashSet::new();
+        let names_snapshot = self.contact_names.read().await.clone();
 
-                for msg_box in boxes {
-                    let chat_mid = match msg_box["id"].as_str() {
-                        Some(id) if !id.is_empty() => id.to_string(),
-                        _ => continue,
-                    };
-                    let chat_type = parse_chat_type(&msg_box["midType"], &chat_mid);
-                    let unread_count = msg_box["unreadCount"]
-                        .as_i64()
-                        .and_then(|v| u32::try_from(v.max(0)).ok())
-                        .unwrap_or(0);
-                    let mut last_ts = msg_box["lastDeliveredMessageId"]["deliveredTime"]
-                        .as_i64()
-                        .unwrap_or(0);
-                    let mut preview = String::new();
-                    let mut is_e2ee = false;
+        for _page_idx in 0..MAX_MESSAGE_BOX_PAGES {
+            let query = MessageBoxQuery {
+                min_chat_id: min_chat_id.clone(),
+                active_only: true,
+                limit: 100,
+                with_unread_count: true,
+                last_messages: 1,
+                ..Default::default()
+            };
+            match client.base.talk().message_box_page(&query).await {
+                Ok(page) => {
+                    boxes_ok = true;
+                    let boxes = page["messageBoxes"].as_list().unwrap_or_default();
+                    if boxes.is_empty() {
+                        break;
+                    }
+                    let mut last_cursor_id: Option<String> = None;
+                    let mut newly_seen = 0usize;
 
-                    if let Some(last_raw) = msg_box["lastMessages"]
-                        .as_list()
-                        .and_then(|list| list.first())
-                    {
-                        let talk_msg = match TalkMessage::from_raw(client.clone(), last_raw.clone())
-                            .await
-                        {
-                            Ok(m) => m,
-                            Err(err) => {
-                                debug!("Failed to decrypt message box preview for {chat_mid}: {err}");
-                                TalkMessage::new(client.clone(), last_raw.clone())
-                            }
+                    for msg_box in boxes {
+                        let chat_mid = match msg_box["id"].as_str() {
+                            Some(id) if !id.is_empty() => id.to_string(),
+                            _ => continue,
                         };
-                        let mapped = self.map_talk_message(&talk_msg, Some(&chat_mid)).await;
-                        preview = mapped.content.preview_text();
-                        if mapped.created_at > last_ts {
-                            last_ts = mapped.created_at;
+                        last_cursor_id = Some(chat_mid.clone());
+                        if !seen_box_ids.insert(chat_mid.clone()) {
+                            continue;
                         }
-                        is_e2ee = mapped.is_e2ee;
+                        newly_seen += 1;
+
+                        let chat_type = parse_chat_type(&msg_box["midType"], &chat_mid);
+                        let unread_count = msg_box["unreadCount"]
+                            .as_i64()
+                            .map(|v| u32::try_from(v.max(0)).unwrap_or(u32::MAX))
+                            .unwrap_or(0);
+                        let mut last_ts = msg_box["lastDeliveredMessageId"]["deliveredTime"]
+                            .as_i64()
+                            .unwrap_or(0);
+                        let mut preview = String::new();
+                        let mut is_e2ee = false;
+
+                        if let Some(last_raw) = msg_box["lastMessages"]
+                            .as_list()
+                            .and_then(|list| list.first())
+                        {
+                            let talk_msg =
+                                match TalkMessage::from_raw(client.clone(), last_raw.clone()).await
+                                {
+                                    Ok(m) => m,
+                                    Err(err) => {
+                                        debug!("Failed to decrypt message box preview for {chat_mid}: {err}");
+                                        TalkMessage::new(client.clone(), last_raw.clone())
+                                    }
+                                };
+                            let mapped = self.map_talk_message(&talk_msg, Some(&chat_mid)).await;
+                            preview = mapped.content.preview_text();
+                            if mapped.created_at > last_ts {
+                                last_ts = mapped.created_at;
+                            }
+                            is_e2ee = mapped.is_e2ee;
+                        }
+
+                        by_mid
+                            .entry(chat_mid.clone())
+                            .and_modify(|existing| {
+                                existing.chat_type = chat_type;
+                                existing.unread_count = unread_count;
+                                if last_ts >= existing.last_message_at {
+                                    existing.last_message_at = last_ts;
+                                    if !preview.is_empty() {
+                                        existing.last_message_preview = preview.clone();
+                                    }
+                                }
+                                if is_e2ee {
+                                    existing.is_e2ee_enabled = true;
+                                }
+                            })
+                            .or_insert_with(|| {
+                                let fallback_name = names_snapshot
+                                    .get(&chat_mid)
+                                    .cloned()
+                                    .unwrap_or_else(|| chat_mid.clone());
+                                ChatSummary {
+                                    chat_mid,
+                                    name: fallback_name,
+                                    chat_type,
+                                    avatar_url: None,
+                                    avatar_local_path: None,
+                                    last_message_preview: preview,
+                                    last_message_at: last_ts,
+                                    unread_count,
+                                    is_e2ee_enabled: is_e2ee,
+                                    is_muted: false,
+                                    is_favorite: false,
+                                }
+                            });
                     }
 
-                    by_mid
-                        .entry(chat_mid.clone())
-                        .and_modify(|existing| {
-                            existing.chat_type = chat_type;
-                            existing.unread_count = unread_count;
-                            if last_ts >= existing.last_message_at {
-                                existing.last_message_at = last_ts;
-                                if !preview.is_empty() {
-                                    existing.last_message_preview = preview.clone();
-                                }
-                            }
-                            if is_e2ee {
-                                existing.is_e2ee_enabled = true;
-                            }
-                        })
-                        .or_insert_with(|| {
-                            let fallback_name = names_snapshot
-                                .get(&chat_mid)
-                                .cloned()
-                                .unwrap_or_else(|| chat_mid.clone());
-                            ChatSummary {
-                                chat_mid,
-                                name: fallback_name,
-                                chat_type,
-                                avatar_url: None,
-                                avatar_local_path: None,
-                                last_message_preview: preview,
-                                last_message_at: last_ts,
-                                unread_count,
-                                is_e2ee_enabled: is_e2ee,
-                                is_muted: false,
-                                is_favorite: false,
-                            }
-                        });
+                    let has_next = page["hasNext"].as_bool();
+                    if has_next == Some(false)
+                        || boxes.len() < 100
+                        || newly_seen == 0
+                        || last_cursor_id.is_none()
+                        || last_cursor_id == min_chat_id
+                    {
+                        break;
+                    }
+                    min_chat_id = last_cursor_id;
+                }
+                Err(err) => {
+                    warn!("message_box_page failed during chat list refresh: {err}");
+                    break;
                 }
             }
-            Err(err) => {
-                warn!("message_box_page failed during chat list refresh: {err}");
-            }
+        }
+
+        if !friends_ok && !groups_ok && !boxes_ok {
+            return Err(anyhow!("ไม่สามารถดึงรายการแชทจากเซิร์ฟเวอร์ LINE ได้"));
         }
 
         // 4. Resolve any remaining chats that still have empty or raw MID names
@@ -719,13 +1162,25 @@ impl LineBackend for LineRsAdapter {
                             let name_opt = non_empty_trimmed(&item["chatName"])
                                 .or_else(|| non_empty_trimmed(&item["name"]));
                             let avatar_url = non_empty_trimmed(&item["picturePath"])
-                                .map(|p| avatar_cdn_url(&p));
+                                .and_then(|p| avatar_cdn_url(&p).ok());
+                            let has_muted_field = !item["notificationDisabled"].is_null();
+                            let has_fav_field = !item["favoriteTimestamp"].is_null();
+                            let is_muted = item["notificationDisabled"].as_bool().unwrap_or(false);
+                            let is_favorite = item["favoriteTimestamp"]
+                                .as_i64()
+                                .is_some_and(|ts| ts > 0);
                             if let Some(chat) = by_mid.get_mut(&mid) {
                                 if let Some(name) = name_opt {
                                     chat.name = name;
                                 }
                                 if chat.avatar_url.is_none() && avatar_url.is_some() {
                                     chat.avatar_url = avatar_url;
+                                }
+                                if has_muted_field {
+                                    chat.is_muted = is_muted;
+                                }
+                                if has_fav_field {
+                                    chat.is_favorite = is_favorite;
                                 }
                             }
                         }
@@ -825,7 +1280,12 @@ impl LineBackend for LineRsAdapter {
                 .cmp(&a.last_message_at)
                 .then_with(|| a.name.cmp(&b.name))
         });
-        Ok(chats)
+        Ok(ChatSyncReport {
+            chats,
+            friends_ok,
+            groups_ok,
+            boxes_ok,
+        })
     }
 
     async fn fetch_recent_messages(
@@ -926,6 +1386,12 @@ impl LineBackend for LineRsAdapter {
             .await
             .with_context(|| format!("send_text failed for {chat_mid}"))?;
         let mut mapped = self.map_talk_message(&sent, Some(chat_mid)).await;
+        if mapped.id.trim().is_empty() {
+            mapped.id = next_synthetic_id("txt");
+        }
+        if mapped.sender_mid.trim().is_empty() {
+            mapped.sender_mid = self.resolve_sender_mid(&client).await;
+        }
         mapped.chat_mid = chat_mid.to_string();
         mapped.is_outgoing = true;
         mapped.content = MessageContent::Text(text.to_string());
@@ -940,6 +1406,16 @@ impl LineBackend for LineRsAdapter {
 
     async fn send_image(&self, chat_mid: &str, file_path: &Path) -> Result<ChatMessage> {
         let client = self.active_client().await?;
+        let meta = tokio::fs::metadata(file_path)
+            .await
+            .with_context(|| format!("ไม่สามารถอ่านข้อมูลไฟล์รูปภาพ {}", file_path.display()))?;
+        anyhow::ensure!(meta.is_file(), "เส้นทางรูปภาพไม่ใช่ไฟล์ปกติ");
+        anyhow::ensure!(meta.len() > 0, "ไฟล์รูปภาพว่างเปล่า");
+        anyhow::ensure!(
+            meta.len() <= MAX_IMAGE_UPLOAD_BYTES,
+            "ไฟล์รูปภาพมีขนาดใหญ่เกินกำหนด (สูงสุด 50 MB)"
+        );
+
         let bytes = tokio::fs::read(file_path)
             .await
             .with_context(|| format!("failed to read image file {}", file_path.display()))?;
@@ -950,7 +1426,10 @@ impl LineBackend for LineRsAdapter {
         }
 
         let mut opts = MediaOptions::new();
-        if let Ok((w, h)) = image::image_dimensions(file_path) {
+        let path_for_dims = file_path.to_path_buf();
+        if let Ok(Ok((w, h))) =
+            tokio::task::spawn_blocking(move || image::image_dimensions(&path_for_dims)).await
+        {
             opts = opts.size(w, h);
         }
 
@@ -961,7 +1440,7 @@ impl LineBackend for LineRsAdapter {
             .await
             .with_context(|| format!("send_image failed for {chat_mid}"))?;
 
-        let my_mid = client.mid().unwrap_or_default();
+        let my_mid = self.resolve_sender_mid(&client).await;
         match sent {
             SentMedia::E2ee(raw) => {
                 let talk_msg = match TalkMessage::from_raw(client.clone(), raw.clone()).await {
@@ -970,16 +1449,19 @@ impl LineBackend for LineRsAdapter {
                 };
                 let mut mapped = self.map_talk_message(&talk_msg, Some(chat_mid)).await;
                 let msg_id = if mapped.id.is_empty() {
-                    format!("img_{}", now_ms())
+                    next_synthetic_id("img")
                 } else {
                     mapped.id.clone()
                 };
                 {
                     let mut raw_cache = self.raw_messages.write().await;
-                    raw_cache.insert(msg_id.clone(), raw);
+                    cache_raw_message_locked(&mut raw_cache, msg_id.clone(), raw);
                 }
                 mapped.id = msg_id.clone();
                 mapped.chat_mid = chat_mid.to_string();
+                if mapped.sender_mid.trim().is_empty() {
+                    mapped.sender_mid = my_mid;
+                }
                 mapped.is_outgoing = true;
                 mapped.is_e2ee = true;
                 if mapped.created_at <= 0 {
@@ -993,7 +1475,7 @@ impl LineBackend for LineRsAdapter {
             }
             SentMedia::Plain { obj_id, .. } => {
                 let msg_id = if obj_id.is_empty() {
-                    format!("img_{}", now_ms())
+                    next_synthetic_id("img")
                 } else {
                     obj_id
                 };
@@ -1019,16 +1501,24 @@ impl LineBackend for LineRsAdapter {
 
     async fn send_file(&self, chat_mid: &str, file_path: &Path) -> Result<ChatMessage> {
         let client = self.active_client().await?;
+        let meta = tokio::fs::metadata(file_path)
+            .await
+            .with_context(|| format!("ไม่สามารถอ่านข้อมูลไฟล์ {}", file_path.display()))?;
+        anyhow::ensure!(meta.is_file(), "เส้นทางไฟล์ไม่ใช่ไฟล์ปกติ");
+        anyhow::ensure!(
+            meta.len() <= MAX_FILE_UPLOAD_BYTES,
+            "ไฟล์มีขนาดใหญ่เกินกำหนด (สูงสุด 256 MB)"
+        );
+
         let bytes = tokio::fs::read(file_path)
             .await
             .with_context(|| format!("failed to read file {}", file_path.display()))?;
 
         let file_name = file_path
             .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("file")
-            .to_string();
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "file".to_string());
         let file_size = bytes.len() as u64;
 
         let obs_file = ObsFile::new(bytes).name(&file_name);
@@ -1039,7 +1529,7 @@ impl LineBackend for LineRsAdapter {
             .await
             .with_context(|| format!("send_file failed for {chat_mid}"))?;
 
-        let my_mid = client.mid().unwrap_or_default();
+        let my_mid = self.resolve_sender_mid(&client).await;
         match sent {
             SentMedia::E2ee(raw) => {
                 let talk_msg = match TalkMessage::from_raw(client.clone(), raw.clone()).await {
@@ -1048,16 +1538,19 @@ impl LineBackend for LineRsAdapter {
                 };
                 let mut mapped = self.map_talk_message(&talk_msg, Some(chat_mid)).await;
                 let msg_id = if mapped.id.is_empty() {
-                    format!("file_{}", now_ms())
+                    next_synthetic_id("file")
                 } else {
                     mapped.id.clone()
                 };
                 {
                     let mut raw_cache = self.raw_messages.write().await;
-                    raw_cache.insert(msg_id.clone(), raw);
+                    cache_raw_message_locked(&mut raw_cache, msg_id.clone(), raw);
                 }
                 mapped.id = msg_id.clone();
                 mapped.chat_mid = chat_mid.to_string();
+                if mapped.sender_mid.trim().is_empty() {
+                    mapped.sender_mid = my_mid;
+                }
                 mapped.is_outgoing = true;
                 mapped.is_e2ee = true;
                 if mapped.created_at <= 0 {
@@ -1073,7 +1566,7 @@ impl LineBackend for LineRsAdapter {
             }
             SentMedia::Plain { obj_id, .. } => {
                 let msg_id = if obj_id.is_empty() {
-                    format!("file_{}", now_ms())
+                    next_synthetic_id("file")
                 } else {
                     obj_id
                 };
@@ -1127,7 +1620,10 @@ impl LineBackend for LineRsAdapter {
             })?;
         let mut mapped = self.map_talk_message(&sent, Some(chat_mid)).await;
         if mapped.id.trim().is_empty() {
-            mapped.id = format!("local-stk-{}-{sticker_id}", now_ms());
+            mapped.id = format!("{}-{sticker_id}", next_synthetic_id("local-stk"));
+        }
+        if mapped.sender_mid.trim().is_empty() {
+            mapped.sender_mid = self.resolve_sender_mid(&client).await;
         }
         mapped.chat_mid = chat_mid.to_string();
         mapped.is_outgoing = true;
@@ -1187,6 +1683,9 @@ impl LineBackend for LineRsAdapter {
 
             for (idx, (pkg_id, fallback_title, version)) in merged_candidates.into_iter().enumerate()
             {
+                if !is_valid_package_id(&pkg_id) {
+                    continue;
+                }
                 let http = self.http.clone();
                 let sem = Arc::clone(&sem);
                 join_set.spawn(async move {
@@ -1196,7 +1695,7 @@ impl LineBackend for LineRsAdapter {
                     let url = format!(
                         "https://stickershop.line-scdn.net/stickershop/v1/product/{pkg_id}/android/productInfo.meta"
                     );
-                    let resp = match http.get(&url).send().await {
+                    let mut resp = match http.get(&url).send().await {
                         Ok(r) => r,
                         Err(first_err) => {
                             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1218,12 +1717,24 @@ impl LineBackend for LineRsAdapter {
                         );
                         return (idx, None);
                     }
-                    let body = match resp.text().await {
-                        Ok(text) => text,
-                        Err(err) => {
-                            debug!("Failed to read productInfo.meta body for pack {pkg_id}: {err}");
+                    if resp
+                        .content_length()
+                        .is_some_and(|len| len > MAX_STICKER_META_BYTES as u64)
+                    {
+                        debug!("productInfo.meta exceeded size cap for pack {pkg_id}");
+                        return (idx, None);
+                    }
+                    let mut body_bytes = Vec::new();
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        if body_bytes.len().saturating_add(chunk.len()) > MAX_STICKER_META_BYTES {
+                            debug!("productInfo.meta stream exceeded size cap for pack {pkg_id}");
                             return (idx, None);
                         }
+                        body_bytes.extend_from_slice(&chunk);
+                    }
+                    let Ok(body) = String::from_utf8(body_bytes) else {
+                        debug!("productInfo.meta invalid UTF-8 for pack {pkg_id}");
+                        return (idx, None);
                     };
                     let pack = parse_product_info_meta(&body, &pkg_id, &fallback_title, &version);
                     (idx, pack)
@@ -1264,10 +1775,22 @@ impl LineBackend for LineRsAdapter {
         };
 
         if let Some(raw) = cached_raw {
+            let is_e2ee = raw["chunks"].as_list().is_some_and(|c| !c.is_empty())
+                || raw["contentMetadata"].get("e2eeVersion").is_some();
             let talk_msg = TalkMessage::new(client.clone(), raw);
             match talk_msg.data(preview).await {
                 Ok(bytes) if !bytes.is_empty() => {
                     return Ok(bytes);
+                }
+                Ok(_) if is_e2ee => {
+                    return Err(anyhow!(
+                        "ไม่สามารถถอดรหัสไฟล์สื่อ E2EE ได้ (ได้ข้อมูลว่างสำหรับ {message_id})"
+                    ));
+                }
+                Err(err) if is_e2ee => {
+                    return Err(err).with_context(|| {
+                        format!("ไม่สามารถดาวน์โหลดหรือถอดรหัสไฟล์สื่อ E2EE สำหรับ {message_id}")
+                    });
                 }
                 Ok(_) => {
                     debug!(
@@ -1291,6 +1814,41 @@ impl LineBackend for LineRsAdapter {
                 format!("OBS download_message_data(preview={preview}) failed for {message_id}")
             })?;
         Ok(file.data.to_vec())
+    }
+
+    async fn export_raw_media_meta(&self, message_id: &str) -> Option<String> {
+        let raw = {
+            let cache = self.raw_messages.read().await;
+            cache.get(message_id).cloned()?
+        };
+        let encoded = encode_thrift_value(&raw);
+        serde_json::to_string(&encoded).ok()
+    }
+
+    async fn import_raw_media_meta(&self, message_id: &str, raw_json: &str) -> Result<()> {
+        if message_id.trim().is_empty() || raw_json.trim().is_empty() {
+            return Ok(());
+        }
+        {
+            let cache = self.raw_messages.read().await;
+            if cache.contains_key(message_id) {
+                return Ok(());
+            }
+        }
+        let parsed: serde_json::Value = serde_json::from_str(raw_json)
+            .with_context(|| format!("failed to parse persisted raw media JSON for {message_id}"))?;
+        let value = decode_thrift_value(&parsed)
+            .with_context(|| format!("failed to decode persisted Thrift value for {message_id}"))?;
+        let mut cache = self.raw_messages.write().await;
+        if !cache.contains_key(message_id) {
+            cache_raw_message_locked(&mut cache, message_id.to_string(), value);
+        }
+        Ok(())
+    }
+
+    async fn evict_raw_media_meta(&self, message_id: &str) {
+        let mut cache = self.raw_messages.write().await;
+        cache.remove(message_id);
     }
 
     async fn mark_chat_read(&self, chat_mid: &str, last_message_id: &str) -> Result<()> {
@@ -1590,8 +2148,15 @@ impl LineBackend for LineRsAdapter {
     }
 
     async fn start_listening(&self, event_tx: mpsc::UnboundedSender<ProtocolEvent>) -> Result<()> {
+        let _lock = self.listen_lock.lock().await;
         let client = self.active_client().await?;
-        self.stop_listening().await;
+        self.stop_listening_locked().await;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = self.listener_cancel.lock().await;
+            *guard = Arc::clone(&cancel);
+        }
 
         let mut talk_rx = client.subscribe();
         let mut base_rx = client.base.subscribe();
@@ -1603,6 +2168,9 @@ impl LineBackend for LineRsAdapter {
 
         {
             let mut guard = self.listen_handle.lock().await;
+            if let Some(old) = guard.take() {
+                old.abort();
+            }
             *guard = Some(handle);
         }
 
@@ -1612,174 +2180,212 @@ impl LineBackend for LineRsAdapter {
         let contact_names = Arc::clone(&self.contact_names);
         let client_slot = Arc::clone(&self.client);
         let listen_handle_slot = Arc::clone(&self.listen_handle);
-        let session_path = self.session_path.clone();
+        let session_storage = self.session_storage.clone();
+        let msg_cancel = Arc::clone(&cancel);
         let mut client_for_msgs = client.clone();
 
-        let msg_task = tokio::spawn(async move {
+        let listener_task = tokio::spawn(async move {
             let mut reconnect_attempt: u32 = 0;
+            let mut base_open = true;
             loop {
-                match talk_rx.recv().await {
-                    Ok(HighLevelEvent::Message(talk_msg)) => {
-                        reconnect_attempt = 0;
-                        let mut mapped = map_talk_message_with_caches(
-                            &talk_msg,
-                            None,
-                            &raw_messages,
-                            &contact_names,
-                        )
-                        .await;
-                        if mapped.sender_name.is_none()
-                            && !mapped.is_outgoing
-                            && mapped.sender_mid.starts_with('u')
-                        {
-                            match client_for_msgs
-                                .base
-                                .talk()
-                                .get_contact(&mapped.sender_mid)
-                                .await
-                            {
-                                Ok(val) => {
-                                    let (name_opt, _) = extract_contact_info(&val);
-                                    if let Some(name) = name_opt {
-                                        contact_names
-                                            .write()
-                                            .await
-                                            .insert(mapped.sender_mid.clone(), name.clone());
-                                        mapped.sender_name = Some(name);
+                if msg_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::select! {
+                    talk_res = talk_rx.recv() => {
+                        match talk_res {
+                            Ok(HighLevelEvent::Message(talk_msg)) => {
+                                if msg_cancel.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                reconnect_attempt = 0;
+                                let mut mapped = map_talk_message_with_caches(
+                                    &talk_msg,
+                                    None,
+                                    &raw_messages,
+                                    &contact_names,
+                                )
+                                .await;
+                                if msg_cancel.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if mapped.sender_name.is_none()
+                                    && !mapped.is_outgoing
+                                    && mapped.sender_mid.starts_with('u')
+                                {
+                                    match client_for_msgs
+                                        .base
+                                        .talk()
+                                        .get_contact(&mapped.sender_mid)
+                                        .await
+                                    {
+                                        Ok(val) => {
+                                            if msg_cancel.load(Ordering::Acquire) {
+                                                break;
+                                            }
+                                            let (name_opt, _) = extract_contact_info(&val);
+                                            if let Some(name) = name_opt {
+                                                contact_names
+                                                    .write()
+                                                    .await
+                                                    .insert(mapped.sender_mid.clone(), name.clone());
+                                                mapped.sender_name = Some(name);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            debug!(
+                                                "Failed to resolve incoming sender {}: {err}",
+                                                mapped.sender_mid
+                                            );
+                                        }
                                     }
                                 }
-                                Err(err) => {
-                                    debug!(
-                                        "Failed to resolve incoming sender {}: {err}",
-                                        mapped.sender_mid
-                                    );
+                                if msg_cancel.load(Ordering::Acquire)
+                                    || event_tx.send(ProtocolEvent::Message(mapped)).is_err()
+                                {
+                                    break;
                                 }
                             }
-                        }
-                        if event_tx.send(ProtocolEvent::Message(mapped)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(HighLevelEvent::Talk(talk_ev)) => {
-                        reconnect_attempt = 0;
-                        let proto_ev = match talk_ev {
-                            TalkEvent::Read {
-                                chat_mid,
-                                reader_mid,
-                                message_id,
-                            } => Some(ProtocolEvent::ReadReceipt(ReadReceipt {
-                                chat_mid,
-                                reader_mid,
-                                last_read_message_id: message_id,
-                                read_at: now_ms(),
-                            })),
-                            TalkEvent::ChatChecked {
-                                chat_mid,
-                                message_id,
-                            } => Some(ProtocolEvent::ChatChecked {
-                                chat_mid,
-                                message_id,
-                            }),
-                            TalkEvent::Unsend {
-                                chat_mid,
-                                message_id,
-                            } => Some(ProtocolEvent::MessageUnsent {
-                                chat_mid,
-                                message_id,
-                            }),
-                            TalkEvent::Reaction(ev) => Some(ProtocolEvent::MessageReaction {
-                                chat_mid: ev.chat_mid,
-                                message_id: ev.message_id,
-                                reactor_mid: ev.reactor_mid,
-                                reaction: map_line_reaction(ev.reaction),
-                            }),
-                            _ => None,
-                        };
-                        if let Some(ev) = proto_ev {
-                            if event_tx.send(ev).is_err() {
-                                break;
+                            Ok(HighLevelEvent::Talk(talk_ev)) => {
+                                if msg_cancel.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                reconnect_attempt = 0;
+                                let proto_ev = match talk_ev {
+                                    TalkEvent::Read {
+                                        chat_mid,
+                                        reader_mid,
+                                        message_id,
+                                    } => Some(ProtocolEvent::ReadReceipt(ReadReceipt {
+                                        chat_mid,
+                                        reader_mid,
+                                        last_read_message_id: message_id,
+                                        read_at: now_ms(),
+                                    })),
+                                    TalkEvent::ChatChecked {
+                                        chat_mid,
+                                        message_id,
+                                    } => Some(ProtocolEvent::ChatChecked {
+                                        chat_mid,
+                                        message_id,
+                                    }),
+                                    TalkEvent::Unsend {
+                                        chat_mid,
+                                        message_id,
+                                    } => Some(ProtocolEvent::MessageUnsent {
+                                        chat_mid,
+                                        message_id,
+                                    }),
+                                    TalkEvent::Reaction(ev) => Some(ProtocolEvent::MessageReaction {
+                                        chat_mid: ev.chat_mid,
+                                        message_id: ev.message_id,
+                                        reactor_mid: ev.reactor_mid,
+                                        reaction: map_line_reaction(ev.reaction),
+                                    }),
+                                    _ => None,
+                                };
+                                if let Some(ev) = proto_ev {
+                                    if event_tx.send(ev).is_err() {
+                                        break;
+                                    }
+                                }
                             }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!("LINE event listener lagged by {skipped} events");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        let Some(active_client) = client_slot.read().await.clone() else {
-                            let _ = event_tx.send(ProtocolEvent::ConnectionState(
-                                ConnectionState::Disconnected("ไม่ได้เข้าสู่ระบบ".to_string()),
-                            ));
-                            break;
-                        };
-                        reconnect_attempt = reconnect_attempt.saturating_add(1);
-                        if event_tx
-                            .send(ProtocolEvent::ConnectionState(
-                                ConnectionState::Reconnecting {
-                                    attempt: reconnect_attempt,
-                                },
-                            ))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        let wait_secs = reconnect_backoff_secs(reconnect_attempt);
-                        warn!(
-                            "LINE event stream closed; reconnecting (attempt #{reconnect_attempt}) in {wait_secs}s"
-                        );
-                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                warn!("LINE event listener lagged by {skipped} events; triggering catch-up sync");
+                                let _ = event_tx.send(ProtocolEvent::SyncRequired);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                if msg_cancel.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if client_slot.read().await.is_none() {
+                                    let _ = event_tx.send(ProtocolEvent::ConnectionState(
+                                        ConnectionState::Disconnected("ไม่ได้เข้าสู่ระบบ".to_string()),
+                                    ));
+                                    break;
+                                }
+                                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                                if event_tx
+                                    .send(ProtocolEvent::ConnectionState(
+                                        ConnectionState::Reconnecting {
+                                            attempt: reconnect_attempt,
+                                        },
+                                    ))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                let wait_secs = reconnect_backoff_secs(reconnect_attempt);
+                                warn!(
+                                    "LINE event stream closed; reconnecting (attempt #{reconnect_attempt}) in {wait_secs}s"
+                                );
+                                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
 
-                        if client_slot.read().await.is_none() {
-                            break;
-                        }
-                        talk_rx = active_client.subscribe();
-                        let new_handle = active_client.listen(ListenOptions {
-                            talk: true,
-                            square: false,
-                            polling: false,
-                        });
-                        {
-                            let mut guard = listen_handle_slot.lock().await;
-                            if let Some(old) = guard.take() {
-                                old.abort();
-                            }
-                            *guard = Some(new_handle);
-                        }
-                        client_for_msgs = active_client;
-                        if event_tx
-                            .send(ProtocolEvent::ConnectionState(ConnectionState::Connected))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        let token_task = tokio::spawn(async move {
-            loop {
-                match base_rx.recv().await {
-                    Ok(BaseEvent::UpdateAuthToken(new_token)) => {
-                        if let Ok(storage) = PrivateFileStorage::new(&session_path) {
-                            if let Err(err) = storage
-                                .set(AUTH_TOKEN_KEY, StorageValue::String(new_token))
-                                .await
-                            {
-                                warn!("Failed to persist updated LINE auth token: {err}");
+                                if msg_cancel.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let Some(active_client) = client_slot.read().await.clone() else {
+                                    let _ = event_tx.send(ProtocolEvent::ConnectionState(
+                                        ConnectionState::Disconnected("ไม่ได้เข้าสู่ระบบ".to_string()),
+                                    ));
+                                    break;
+                                };
+                                talk_rx = active_client.subscribe();
+                                base_rx = active_client.base.subscribe();
+                                base_open = true;
+                                let new_handle = active_client.listen(ListenOptions {
+                                    talk: true,
+                                    square: false,
+                                    polling: false,
+                                });
+                                {
+                                    let mut guard = listen_handle_slot.lock().await;
+                                    if msg_cancel.load(Ordering::Acquire) {
+                                        new_handle.abort();
+                                        break;
+                                    }
+                                    if let Some(old) = guard.take() {
+                                        old.abort();
+                                    }
+                                    *guard = Some(new_handle);
+                                }
+                                client_for_msgs = active_client;
+                                if event_tx
+                                    .send(ProtocolEvent::ConnectionState(ConnectionState::Connected))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                let _ = event_tx.send(ProtocolEvent::SyncRequired);
                             }
                         }
                     }
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    base_res = base_rx.recv(), if base_open => {
+                        match base_res {
+                            Ok(BaseEvent::UpdateAuthToken(new_token)) => {
+                                if !msg_cancel.load(Ordering::Acquire) {
+                                    if let Err(err) = session_storage
+                                        .set(AUTH_TOKEN_KEY, StorageValue::String(new_token))
+                                        .await
+                                    {
+                                        warn!("Failed to persist updated LINE auth token: {err}");
+                                    }
+                                }
+                            }
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                base_open = false;
+                            }
+                        }
+                    }
                 }
             }
         });
 
         {
             let mut tasks = self.forward_tasks.lock().await;
-            tasks.push(msg_task);
-            tasks.push(token_task);
+            tasks.push(listener_task);
         }
 
         Ok(())
@@ -1787,9 +2393,24 @@ impl LineBackend for LineRsAdapter {
 
     async fn logout(&self) -> Result<()> {
         self.stop_listening().await;
-        {
+        let active_client = {
             let mut guard = self.client.write().await;
-            *guard = None;
+            guard.take()
+        };
+        {
+            let mut cached_mid = self.my_mid.write().await;
+            *cached_mid = None;
+        }
+        if let Some(client) = active_client {
+            match tokio::time::timeout(Duration::from_secs(5), client.base.auth().logout()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!("Server-side LINE logout failed (continuing local logout): {err}");
+                }
+                Err(_) => {
+                    warn!("Server-side LINE logout timed out after 5s (continuing local logout)");
+                }
+            }
         }
         {
             let mut raw = self.raw_messages.write().await;
@@ -1799,16 +2420,7 @@ impl LineBackend for LineRsAdapter {
             let mut names = self.contact_names.write().await;
             names.clear();
         }
-        if self.session_path.exists() {
-            tokio::fs::remove_file(&self.session_path)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to remove session file {}",
-                        self.session_path.display()
-                    )
-                })?;
-        }
+        self.session_storage.remove_file().await?;
         Ok(())
     }
 }
@@ -1859,6 +2471,67 @@ mod tests {
         storage.clear().await?;
         assert_mode(&session_path)?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_file_storage_concurrent_writes_preserve_all_keys_and_0600() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let session_path = tmp.path().join("data").join("session.json");
+        let shared = PrivateFileStorage::new(&session_path)?;
+
+        let mut join_set = JoinSet::new();
+        for i in 0..24 {
+            let handle = shared.clone();
+            join_set.spawn(async move {
+                handle
+                    .set(&format!("key_{i}"), StorageValue::String(format!("val_{i}")))
+                    .await
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            res??;
+        }
+
+        let all = shared.get_all().await?;
+        assert_eq!(all.len(), 24, "every concurrent key write must survive");
+        for i in 0..24 {
+            assert_eq!(
+                all.get(&format!("key_{i}")).and_then(|v| v.as_str()),
+                Some(format!("val_{i}").as_str())
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&session_path)?.permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = std::fs::metadata(session_path.parent().unwrap())?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        shared.remove_file().await?;
+        assert!(!session_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_resolved_mid_rejects_empty_and_unknown_mid() {
+        assert!(validate_resolved_mid(None, None).is_err());
+        assert!(validate_resolved_mid(Some(""), Some("".into())).is_err());
+        assert!(validate_resolved_mid(Some("   "), Some("unknown_mid".into())).is_err());
+        assert!(validate_resolved_mid(Some("unknown_mid"), None).is_err());
+        assert_eq!(
+            validate_resolved_mid(Some("unknown_mid"), Some("u12345".into())).unwrap(),
+            "u12345"
+        );
+        assert_eq!(
+            validate_resolved_mid(Some(" u999 "), None).unwrap(),
+            "u999"
+        );
     }
 
     #[test]
@@ -2440,5 +3113,103 @@ mod tests {
             "favoriteTime": 0
         });
         assert_eq!(extract_contact_flags(&defaults), (false, false));
+    }
+
+    #[test]
+    fn encode_and_decode_thrift_value_roundtrips_e2ee_message_losslessly() -> Result<()> {
+        let mut raw = Value::object();
+        raw.insert("id", Value::String("555123456".to_string()));
+        raw.insert("from", Value::String("u_alice".to_string()));
+        raw.insert("deliveredTime", Value::Int(1_735_000_000_123));
+        raw.insert("ratio", Value::Double(1.5));
+        raw.insert("hasContent", Value::Bool(true));
+        raw.insert("empty", Value::Null);
+        raw.insert(
+            "chunks",
+            Value::List(vec![
+                Value::Binary(vec![0x00, 0x01, 0xfe, 0xff, 0xde, 0xad, 0xbe, 0xef]),
+                Value::Binary(vec![0x10, 0x20, 0x30]),
+            ]),
+        );
+        raw.insert(
+            "contentMetadata",
+            Value::Map(vec![
+                (
+                    Value::String("FILE_NAME".to_string()),
+                    Value::String("รายงานลับ.pdf".to_string()),
+                ),
+                (Value::Int(7), Value::Binary(vec![0xaa, 0xbb])),
+            ]),
+        );
+
+        let encoded = encode_thrift_value(&raw);
+        let json = serde_json::to_string(&encoded)?;
+        let parsed: serde_json::Value = serde_json::from_str(&json)?;
+        let decoded = decode_thrift_value(&parsed)?;
+        assert_eq!(decoded, raw);
+
+        // Non-finite doubles round-trip losslessly.
+        for special in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let enc = encode_thrift_value(&Value::Double(special));
+            let s = serde_json::to_string(&enc)?;
+            let dec = decode_thrift_value(&serde_json::from_str(&s)?)?;
+            match dec {
+                Value::Double(d) if special.is_nan() => assert!(d.is_nan()),
+                Value::Double(d) => assert_eq!(d, special),
+                other => panic!("expected Double, got {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_thrift_value_rejects_nesting_deeper_than_limit() {
+        let build_nested = |depth: usize| {
+            let mut val = serde_json::json!({ "t": "int", "v": 1 });
+            for _ in 0..depth {
+                val = serde_json::json!({ "t": "list", "v": [val] });
+            }
+            val
+        };
+
+        assert!(decode_thrift_value(&build_nested(MAX_THRIFT_DECODE_DEPTH)).is_ok());
+        assert!(decode_thrift_value(&build_nested(MAX_THRIFT_DECODE_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn raw_messages_cache_stays_bounded_at_cap() {
+        let mut cache = HashMap::new();
+        for i in 0..(MAX_RAW_MESSAGES_CACHE + 50) {
+            cache_raw_message_locked(&mut cache, format!("msg_{i:06}"), Value::Int(i as i64));
+        }
+        assert_eq!(cache.len(), MAX_RAW_MESSAGES_CACHE);
+        assert!(cache.contains_key(&format!("msg_{:06}", MAX_RAW_MESSAGES_CACHE + 49)));
+    }
+
+    #[test]
+    fn parse_product_info_meta_skips_malformed_entries_and_validates_pkg_ids() {
+        let json = r#"{
+            "title": { "en": "Partial Pack" },
+            "stickers": [
+                { "width": 100 },
+                { "id": 101 },
+                { "id": "../evil" },
+                { "id": "202" }
+            ]
+        }"#;
+        let pack = parse_product_info_meta(json, "99", "Fallback", "1")
+            .expect("valid stickers should survive malformed sibling entries");
+        assert_eq!(pack.sticker_ids, vec!["101", "202"]);
+
+        let candidates = extract_shop_pack_candidates(&tv!({
+            "productList": [
+                { "id": "../999", "name": "Bad" },
+                { "id": "12345", "name": "Good", "latestVersion": 2 }
+            ]
+        }));
+        assert_eq!(
+            candidates,
+            vec![("12345".to_string(), "Good".to_string(), "2".to_string())]
+        );
     }
 }

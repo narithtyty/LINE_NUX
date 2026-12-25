@@ -1,19 +1,59 @@
 use futures_util::StreamExt;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use ashpd::desktop::notification::{Category, Notification, NotificationProxy, Priority};
 use ashpd::desktop::Icon;
-use tracing::debug;
+use tokio::sync::Semaphore;
+use tracing::{debug, warn};
 
 use crate::domain::{ChatMessage, DesktopNotificationConfig};
 
 const MAX_NOTIFICATION_BODY_CHARS: usize = 140;
+const NOTIFY_SEND_MAX_CONCURRENT: usize = 2;
+const NOTIFY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const PORTAL_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const PORTAL_RETRY_MAX: Duration = Duration::from_secs(30);
 static NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn notify_send_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(NOTIFY_SEND_MAX_CONCURRENT))
+}
+
+/// Escape Pango/libnotify markup characters in a notification body passed to `notify-send`.
+pub fn escape_notification_markup(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().context("failed to poll notify-send")? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("notify-send timed out after {}s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
 
 /// Determine whether an incoming message should trigger a Linux OS desktop notification.
 pub fn should_send_desktop_notification(
@@ -123,18 +163,22 @@ async fn deliver(
         debug!("XDG Notification portal failed, falling back to notify-send: {portal_err}");
     }
 
+    let _permit = notify_send_semaphore()
+        .try_acquire()
+        .context("notify-send concurrency limit reached")?;
+
     let title_owned = title.to_string();
-    let body_owned = body.to_string();
+    let body_owned = escape_notification_markup(body);
     let icon_owned = icon_path.map(Path::to_path_buf);
 
     tokio::task::spawn_blocking(move || {
         let icon_arg = icon_owned
             .as_deref()
-            .filter(|p| p.exists())
+            .filter(|p| crate::media::is_non_empty_file(p))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "line-nux".to_string());
 
-        let status = Command::new("notify-send")
+        let mut child = Command::new("notify-send")
             .args([
                 "--app-name=LINE_NUX",
                 "--category=im.received",
@@ -143,9 +187,13 @@ async fn deliver(
                 &title_owned,
                 &body_owned,
             ])
-            .status()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
             .context("failed to execute notify-send")?;
 
+        let status = wait_child_with_timeout(&mut child, NOTIFY_SEND_TIMEOUT)?;
         if !status.success() {
             bail!("notify-send exited with status {status}");
         }
@@ -223,16 +271,32 @@ impl DesktopNotifier {
     }
 
     pub async fn listen(&self, open: impl Fn(String)) -> Result<()> {
-        let proxy = NotificationProxy::new().await?;
-        let mut actions = proxy.receive_action_invoked().await?;
-        while let Some(action) = actions.next().await {
-            if action.name() == "open-chat" {
-                if let Some(mid) = self.take_target(action.id()) {
-                    open(mid);
+        let mut backoff = PORTAL_RETRY_INITIAL;
+        loop {
+            match NotificationProxy::new().await {
+                Ok(proxy) => match proxy.receive_action_invoked().await {
+                    Ok(mut actions) => {
+                        backoff = PORTAL_RETRY_INITIAL;
+                        while let Some(action) = actions.next().await {
+                            if action.name() == "open-chat" {
+                                if let Some(mid) = self.take_target(action.id()) {
+                                    open(mid);
+                                }
+                            }
+                        }
+                        debug!("Notification portal action stream ended; reconnecting");
+                    }
+                    Err(err) => {
+                        warn!("Failed to subscribe to notification actions: {err}; retrying");
+                    }
+                },
+                Err(err) => {
+                    debug!("Notification portal unavailable: {err}; retrying");
                 }
             }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(PORTAL_RETRY_MAX);
         }
-        Ok(())
     }
 
     pub fn notify_reminder(&self, mid: &str, count: usize) {
@@ -441,5 +505,14 @@ mod tests {
         let (_, body) = format_notification_payload(Some("น้องมิ้นท์"), &long_msg, false);
         assert_eq!(body.chars().count(), MAX_NOTIFICATION_BODY_CHARS);
         assert!(body.ends_with('…'));
+    }
+
+    #[test]
+    fn escape_notification_markup_escapes_xml_special_chars() {
+        assert_eq!(
+            escape_notification_markup("a & b <script>alert(\"x\")</script> > c"),
+            "a &amp; b &lt;script&gt;alert(\"x\")&lt;/script&gt; &gt; c"
+        );
+        assert_eq!(escape_notification_markup("สวัสดี ครับ"), "สวัสดี ครับ");
     }
 }

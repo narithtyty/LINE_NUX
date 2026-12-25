@@ -20,12 +20,12 @@ fn escape_html(s: &str) -> String {
 
 impl SqliteStore {
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        Ok(Self {
-            conn: rusqlite::Connection::open_with_flags(
-                path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?,
-        })
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self { conn })
     }
 
     pub fn browse_messages(&self, f: &MessageFilter) -> Result<Vec<ChatMessage>> {
@@ -79,10 +79,19 @@ impl SqliteStore {
     }
 
     pub fn export_chat(&self, mid: &str, format: ExportFormat, path: &Path) -> Result<usize> {
-        let name = self
-            .get_chat_name(mid)?
+        let chat = self
+            .get_chat(mid)?
             .ok_or_else(|| anyhow::anyhow!("ไม่พบห้องแชต"))?;
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        let name = if chat.name.trim().is_empty() {
+            mid.to_string()
+        } else {
+            chat.name
+        };
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
         let count = self.write_history(mid, &name, format, file.as_file_mut())?;
         file.as_file().sync_all()?;
         file.persist_noclobber(path)?;

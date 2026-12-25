@@ -36,13 +36,17 @@ fn value_to_positive_version(val: &Value) -> Option<String> {
     None
 }
 
+pub(super) fn is_valid_package_id(pkg_id: &str) -> bool {
+    !pkg_id.is_empty() && pkg_id.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub(super) fn merge_pack_candidates(
     out: &mut Vec<(String, String, String)>,
     seen: &mut HashMap<String, usize>,
     incoming: Vec<(String, String, String)>,
 ) {
     for (pkg_id, title, version) in incoming {
-        if pkg_id.is_empty() {
+        if !is_valid_package_id(&pkg_id) {
             continue;
         }
         if let Some(&idx) = seen.get(&pkg_id) {
@@ -93,8 +97,9 @@ pub(super) fn extract_shop_pack_candidates(val: &Value) -> Vec<(String, String, 
                 item
             };
 
-            let Some(pkg_id) =
-                value_to_non_empty_id(&prod["id"]).or_else(|| value_to_non_empty_id(&prod["1"]))
+            let Some(pkg_id) = value_to_non_empty_id(&prod["id"])
+                .or_else(|| value_to_non_empty_id(&prod["1"]))
+                .filter(|id| is_valid_package_id(id))
             else {
                 continue;
             };
@@ -147,12 +152,18 @@ pub(super) fn parse_product_info_meta(
     let stickers_arr = root.get("stickers")?.as_array()?;
     let mut sticker_ids: Vec<String> = Vec::with_capacity(stickers_arr.len());
     for entry in stickers_arr {
-        let id_val = entry.get("id")?;
+        let Some(id_val) = entry.get("id") else {
+            continue;
+        };
         let id_str = if let Some(n) = id_val.as_u64() {
             n.to_string()
         } else if let Some(n) = id_val.as_i64().filter(|&v| v > 0) {
             n.to_string()
-        } else if let Some(s) = id_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        } else if let Some(s) = id_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
             s.to_string()
         } else {
             continue;

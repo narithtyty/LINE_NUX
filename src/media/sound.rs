@@ -1,10 +1,11 @@
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+#[cfg(not(test))]
 use tracing::warn;
 
 use crate::domain::{ChatMessage, MessageContent, NotificationSoundConfig, NotificationSoundPreset};
@@ -12,6 +13,8 @@ use crate::domain::{ChatMessage, MessageContent, NotificationSoundConfig, Notifi
 const SAMPLE_RATE: u32 = 44_100;
 const WAV_HEADER_LEN: usize = 44;
 pub const DEFAULT_SOUND_COOLDOWN: Duration = Duration::from_millis(900);
+#[cfg(not(test))]
+const SOUND_PLAYBACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 static SOUND_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -307,6 +310,7 @@ pub struct NotificationSoundPlayer {
     cache_dir: PathBuf,
     cooldown: Duration,
     last_played_at: StdMutex<Option<Instant>>,
+    playing: Arc<AtomicBool>,
 }
 
 impl NotificationSoundPlayer {
@@ -319,6 +323,7 @@ impl NotificationSoundPlayer {
             cache_dir,
             cooldown,
             last_played_at: StdMutex::new(None),
+            playing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -368,35 +373,21 @@ impl NotificationSoundPlayer {
     }
 
     fn play_now(&self, preset: NotificationSoundPreset, volume: f32) {
-        let (sound_path, is_system_preset) = match preset {
-            NotificationSoundPreset::System => {
-                if let Some(sys_path) = find_system_notification_sound() {
-                    (sys_path, true)
-                } else {
-                    match ensure_preset_wav_file(&self.cache_dir, NotificationSoundPreset::LineChime)
-                    {
-                        Ok(path) => (path, true),
-                        Err(err) => {
-                            warn!("Failed to prepare fallback notification WAV: {err:#}");
-                            return;
-                        }
-                    }
-                }
-            }
-            other => match ensure_preset_wav_file(&self.cache_dir, other) {
-                Ok(path) => (path, false),
-                Err(err) => {
-                    warn!("Failed to prepare notification WAV for {other:?}: {err:#}");
-                    return;
-                }
-            },
-        };
+        if self
+            .playing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
 
-        let candidates = build_playback_candidates(&sound_path, is_system_preset, volume);
+        let cache_dir = self.cache_dir.clone();
+        let playing = Arc::clone(&self.playing);
 
         #[cfg(test)]
         {
-            let _ = candidates;
+            let _ = (preset, volume, cache_dir);
+            playing.store(false, Ordering::Release);
         }
 
         #[cfg(not(test))]
@@ -404,33 +395,102 @@ impl NotificationSoundPlayer {
             use std::process::{Command, Stdio};
 
             std::thread::spawn(move || {
+                struct PlayingGuard(Arc<AtomicBool>);
+                impl Drop for PlayingGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = PlayingGuard(playing);
+
+                let (sound_path, is_system_preset) = match preset {
+                    NotificationSoundPreset::System => {
+                        if let Some(sys_path) = find_system_notification_sound() {
+                            (sys_path, true)
+                        } else {
+                            match ensure_preset_wav_file(
+                                &cache_dir,
+                                NotificationSoundPreset::LineChime,
+                            ) {
+                                Ok(path) => (path, true),
+                                Err(err) => {
+                                    warn!("Failed to prepare fallback notification WAV: {err:#}");
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    other => match ensure_preset_wav_file(&cache_dir, other) {
+                        Ok(path) => (path, false),
+                        Err(err) => {
+                            warn!("Failed to prepare notification WAV for {other:?}: {err:#}");
+                            return;
+                        }
+                    },
+                };
+
+                let candidates = build_playback_candidates(&sound_path, is_system_preset, volume);
                 let mut played = false;
                 for spec in &candidates {
-                    match Command::new(&spec.program)
+                    let mut child = match Command::new(&spec.program)
                         .args(&spec.args)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .status()
+                        .spawn()
                     {
-                        Ok(status) if status.success() => {
-                            played = true;
-                            break;
-                        }
-                        Ok(status) => {
-                            tracing::debug!(
-                                program = %spec.program,
-                                code = ?status.code(),
-                                "Notification audio command exited non-zero"
-                            );
-                        }
+                        Ok(c) => c,
                         Err(err) => {
                             tracing::debug!(
                                 program = %spec.program,
                                 error = %err,
                                 "Notification audio command unavailable"
                             );
+                            continue;
                         }
+                    };
+
+                    let deadline = Instant::now() + SOUND_PLAYBACK_TIMEOUT;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                if status.success() {
+                                    played = true;
+                                } else {
+                                    tracing::debug!(
+                                        program = %spec.program,
+                                        code = ?status.code(),
+                                        "Notification audio command exited non-zero"
+                                    );
+                                }
+                                break;
+                            }
+                            Ok(None) => {
+                                if Instant::now() >= deadline {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    tracing::debug!(
+                                        program = %spec.program,
+                                        "Notification audio command timed out"
+                                    );
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(err) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                tracing::debug!(
+                                    program = %spec.program,
+                                    error = %err,
+                                    "Failed to poll notification audio command"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    if played {
+                        break;
                     }
                 }
                 if !played {

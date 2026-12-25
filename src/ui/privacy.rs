@@ -8,12 +8,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     num::NonZeroU32,
     path::Path,
+    sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 
 const COST: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 const FILE: &str = "app-lock-v1.json";
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Credential {
     salt: [u8; 16],
     hash: [u8; 32],
@@ -55,6 +56,18 @@ impl Credential {
     }
 }
 
+fn is_genuine_activity_event(ev: &egui::Event) -> bool {
+    matches!(
+        ev,
+        egui::Event::PointerMoved(_)
+            | egui::Event::PointerButton { .. }
+            | egui::Event::MouseWheel { .. }
+            | egui::Event::Text(_)
+            | egui::Event::Key { .. }
+            | egui::Event::Touch { .. }
+    )
+}
+
 pub struct Privacy {
     credential: Option<Credential>,
     broken: bool,
@@ -69,6 +82,7 @@ pub struct Privacy {
     new: String,
     confirm: String,
     note: String,
+    verify_rx: Option<Receiver<bool>>,
 }
 impl Privacy {
     pub fn load(dir: &Path) -> Self {
@@ -102,6 +116,7 @@ impl Privacy {
             new: String::new(),
             confirm: String::new(),
             note: String::new(),
+            verify_rx: None,
         }
     }
     pub fn clear_fields(&mut self) {
@@ -109,6 +124,13 @@ impl Privacy {
         self.new.clear();
         self.confirm.clear();
         self.note.clear();
+    }
+    fn record_failed_attempt(&mut self) {
+        self.attempts += 1;
+        if self.attempts >= 3 {
+            self.retry = Instant::now() + Duration::from_secs(5 << (self.attempts - 3).min(4));
+        }
+        self.note = "รหัสผ่านไม่ถูกต้อง".into();
     }
     fn authenticate(&mut self) -> Result<()> {
         ensure!(Instant::now() >= self.retry, "โปรดรอก่อนลองอีกครั้ง");
@@ -119,14 +141,64 @@ impl Privacy {
             .as_ref()
             .is_some_and(|c| c.matches(&password))
         {
-            self.attempts += 1;
-            if self.attempts >= 3 {
-                self.retry = Instant::now() + Duration::from_secs(5 << (self.attempts - 3).min(4));
-            }
+            self.record_failed_attempt();
             anyhow::bail!("รหัสผ่านไม่ถูกต้อง");
         }
         self.attempts = 0;
         Ok(())
+    }
+    fn start_async_unlock(&mut self, ctx: &Context) {
+        if self.verify_rx.is_some() {
+            return;
+        }
+        if Instant::now() < self.retry {
+            self.note = "โปรดรอก่อนลองอีกครั้ง".into();
+            return;
+        }
+        if self.current.is_empty() {
+            return;
+        }
+        let Some(cred) = self.credential.clone() else {
+            return;
+        };
+        self.field_epoch += 1;
+        let password = std::mem::take(&mut self.current);
+        self.note.clear();
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ok = cred.matches(&password);
+            let _ = tx.send(ok);
+            repaint_ctx.request_repaint();
+        });
+        self.verify_rx = Some(rx);
+    }
+    fn poll_async_unlock(&mut self, ctx: &Context) {
+        let Some(rx) = self.verify_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(true) => {
+                self.verify_rx = None;
+                self.attempts = 0;
+                self.locked = false;
+                self.last_activity = Instant::now();
+                self.clear_fields();
+                ctx.request_repaint();
+            }
+            Ok(false) => {
+                self.verify_rx = None;
+                self.record_failed_attempt();
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.verify_rx = None;
+                self.note = "ตรวจสอบรหัสผ่านไม่สำเร็จ".into();
+            }
+        }
     }
     fn save(&mut self, dir: &Path, disable: bool) -> Result<()> {
         ensure!(!self.broken, "อ่านไฟล์ล็อกไม่ได้");
@@ -149,6 +221,7 @@ impl Privacy {
                 } else {
                     Credential::new(&self.new, self.minutes)?
                 };
+            std::fs::create_dir_all(dir)?;
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             serde_json::to_writer(&mut tmp, &credential)?;
             tmp.as_file().sync_all()?;
@@ -162,6 +235,7 @@ impl Privacy {
     }
     fn lock(&mut self) {
         self.clear_fields();
+        self.verify_rx = None;
         self.curtain = false;
         self.locked = true;
     }
@@ -185,7 +259,7 @@ impl Privacy {
                 self.curtain = !self.curtain;
                 self.clear_fields();
             }
-            if ctx.input(|i| !i.events.is_empty()) {
+            if ctx.input(|i| i.events.iter().any(is_genuine_activity_event)) {
                 self.last_activity = Instant::now();
             }
         }
@@ -209,6 +283,7 @@ impl Privacy {
         }
     }
     pub fn screen(&mut self, ctx: &Context) {
+        self.poll_async_unlock(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -217,22 +292,23 @@ impl Privacy {
                     ui.label("อ่านไฟล์ App Lock ไม่ได้ โปรดตรวจสอบสิทธิ์หรือคืนค่าไฟล์จากสำเนาสำรอง");
                 } else if self.locked {
                     ui.label("ล็อกแอปอยู่");
-                    let input = ui
-                        .push_id(("unlock", self.field_epoch), |ui| {
-                            Self::field(ui, &mut self.current, "รหัสผ่านแอป")
-                        })
-                        .inner;
-                    input.request_focus();
-                    if ui.button("ปลดล็อก").clicked() || ctx.input(|i| i.key_pressed(Key::Enter))
-                    {
-                        match self.authenticate() {
-                            Ok(()) => {
-                                self.locked = false;
-                                self.last_activity = Instant::now();
-                                self.clear_fields();
-                                ctx.request_repaint();
-                            }
-                            Err(e) => self.note = e.to_string(),
+                    let verifying = self.verify_rx.is_some();
+                    if verifying {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("กำลังตรวจสอบ...");
+                        });
+                    } else {
+                        let input = ui
+                            .push_id(("unlock", self.field_epoch), |ui| {
+                                Self::field(ui, &mut self.current, "รหัสผ่านแอป")
+                            })
+                            .inner;
+                        input.request_focus();
+                        let submit =
+                            ui.button("ปลดล็อก").clicked() || ctx.input(|i| i.key_pressed(Key::Enter));
+                        if submit && !self.current.is_empty() {
+                            self.start_async_unlock(ctx);
                         }
                     }
                     self.feedback(ui);
@@ -352,6 +428,11 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| p.screen(ctx));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.verify_rx.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = ctx.run(Default::default(), |ctx| p.screen(ctx));
+        }
         assert!(!p.covered());
         assert!(p.current.is_empty());
         p.current = "example passphrase".into();
@@ -400,5 +481,58 @@ mod tests {
         p.last_activity = Instant::now();
         p.update(&ctx, true);
         assert!(p.locked);
+    }
+
+    #[test]
+    fn empty_enter_does_not_increment_attempts_and_focus_loss_does_not_reset_activity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = Privacy::load(tmp.path());
+        p.credential = Some(Credential {
+            salt: [0; 16],
+            hash: [0; 32],
+            minutes: 5,
+        });
+        p.locked = true;
+
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |ctx| p.screen(ctx));
+        for _ in 0..5 {
+            let enter = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(enter, |ctx| p.screen(ctx));
+        }
+        assert_eq!(p.attempts, 0);
+        assert!(p.verify_rx.is_none());
+        assert!(p.retry <= Instant::now());
+
+        // Non-interaction events must not reset idle timer.
+        p.locked = false;
+        let stale = Instant::now() - Duration::from_secs(30);
+        p.last_activity = stale;
+        let passive = egui::RawInput {
+            events: vec![
+                egui::Event::WindowFocused(false),
+                egui::Event::PointerGone,
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(passive, |ctx| p.update(ctx, false));
+        assert_eq!(p.last_activity, stale);
+
+        // Genuine user input does reset idle timer.
+        let active = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(egui::pos2(10.0, 20.0))],
+            ..Default::default()
+        };
+        let _ = ctx.run(active, |ctx| p.update(ctx, false));
+        assert!(p.last_activity > stale);
     }
 }

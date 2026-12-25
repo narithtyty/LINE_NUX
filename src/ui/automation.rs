@@ -74,6 +74,15 @@ impl AutomationUi {
         self.open = true;
         self.tab = Tab::Reminder;
     }
+    pub fn clear_reminder_for(&mut self, message_id: &str) {
+        if self
+            .reminder
+            .as_ref()
+            .is_some_and(|(_, id, _)| id == message_id)
+        {
+            self.reminder = None;
+        }
+    }
     pub fn saved(&mut self, result: Result<(), String>) {
         let change = self.pending.take();
         self.error = result.err();

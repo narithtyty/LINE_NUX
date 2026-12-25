@@ -11,8 +11,8 @@ use tracing::warn;
 
 use crate::domain::{
     aggregate_reactions, count_message_readers, extract_flex_plain_text, format_call_label,
-    format_read_receipt_label, ChatMessage, ChatType, MediaKind, MessageContent, ReactionKind,
-    ReadReceipt, UiCommand,
+    format_read_receipt_label, ChatMessage, ChatType, DownloadState, MediaKind, MessageContent,
+    ReactionKind, ReadReceipt, UiCommand,
 };
 use crate::ui::chat_list::{avatar_color, initial_char};
 use crate::ui::emoji::{self, ColorEmojiCache};
@@ -238,7 +238,7 @@ fn local_media_path_of(content: &MessageContent) -> Option<&Path> {
         | MessageContent::File {
             local_path: Some(p),
             ..
-        } => Some(p.as_path()),
+        } if crate::media::is_non_empty_file(p) => Some(p.as_path()),
         _ => None,
     }
 }
@@ -251,23 +251,109 @@ fn current_my_reaction(msg: &ChatMessage, my_mid: Option<&str>) -> Option<Reacti
         .map(|r| r.kind)
 }
 
-pub(crate) fn save_media_to_disk(src: PathBuf, on_toast: &mut dyn FnMut(String, ToastKind)) {
-    let suggested = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("media")
-        .to_string();
-    on_toast("กำลังเปิดหน้าต่างบันทึกไฟล์...".to_string(), ToastKind::Info);
-    std::thread::spawn(move || {
-        if let Some(dest) = rfd::FileDialog::new()
-            .set_file_name(&suggested)
-            .save_file()
-        {
-            if let Err(err) = std::fs::copy(&src, &dest) {
-                warn!("Failed to save media {} to {}: {err}", src.display(), dest.display());
+#[allow(clippy::too_many_arguments)]
+fn render_media_action_buttons(
+    ui: &mut Ui,
+    media_id: &str,
+    kind: MediaKind,
+    suggested_filename: Option<&str>,
+    local_path: Option<&Path>,
+    open_label: &str,
+    download_label: &str,
+    download_states: &HashMap<String, DownloadState>,
+    palette: &LinePalette,
+    on_cmd: &mut dyn FnMut(UiCommand),
+    on_toast: &mut dyn FnMut(String, ToastKind),
+) {
+    if let Some(state) = download_states.get(media_id).filter(|s| s.active()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.spinner();
+            let status_text = match state {
+                DownloadState::Queued => "รอคิว...",
+                DownloadState::Downloading => "กำลังดาวน์โหลด...",
+                DownloadState::Saving => "กำลังบันทึก...",
+                _ => "กำลังดำเนินการ...",
+            };
+            ui.label(RichText::new(status_text).small().color(palette.muted_text));
+            if matches!(state, DownloadState::Queued | DownloadState::Downloading) {
+                let cancel_btn = Button::new(
+                    RichText::new("ยกเลิก")
+                        .small()
+                        .color(palette.primary_text),
+                )
+                .fill(palette.surface_subtle)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(CornerRadius::same(8));
+                if ui.add(cancel_btn).clicked() {
+                    on_cmd(UiCommand::CancelDownload(media_id.to_string()));
+                }
             }
-        }
-    });
+        });
+        return;
+    }
+
+    if let Some(path) = local_path.filter(|p| crate::media::is_non_empty_file(p)) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            let open_btn = Button::new(
+                RichText::new(open_label)
+                    .strong()
+                    .color(palette.on_accent),
+            )
+            .fill(palette.accent)
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(open_btn).clicked() {
+                open_local_file(path, on_toast);
+            }
+            let save_btn = Button::new(
+                RichText::new("บันทึกเป็น…").color(palette.primary_text),
+            )
+            .fill(palette.surface_subtle)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(save_btn).clicked() {
+                on_cmd(UiCommand::SaveMediaAs {
+                    message_id: media_id.to_string(),
+                    kind,
+                    suggested_filename: suggested_filename.map(str::to_string),
+                    cached_path: Some(path.to_path_buf()),
+                });
+            }
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            let dl_btn = Button::new(
+                RichText::new(download_label).color(palette.primary_text),
+            )
+            .fill(palette.surface_subtle)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(dl_btn).clicked() {
+                on_cmd(UiCommand::DownloadMedia {
+                    message_id: media_id.to_string(),
+                    kind,
+                    suggested_filename: suggested_filename.map(str::to_string),
+                    open_after: true,
+                });
+            }
+            let save_btn = Button::new(
+                RichText::new("บันทึกเป็น…").color(palette.primary_text),
+            )
+            .fill(palette.surface_subtle)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(save_btn).clicked() {
+                on_cmd(UiCommand::SaveMediaAs {
+                    message_id: media_id.to_string(),
+                    kind,
+                    suggested_filename: suggested_filename.map(str::to_string),
+                    cached_path: None,
+                });
+            }
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,6 +374,7 @@ pub(super) fn render_message_row(
     is_focused_match: bool,
     max_bubble_w: f32,
     sticker_paths: &HashMap<String, PathBuf>,
+    download_states: &HashMap<String, DownloadState>,
     palette: &LinePalette,
     emoji_cache: &mut ColorEmojiCache,
     preview_image: &mut ImagePreviewState,
@@ -468,8 +555,18 @@ pub(super) fn render_message_row(
             parts.push(format!("{latitude:.5}, {longitude:.5}"));
             Some(parts.join("\n"))
         }
-        MessageContent::File { file_name, .. } => {
-            (!file_name.trim().is_empty()).then(|| file_name.clone())
+        MessageContent::File {
+            message_id,
+            file_name,
+            local_path,
+            ..
+        } => {
+            let media_id = if message_id.is_empty() {
+                msg.id.as_str()
+            } else {
+                message_id.as_str()
+            };
+            crate::media::resolve_display_file_name(media_id, file_name, local_path.as_deref())
         }
         MessageContent::Call {
             is_video,
@@ -535,6 +632,7 @@ pub(super) fn render_message_row(
                                 bubble_padding,
                                 max_bubble_w,
                                 sticker_paths,
+                                download_states,
                                 palette,
                                 emoji_cache,
                                 preview_image,
@@ -621,6 +719,7 @@ pub(super) fn render_message_row(
                                 bubble_padding,
                                 max_bubble_w,
                                 sticker_paths,
+                                download_states,
                                 palette,
                                 emoji_cache,
                                 preview_image,
@@ -1235,49 +1334,97 @@ fn render_message_context_menu(
         ..
     } = &msg.content
     {
-        if ui.button("ดูรูปภาพ").clicked() {
+        if crate::media::is_non_empty_file(path) && ui.button("ดูรูปภาพ").clicked() {
             preview_image.open(path.clone());
             ui.close_menu();
         }
     }
 
-    if let Some(media_path) = local_media_path_of(&msg.content) {
-        if ui.button("เปิดไฟล์").clicked() {
-            open_local_file(media_path, on_toast);
-            ui.close_menu();
-        }
-        if ui.button("บันทึกสื่อ").clicked() {
-            save_media_to_disk(media_path.to_path_buf(), on_toast);
-            ui.close_menu();
-        }
-        if ui.button("คัดลอกชื่อไฟล์").clicked() {
-            let name = media_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file");
-            ui.ctx().copy_text(name.to_string());
-            on_toast("คัดลอกชื่อไฟล์แล้ว".to_string(), ToastKind::Info);
-            ui.close_menu();
-        }
-    } else if let MessageContent::File {
-        message_id,
-        file_name,
-        ..
-    } = &msg.content
-    {
-        let media_id = if message_id.is_empty() {
-            msg.id.clone()
-        } else {
-            message_id.clone()
+    if let Some(att) = msg.attachment() {
+        let media_path = local_media_path_of(&msg.content);
+        let (clean_filename, has_copyable_name) = match &msg.content {
+            MessageContent::File {
+                message_id,
+                file_name,
+                local_path,
+                ..
+            } => {
+                let media_id = if message_id.is_empty() {
+                    msg.id.as_str()
+                } else {
+                    message_id.as_str()
+                };
+                match crate::media::resolve_display_file_name(
+                    media_id,
+                    file_name,
+                    local_path.as_deref().or(media_path),
+                ) {
+                    Some(name) => (name, true),
+                    None => (
+                        crate::media::suggested_save_filename(
+                            att.kind,
+                            &att.id,
+                            att.filename.as_deref(),
+                            media_path,
+                        ),
+                        false,
+                    ),
+                }
+            }
+            _ => {
+                let suggested = crate::media::suggested_save_filename(
+                    att.kind,
+                    &att.id,
+                    att.filename.as_deref(),
+                    media_path,
+                );
+                let has_name = att.filename.as_deref().is_some_and(|n| !n.trim().is_empty());
+                (suggested, has_name)
+            }
         };
-        if ui.button("เปิดไฟล์").clicked() {
-            on_cmd(UiCommand::DownloadMedia {
-                message_id: media_id,
-                kind: MediaKind::File,
-                suggested_filename: (!file_name.trim().is_empty()).then(|| file_name.clone()),
-                open_after: true,
-            });
-            ui.close_menu();
+        if let Some(media_path) = media_path {
+            if ui.button("เปิดไฟล์").clicked() {
+                open_local_file(media_path, on_toast);
+                ui.close_menu();
+            }
+            if ui.button("บันทึกเป็น…").clicked() {
+                on_cmd(UiCommand::SaveMediaAs {
+                    message_id: att.id.clone(),
+                    kind: att.kind,
+                    suggested_filename: att.filename.clone(),
+                    cached_path: Some(media_path.to_path_buf()),
+                });
+                ui.close_menu();
+            }
+            if ui.button("คัดลอกชื่อไฟล์").clicked() {
+                ui.ctx().copy_text(clean_filename);
+                on_toast("คัดลอกชื่อไฟล์แล้ว".to_string(), ToastKind::Info);
+                ui.close_menu();
+            }
+        } else {
+            if att.kind != MediaKind::Image && ui.button("ดาวน์โหลดและเปิด").clicked() {
+                on_cmd(UiCommand::DownloadMedia {
+                    message_id: att.id.clone(),
+                    kind: att.kind,
+                    suggested_filename: att.filename.clone(),
+                    open_after: true,
+                });
+                ui.close_menu();
+            }
+            if ui.button("บันทึกเป็น…").clicked() {
+                on_cmd(UiCommand::SaveMediaAs {
+                    message_id: att.id.clone(),
+                    kind: att.kind,
+                    suggested_filename: att.filename.clone(),
+                    cached_path: None,
+                });
+                ui.close_menu();
+            }
+            if has_copyable_name && ui.button("คัดลอกชื่อไฟล์").clicked() {
+                ui.ctx().copy_text(clean_filename);
+                on_toast("คัดลอกชื่อไฟล์แล้ว".to_string(), ToastKind::Info);
+                ui.close_menu();
+            }
         }
     }
 
@@ -1456,6 +1603,7 @@ pub(super) fn render_message_body(
     bubble_padding: Margin,
     max_bubble_w: f32,
     sticker_paths: &HashMap<String, PathBuf>,
+    download_states: &HashMap<String, DownloadState>,
     palette: &LinePalette,
     emoji_cache: &mut ColorEmojiCache,
     preview_image: &mut ImagePreviewState,
@@ -1557,15 +1705,17 @@ pub(super) fn render_message_body(
                                         }
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing.x = 0.0;
+                                            let emoji_size =
+                                                ui.text_style_height(&egui::TextStyle::Body) * 1.15;
                                             for seg in split_text_and_urls(line) {
                                                 match seg {
                                                     TextSegment::Plain(p) => {
-                                                        let r = ui.add(
-                                                            Label::new(
-                                                                RichText::new(p).color(text_color),
-                                                            )
-                                                            .wrap()
-                                                            .selectable(true),
+                                                        let r = emoji::render_rich_emoji_text(
+                                                            ui,
+                                                            p,
+                                                            text_color,
+                                                            emoji_size,
+                                                            emoji_cache,
                                                         );
                                                         union_resp(r);
                                                     }
@@ -1585,9 +1735,19 @@ pub(super) fn render_message_body(
                                                             )
                                                             .on_hover_text(url);
                                                         if r.clicked() {
-                                                            ui.ctx().open_url(
-                                                                egui::OpenUrl::new_tab(url),
-                                                            );
+                                                            if let Err(err) =
+                                                                flex_view::open_external_url(url)
+                                                            {
+                                                                warn!(
+                                                                    "Failed to open inline URL {url}: {err}"
+                                                                );
+                                                                on_toast(
+                                                                    format!(
+                                                                        "เปิดลิงก์ไม่สำเร็จ: {err}"
+                                                                    ),
+                                                                    ToastKind::Error,
+                                                                );
+                                                            }
                                                         }
                                                         union_resp(r);
                                                     }
@@ -1655,7 +1815,9 @@ pub(super) fn render_message_body(
                             CornerRadius::same(12),
                             palette.surface_subtle,
                         );
-                    } else if let Some(path) = local_path {
+                    } else if let Some(path) =
+                        local_path.as_deref().filter(|p| crate::media::is_non_empty_file(p))
+                    {
                         let uri = file_uri(path);
                         if let Ok(egui::load::TexturePoll::Ready { texture }) =
                             Image::new(&uri).load_for_size(ui.ctx(), img_max)
@@ -1683,7 +1845,7 @@ pub(super) fn render_message_body(
                             });
                         }
                         if resp.clicked() {
-                            preview_image.open(path.clone());
+                            preview_image.open(path.to_path_buf());
                         }
                         resp.context_menu(|ui| {
                             render_message_context_menu(
@@ -1752,7 +1914,8 @@ pub(super) fn render_message_body(
             } else {
                 let resolved = local_path
                     .as_ref()
-                    .or_else(|| sticker_paths.get(sticker_id));
+                    .or_else(|| sticker_paths.get(sticker_id))
+                    .filter(|p| crate::media::is_non_empty_file(p));
 
                 if let Some(path) = resolved {
                     ui.add(
@@ -1834,7 +1997,10 @@ pub(super) fn render_message_body(
                                 CornerRadius::same(8),
                                 palette.surface_subtle,
                             );
-                        } else if let Some(prev_path) = preview_local_path {
+                        } else if let Some(prev_path) = preview_local_path
+                            .as_deref()
+                            .filter(|p| crate::media::is_non_empty_file(p))
+                        {
                             let uri = file_uri(prev_path);
                             if let Ok(egui::load::TexturePoll::Ready { texture }) =
                                 Image::new(&uri).load_for_size(ui.ctx(), preview_max)
@@ -1906,33 +2072,19 @@ pub(super) fn render_message_body(
                         });
                         ui.add_space(4.0);
 
-                        if let Some(path) = local_path {
-                            let btn = Button::new(
-                                RichText::new("เปิดวิดีโอ")
-                                    .strong()
-                                    .color(palette.on_accent),
-                            )
-                            .fill(palette.accent)
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(btn).clicked() {
-                                open_local_file(path, on_toast);
-                            }
-                        } else {
-                            let btn = Button::new(
-                                RichText::new("ดาวน์โหลดและเปิด").color(palette.primary_text),
-                            )
-                            .fill(palette.surface_subtle)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(btn).clicked() {
-                                on_cmd(UiCommand::DownloadMedia {
-                                    message_id: media_id,
-                                    kind: MediaKind::Video,
-                                    suggested_filename: None,
-                                    open_after: true,
-                                });
-                            }
-                        }
+                        render_media_action_buttons(
+                            ui,
+                            &media_id,
+                            MediaKind::Video,
+                            None,
+                            local_path.as_deref(),
+                            "เปิดวิดีโอ",
+                            "ดาวน์โหลดและเปิด",
+                            download_states,
+                            palette,
+                            on_cmd,
+                            on_toast,
+                        );
                     });
                 });
         }
@@ -1971,33 +2123,19 @@ pub(super) fn render_message_body(
                             }
                         });
                         ui.add_space(10.0);
-                        if let Some(path) = local_path {
-                            let btn = Button::new(
-                                RichText::new("เล่นเสียง")
-                                    .strong()
-                                    .color(palette.on_accent),
-                            )
-                            .fill(palette.accent)
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(btn).clicked() {
-                                open_local_file(path, on_toast);
-                            }
-                        } else {
-                            let btn = Button::new(
-                                RichText::new("ดาวน์โหลดและเล่น").color(palette.primary_text),
-                            )
-                            .fill(palette.surface_subtle)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(btn).clicked() {
-                                on_cmd(UiCommand::DownloadMedia {
-                                    message_id: media_id,
-                                    kind: MediaKind::Audio,
-                                    suggested_filename: None,
-                                    open_after: true,
-                                });
-                            }
-                        }
+                        render_media_action_buttons(
+                            ui,
+                            &media_id,
+                            MediaKind::Audio,
+                            None,
+                            local_path.as_deref(),
+                            "เล่นเสียง",
+                            "ดาวน์โหลดและเล่น",
+                            download_states,
+                            palette,
+                            on_cmd,
+                            on_toast,
+                        );
                     });
                 });
         }
@@ -2013,10 +2151,24 @@ pub(super) fn render_message_body(
             } else {
                 message_id.clone()
             };
-            let display_name = if file_name.trim().is_empty() {
-                "ไฟล์แนบ"
-            } else {
-                file_name.trim()
+            let resolved_name = crate::media::resolve_display_file_name(
+                &media_id,
+                file_name,
+                local_path.as_deref(),
+            );
+            let display_name = resolved_name.as_deref().unwrap_or("ไฟล์แนบ");
+            let ext_full = resolved_name
+                .as_deref()
+                .and_then(crate::media::file_extension);
+            let ext_badge = resolved_name
+                .as_deref()
+                .map(crate::media::file_extension_badge)
+                .unwrap_or_else(|| "FILE".to_string());
+            let subtitle = match (ext_full.as_deref(), *file_size) {
+                (Some(ext), size) if size > 0 => format!("ไฟล์ {ext}  •  {}", format_file_size(size)),
+                (Some(ext), _) => format!("ไฟล์ {ext}"),
+                (None, size) if size > 0 => format!("ไฟล์  •  {}", format_file_size(size)),
+                (None, _) => "ไฟล์แนบ".to_string(),
             };
             let inner_max = (max_bubble_w.clamp(96.0, 320.0) - 30.0).max(66.0);
             let card_resp = ui
@@ -2033,53 +2185,60 @@ pub(super) fn render_message_body(
                             .show(ui, |ui| {
                                 ui.set_max_width(inner_max);
                                 ui.vertical(|ui| {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(display_name)
-                                                .strong()
-                                                .color(palette.primary_text),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "ไฟล์  •  {}",
-                                            format_file_size(*file_size)
-                                        ))
-                                        .small()
-                                        .color(palette.muted_text),
-                                    );
-                                    ui.add_space(6.0);
-                                    if let Some(path) = local_path {
-                                        let btn = Button::new(
-                                            RichText::new("เปิดไฟล์")
-                                                .strong()
-                                                .color(palette.on_accent),
-                                        )
-                                        .fill(palette.accent)
-                                        .corner_radius(CornerRadius::same(8));
-                                        if ui.add(btn).clicked() {
-                                            open_local_file(path, on_toast);
-                                        }
-                                    } else {
-                                        let btn = Button::new(
-                                            RichText::new("ดาวน์โหลดและเปิด")
-                                                .color(palette.primary_text),
-                                        )
-                                        .fill(palette.surface_subtle)
-                                        .stroke(Stroke::new(1.0_f32, palette.border))
-                                        .corner_radius(CornerRadius::same(8));
-                                        if ui.add(btn).clicked() {
-                                            on_cmd(UiCommand::DownloadMedia {
-                                                message_id: media_id.clone(),
-                                                kind: MediaKind::File,
-                                                suggested_filename: (!file_name.trim().is_empty())
-                                                    .then(|| file_name.clone()),
-                                                open_after: true,
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        Frame::new()
+                                            .fill(palette.surface_subtle)
+                                            .stroke(Stroke::new(1.0_f32, palette.border))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .show(ui, |ui| {
+                                                let (badge_rect, _) = ui.allocate_exact_size(
+                                                    vec2(42.0, 42.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.put(
+                                                    badge_rect,
+                                                    Label::new(
+                                                        RichText::new(&ext_badge)
+                                                            .strong()
+                                                            .size(11.0)
+                                                            .color(palette.accent),
+                                                    )
+                                                    .selectable(false),
+                                                );
                                             });
-                                        }
-                                    }
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(display_name)
+                                                        .strong()
+                                                        .color(palette.primary_text),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            )
+                                            .on_hover_text(display_name);
+                                            ui.label(
+                                                RichText::new(subtitle)
+                                                    .small()
+                                                    .color(palette.muted_text),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    render_media_action_buttons(
+                                        ui,
+                                        &media_id,
+                                        MediaKind::File,
+                                        resolved_name.as_deref(),
+                                        local_path.as_deref(),
+                                        "เปิดไฟล์",
+                                        "ดาวน์โหลดและเปิด",
+                                        download_states,
+                                        palette,
+                                        on_cmd,
+                                        on_toast,
+                                    );
                                 });
                             });
                     },
@@ -2526,6 +2685,7 @@ mod tests {
                             false,
                             420.0,
                             &HashMap::new(),
+                            &HashMap::new(),
                             &LinePalette::for_theme(false),
                             &mut ColorEmojiCache::default(),
                             &mut ImagePreviewState::default(),
@@ -2622,6 +2782,7 @@ mod tests {
                             false,
                             420.0,
                             &sticker_paths,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             &mut preview_image,
@@ -2646,6 +2807,7 @@ mod tests {
                             false,
                             420.0,
                             &sticker_paths,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             &mut preview_image,
@@ -2685,5 +2847,209 @@ mod tests {
         let (out_react_2, in_react_2) = run_frame(Some(in_unhovered.center()), &mut view_state);
         assert_eq!(out_unhovered, out_react_2);
         assert_eq!(in_unhovered, in_react_2);
+    }
+
+    #[test]
+    fn file_card_renders_uncached_downloading_cached_and_stale_states() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_file = tmp.path().join("doc.pdf");
+        std::fs::write(&existing_file, b"pdf").expect("write file");
+        let missing_file = tmp.path().join("deleted.pdf");
+
+        let palette = LinePalette::for_theme(false);
+        let editor_id = Id::new("file_card_editor");
+        let sticker_paths = HashMap::new();
+
+        let render_state = |local_path: Option<PathBuf>,
+                            download_states: &HashMap<String, DownloadState>|
+         -> egui::FullOutput {
+            let msg = ChatMessage {
+                id: "file_1".into(),
+                chat_mid: "c1".into(),
+                sender_mid: "u1".into(),
+                sender_name: None,
+                is_outgoing: false,
+                content: MessageContent::File {
+                    message_id: "file_1".into(),
+                    file_name: "รายงานประจำปี.pdf".into(),
+                    file_size: 2048,
+                    local_path,
+                },
+                created_at: 1_700_000_000_000,
+                is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: vec![],
+            };
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_message_row(
+                        ui,
+                        &msg,
+                        ChatType::User,
+                        std::slice::from_ref(&msg),
+                        &[],
+                        Some("me"),
+                        editor_id,
+                        &mut ChatViewState::default(),
+                        ChatDensity::Comfortable,
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                        360.0,
+                        &sticker_paths,
+                        download_states,
+                        &palette,
+                        &mut ColorEmojiCache::default(),
+                        &mut ImagePreviewState::default(),
+                        &mut |_| {},
+                        &mut |_, _| {},
+                    );
+                });
+            })
+        };
+
+        let collect_text = |output: &egui::FullOutput| -> String {
+            let mut buf = String::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(ts) = &clipped.shape {
+                    buf.push_str(&ts.galley.job.text);
+                    buf.push(' ');
+                }
+            }
+            buf
+        };
+
+        // 1. Uncached: shows download & save-as.
+        let uncached = collect_text(&render_state(None, &HashMap::new()));
+        assert!(uncached.contains("ดาวน์โหลดและเปิด"), "got: {uncached}");
+        assert!(uncached.contains("บันทึกเป็น…"), "got: {uncached}");
+
+        // 2. Downloading: shows progress status & cancel.
+        let dl_map = HashMap::from([("file_1".to_string(), DownloadState::Downloading)]);
+        let downloading = collect_text(&render_state(None, &dl_map));
+        assert!(downloading.contains("กำลังดาวน์โหลด..."), "got: {downloading}");
+        assert!(downloading.contains("ยกเลิก"), "got: {downloading}");
+
+        // 3. Cached existing file: shows open & save-as.
+        let cached = collect_text(&render_state(Some(existing_file), &HashMap::new()));
+        assert!(cached.contains("เปิดไฟล์"), "got: {cached}");
+        assert!(cached.contains("บันทึกเป็น…"), "got: {cached}");
+
+        // 4. Stale deleted cache path: falls back to download & save-as.
+        let stale = collect_text(&render_state(Some(missing_file), &HashMap::new()));
+        assert!(stale.contains("ดาวน์โหลดและเปิด"), "got: {stale}");
+        assert!(stale.contains("บันทึกเป็น…"), "got: {stale}");
+    }
+
+    #[test]
+    fn file_card_renders_extension_badge_sanitizes_bidi_and_falls_back_to_cache_name() {
+        let palette = LinePalette::for_theme(false);
+        let editor_id = Id::new("file_card_ext_editor");
+        let sticker_paths = HashMap::new();
+
+        let render_msg = |msg: ChatMessage| -> String {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_message_row(
+                        ui,
+                        &msg,
+                        ChatType::User,
+                        std::slice::from_ref(&msg),
+                        &[],
+                        Some("me"),
+                        editor_id,
+                        &mut ChatViewState::default(),
+                        ChatDensity::Comfortable,
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                        360.0,
+                        &sticker_paths,
+                        &HashMap::new(),
+                        &palette,
+                        &mut ColorEmojiCache::default(),
+                        &mut ImagePreviewState::default(),
+                        &mut |_| {},
+                        &mut |_, _| {},
+                    );
+                });
+            });
+            let mut buf = String::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(ts) = &clipped.shape {
+                    buf.push_str(&ts.galley.job.text);
+                    buf.push(' ');
+                }
+            }
+            buf
+        };
+
+        let make_file_msg = |id: &str, name: &str, size: u64, local_path: Option<PathBuf>| {
+            ChatMessage {
+                id: id.into(),
+                chat_mid: "c1".into(),
+                sender_mid: "u1".into(),
+                sender_name: None,
+                is_outgoing: false,
+                content: MessageContent::File {
+                    message_id: id.into(),
+                    file_name: name.into(),
+                    file_size: size,
+                    local_path,
+                },
+                created_at: 1_700_000_000_000,
+                is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: vec![],
+            }
+        };
+
+        // Normal PDF with size
+        let pdf = render_msg(make_file_msg("m_pdf", "รายงานประจำปี.pdf", 2048, None));
+        assert!(pdf.contains("รายงานประจำปี.pdf"), "got: {pdf}");
+        assert!(pdf.contains("PDF"), "got: {pdf}");
+        assert!(pdf.contains("ไฟล์ PDF  •  2.0 KB"), "got: {pdf}");
+
+        // >4-char extension: badge truncated to 4 chars ("JSON"), subtitle keeps full "JSONL"
+        let jsonl = render_msg(make_file_msg("m_jsonl", "events.jsonl", 512, None));
+        assert!(jsonl.contains("JSON"), "got: {jsonl}");
+        assert!(jsonl.contains("ไฟล์ JSONL"), "got: {jsonl}");
+
+        // No extension: badge falls back to "FILE"
+        let no_ext = render_msg(make_file_msg("m_noext", "Makefile", 128, None));
+        assert!(no_ext.contains("Makefile"), "got: {no_ext}");
+        assert!(no_ext.contains("FILE"), "got: {no_ext}");
+
+        // BiDi spoofed filename is sanitized (U+202E removed)
+        let bidi = render_msg(make_file_msg("m_bidi", "invoice\u{202E}fdp.sh", 64, None));
+        assert!(!bidi.contains('\u{202E}'), "got: {bidi}");
+        assert!(bidi.contains("invoicefdp.sh"), "got: {bidi}");
+
+        // Empty file_name falls back to cached path name with `{id}_` prefix stripped
+        let fallback = render_msg(make_file_msg(
+            "m_cache",
+            "",
+            0,
+            Some(PathBuf::from("/tmp/m_cache_summary.docx")),
+        ));
+        assert!(fallback.contains("summary.docx"), "got: {fallback}");
+        assert!(fallback.contains("DOCX"), "got: {fallback}");
+        assert!(fallback.contains("ไฟล์ DOCX"), "got: {fallback}");
     }
 }

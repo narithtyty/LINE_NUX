@@ -176,7 +176,7 @@ pub(super) fn render_info_panel(
                             MessageContent::Image {
                                 local_path: Some(p),
                                 ..
-                            } => Some(p),
+                            } if crate::media::is_non_empty_file(p) => Some(p),
                             _ => None,
                         })
                         .take(12)

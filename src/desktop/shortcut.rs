@@ -2,37 +2,62 @@ use super::{Action, Events};
 use anyhow::{Context, Result};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use futures_util::StreamExt;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
 use tokio::sync::watch;
 use x11rb::{
     connection::Connection,
     protocol::{
-        xproto::{ConnectionExt, GrabMode, ModMask},
+        xproto::{ConnectionExt, GrabMode, ModMask, Window},
         Event,
     },
 };
 
 const ID: &str = "show-line-nux";
+const PORTAL_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const PORTAL_RETRY_MAX: Duration = Duration::from_secs(30);
+
 pub(super) async fn run(events: Events, x11: bool, mut enabled: watch::Receiver<bool>) {
+    let mut backoff = PORTAL_RETRY_INITIAL;
     loop {
         if enabled.has_changed().is_err() {
             break;
         }
         if *enabled.borrow_and_update() {
             let result = if x11 {
-                tokio::select! {
-                    res=listen_x11(&events)=>res,
-                    _=enabled.changed()=>continue,
-                }
+                listen_x11(&events, &mut enabled).await
             } else {
                 listen_portal(&events, &mut enabled).await
             };
-            if let Err(e) = result {
-                tracing::warn!("Global shortcut unavailable: {e:#}");
-                events.send(Action::Shortcut(
-                    "ลงทะเบียนไม่ได้ ตรวจสอบคีย์ที่ถูกใช้งานหรือการรองรับของเดสก์ท็อป".into(),
-                ));
-            } else {
-                continue;
+            match result {
+                Ok(()) => {
+                    backoff = PORTAL_RETRY_INITIAL;
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("Global shortcut unavailable: {e:#}");
+                    events.send(Action::Shortcut(
+                        "ลงทะเบียนไม่ได้ ตรวจสอบคีย์ที่ถูกใช้งานหรือการรองรับของเดสก์ท็อป".into(),
+                    ));
+                    if !x11 {
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {
+                                backoff = (backoff * 2).min(PORTAL_RETRY_MAX);
+                                continue;
+                            }
+                            res = enabled.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                backoff = PORTAL_RETRY_INITIAL;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
         }
         if enabled.changed().await.is_err() {
@@ -42,8 +67,14 @@ pub(super) async fn run(events: Events, x11: bool, mut enabled: watch::Receiver<
 }
 
 async fn listen_portal(events: &Events, enabled: &mut watch::Receiver<bool>) -> Result<()> {
-    let portal = GlobalShortcuts::new().await?;
-    let session = portal.create_session().await?;
+    let portal = tokio::select! {
+        res = GlobalShortcuts::new() => res?,
+        _ = enabled.changed() => return Ok(()),
+    };
+    let session = tokio::select! {
+        res = portal.create_session() => res?,
+        _ = enabled.changed() => return Ok(()),
+    };
     let listen = async {
         let mut activated = portal.receive_activated().await?;
         let mut closed = session.receive_closed().await?;
@@ -85,42 +116,71 @@ async fn listen_portal(events: &Events, enabled: &mut watch::Receiver<bool>) -> 
     result
 }
 
-async fn listen_x11(events: &Events) -> Result<()> {
-    let conn = tokio::task::spawn_blocking(|| -> Result<_> {
+fn find_and_grab_n<C: Connection>(conn: &C, root: Window) -> Result<u8> {
+    let setup = conn.setup();
+    let first = setup.min_keycode;
+    let map = conn
+        .get_keyboard_mapping(first, setup.max_keycode - first + 1)?
+        .reply()?;
+    let col = usize::from(map.keysyms_per_keycode).max(1);
+    let idx = map
+        .keysyms
+        .chunks(col)
+        .position(|row| matches!(row.first().copied(), Some(k) if k == u32::from(b'n') || k == u32::from(b'N')))
+        .context("N key not mapped")?;
+    let key = first + idx as u8;
+    let mods = ModMask::CONTROL | ModMask::M1;
+    for mask in [
+        mods,
+        mods | ModMask::LOCK,
+        mods | ModMask::M2,
+        mods | ModMask::M2 | ModMask::LOCK,
+    ] {
+        conn.grab_key(false, root, mask, key, GrabMode::ASYNC, GrabMode::ASYNC)?
+            .check()?;
+    }
+    Ok(key)
+}
+
+async fn listen_x11(events: &Events, enabled: &mut watch::Receiver<bool>) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let worker_events = events.clone();
+
+    let mut handle = tokio::task::spawn_blocking(move || -> Result<()> {
         let (conn, screen) = x11rb::connect(None)?;
-        let setup = conn.setup();
-        let root = setup.roots[screen].root;
-        let first = setup.min_keycode;
-        let map = conn
-            .get_keyboard_mapping(first, setup.max_keycode - first + 1)?
-            .reply()?;
-        let col = usize::from(map.keysyms_per_keycode).max(1);
-        let idx = map
-            .keysyms
-            .chunks(col)
-            .position(|row| row.contains(&u32::from(b'n')))
-            .context("N key not mapped")?;
-        let key = first + idx as u8;
-        let mods = ModMask::CONTROL | ModMask::M1;
-        for mask in [
-            mods,
-            mods | ModMask::LOCK,
-            mods | ModMask::M2,
-            mods | ModMask::M2 | ModMask::LOCK,
-        ] {
-            conn.grab_key(false, root, mask, key, GrabMode::ASYNC, GrabMode::ASYNC)?
-                .check()?;
-        }
-        Ok(conn)
-    })
-    .await??;
-    events.send(Action::Shortcut("พร้อมใช้ · Ctrl+Alt+N".into()));
-    loop {
-        while let Some(event) = conn.poll_for_event()? {
-            if matches!(event, Event::KeyPress(_)) {
-                events.send(Action::Show);
+        let root = conn.setup().roots[screen].root;
+        let mut grabbed_key = find_and_grab_n(&conn, root)?;
+        worker_events.send(Action::Shortcut("พร้อมใช้ · Ctrl+Alt+N".into()));
+        while !stop_worker.load(Ordering::Acquire) {
+            while let Some(event) = conn.poll_for_event()? {
+                match event {
+                    Event::KeyPress(_) => worker_events.send(Action::Show),
+                    Event::MappingNotify(_) => {
+                        let _ = conn.ungrab_key(grabbed_key, root, ModMask::ANY);
+                        if let Ok(next_key) = find_and_grab_n(&conn, root) {
+                            grabbed_key = next_key;
+                        }
+                    }
+                    _ => {}
+                }
             }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = conn.ungrab_key(grabbed_key, root, ModMask::ANY);
+        let _ = conn.flush();
+        Ok(())
+    });
+
+    tokio::select! {
+        res = &mut handle => {
+            res??;
+            Ok(())
+        }
+        _ = enabled.changed() => {
+            stop.store(true, Ordering::Release);
+            let _ = handle.await;
+            Ok(())
+        }
     }
 }

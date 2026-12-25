@@ -243,13 +243,10 @@ impl MessageContent {
             Self::Sticker { .. } => "[Sticker]".to_string(),
             Self::Video { .. } => "[วิดีโอ]".to_string(),
             Self::Audio { .. } => "[ข้อความเสียง]".to_string(),
-            Self::File { file_name, .. } => {
-                if file_name.trim().is_empty() {
-                    "[ไฟล์]".to_string()
-                } else {
-                    format!("[ไฟล์] {file_name}")
-                }
-            }
+            Self::File { file_name, .. } => match crate::media::display_file_name(file_name) {
+                Some(clean) => format!("[ไฟล์] {clean}"),
+                None => "[ไฟล์]".to_string(),
+            },
             Self::Location { title, address, .. } => {
                 let label = if !title.trim().is_empty() {
                     title.trim()
@@ -754,6 +751,13 @@ pub enum UiCommand {
         suggested_filename: Option<String>,
         open_after: bool,
     },
+    SaveMediaAs {
+        message_id: String,
+        kind: MediaKind,
+        suggested_filename: Option<String>,
+        cached_path: Option<PathBuf>,
+    },
+    ClearMediaCache,
     SearchLocal {
         query: String,
     },
@@ -838,6 +842,9 @@ pub enum BackendEvent {
     MediaReady {
         key: String,
         local_path: PathBuf,
+    },
+    MediaCacheCleared {
+        freed_bytes: u64,
     },
     SearchResults(Vec<SearchHit>),
     StickerPacksLoaded(Vec<StickerPack>),

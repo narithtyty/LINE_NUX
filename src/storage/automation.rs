@@ -153,18 +153,29 @@ impl SqliteStore {
         account: &str,
         now: i64,
         online: bool,
+        deliver_reminders: bool,
     ) -> Result<Option<Due>> {
-        let ready:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM automation_jobs WHERE account=?1 AND fired=0 AND due<=?2 AND (?3 OR kind='reminder'))",params![account,now,online],|r|r.get(0))?;
+        let ready: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM automation_jobs
+                WHERE account=?1 AND fired=0 AND due<=?2
+                  AND ((?3 AND kind IN ('scheduled','offline')) OR (?4 AND kind='reminder'))
+            )",
+            params![account, now, online, deliver_reminders],
+            |r| r.get(0),
+        )?;
         if !ready {
             return Ok(None);
         }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reminders = {
+        let reminders = if deliver_reminders {
             let mut stmt=tx.prepare("UPDATE automation_jobs SET fired=1 WHERE account=?1 AND kind='reminder' AND fired=0 AND due<=?2 RETURNING chat_mid")?;
             let rows = stmt.query_map(params![account, now], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<String>>>()?
+        } else {
+            Vec::new()
         };
         let mut pending = None;
         if online {

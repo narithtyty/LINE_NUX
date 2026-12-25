@@ -256,6 +256,10 @@ impl MockLineBackend {
 
 #[async_trait]
 impl LineBackend for MockLineBackend {
+    fn requires_raw_media_meta_for_e2ee(&self) -> bool {
+        false
+    }
+
     async fn restore_session(&self) -> Result<Option<LoginProfile>> {
         let state = self.lock_state();
         if state.logged_in {
@@ -367,10 +371,9 @@ impl LineBackend for MockLineBackend {
     async fn send_file(&self, chat_mid: &str, file_path: &Path) -> Result<ChatMessage> {
         let file_name = file_path
             .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("file")
-            .to_string();
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "file".to_string());
         let file_size = tokio::fs::metadata(file_path)
             .await
             .map(|m| m.len())

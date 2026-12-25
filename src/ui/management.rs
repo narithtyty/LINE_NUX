@@ -160,6 +160,29 @@ impl Browser {
         }
     }
 
+    pub fn clear_media_paths(&mut self) {
+        for row in &mut self.rows {
+            match &mut row.content {
+                crate::domain::MessageContent::Image { local_path, .. }
+                | crate::domain::MessageContent::Sticker { local_path, .. }
+                | crate::domain::MessageContent::Audio { local_path, .. }
+                | crate::domain::MessageContent::File { local_path, .. } => {
+                    *local_path = None;
+                }
+                crate::domain::MessageContent::Video {
+                    preview_local_path,
+                    local_path,
+                    ..
+                } => {
+                    *preview_local_path = None;
+                    *local_path = None;
+                }
+                _ => {}
+            }
+        }
+        self.requested.clear();
+    }
+
     pub fn media(&mut self, key: &str, path: &Path) {
         let Some((prefix, id)) = key.split_once(':') else {
             return;
@@ -317,14 +340,14 @@ impl Browser {
                             ui.push_id(&msg.id, |ui| {
                                 ui.horizontal(|ui| {
                                     let a = msg.attachment();
-                                    let path =
-                                        extract_local_path(&msg.content).filter(|p| p.is_file());
+                                    let path = extract_local_path(&msg.content)
+                                        .filter(|p| crate::media::is_non_empty_file(p));
                                     if let Some(a) = &a {
                                         let thumb = match a.kind {
                                             MediaKind::Image => path.clone(),
                                             MediaKind::Video => {
                                                 extract_video_preview_path(&msg.content)
-                                                    .filter(|p| p.is_file())
+                                                    .filter(|p| crate::media::is_non_empty_file(p))
                                             }
                                             _ => None,
                                         };
@@ -398,11 +421,26 @@ impl Browser {
                                                     }
                                                     if ui.small_button("บันทึกเป็น…").clicked()
                                                     {
-                                                        chat_view::save_media_to_disk(p, toast);
+                                                        send(UiCommand::SaveMediaAs {
+                                                            message_id: a.id.clone(),
+                                                            kind: a.kind,
+                                                            suggested_filename: a.filename.clone(),
+                                                            cached_path: Some(p),
+                                                        });
                                                     }
-                                                } else if ui.small_button("ดาวน์โหลด").clicked()
-                                                {
-                                                    send(download(&a));
+                                                } else {
+                                                    if ui.small_button("ดาวน์โหลด").clicked() {
+                                                        send(download(&a));
+                                                    }
+                                                    if ui.small_button("บันทึกเป็น…").clicked()
+                                                    {
+                                                        send(UiCommand::SaveMediaAs {
+                                                            message_id: a.id.clone(),
+                                                            kind: a.kind,
+                                                            suggested_filename: a.filename.clone(),
+                                                            cached_path: None,
+                                                        });
+                                                    }
                                                 }
                                             }
                                         });
@@ -470,8 +508,22 @@ impl Manager {
                             ui.separator();
                             ui.strong(
                                 a.filename
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{:?} · {}", a.kind, a.id)),
+                                    .as_deref()
+                                    .and_then(crate::media::display_file_name)
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "{} · {}",
+                                            match a.kind {
+                                                MediaKind::File => "ไฟล์",
+                                                MediaKind::Image => "รูปภาพ",
+                                                MediaKind::Video | MediaKind::VideoPreview => {
+                                                    "วิดีโอ"
+                                                }
+                                                MediaKind::Audio => "เสียง",
+                                            },
+                                            a.id
+                                        )
+                                    }),
                             );
                             ui.horizontal_wrapped(|ui| {
                                 use DownloadState::*;
@@ -490,14 +542,19 @@ impl Manager {
                                     Saving => {
                                         ui.label("กำลังบันทึก");
                                     }
-                                    Completed(path) if path.is_file() => {
+                                    Completed(path) if crate::media::is_non_empty_file(path) => {
                                         ui.label("สำเร็จ");
                                         if ui.button("เปิด").clicked() {
                                             chat_view::open_local_file(path, toast);
                                         }
                                         if ui.button("บันทึกเป็น…").clicked()
                                         {
-                                            chat_view::save_media_to_disk(path.clone(), toast);
+                                            send(UiCommand::SaveMediaAs {
+                                                message_id: a.id.clone(),
+                                                kind: a.kind,
+                                                suggested_filename: a.filename.clone(),
+                                                cached_path: Some(path.clone()),
+                                            });
                                         }
                                     }
                                     _ => {

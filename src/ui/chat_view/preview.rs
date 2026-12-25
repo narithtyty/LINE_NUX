@@ -104,25 +104,27 @@ pub fn render_image_preview_modal(
         return;
     }
 
-    ctx.input_mut(|i| {
-        if i.consume_key(Modifiers::NONE, Key::Plus)
-            || i.consume_key(Modifiers::SHIFT, Key::Plus)
-            || i.consume_key(Modifiers::NONE, Key::Equals)
-            || i.consume_key(Modifiers::SHIFT, Key::Equals)
-            || i.consume_key(Modifiers::COMMAND, Key::Plus)
-            || i.consume_key(Modifiers::COMMAND, Key::Equals)
-        {
-            preview.zoom = clamp_preview_zoom(preview.zoom + 0.25);
-        } else if i.consume_key(Modifiers::NONE, Key::Minus)
-            || i.consume_key(Modifiers::COMMAND, Key::Minus)
-        {
-            preview.zoom = clamp_preview_zoom(preview.zoom - 0.25);
-        } else if i.consume_key(Modifiers::NONE, Key::Num0)
-            || i.consume_key(Modifiers::COMMAND, Key::Num0)
-        {
-            preview.zoom = 1.0;
-        }
-    });
+    if !ctx.wants_keyboard_input() {
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::NONE, Key::Plus)
+                || i.consume_key(Modifiers::SHIFT, Key::Plus)
+                || i.consume_key(Modifiers::NONE, Key::Equals)
+                || i.consume_key(Modifiers::SHIFT, Key::Equals)
+                || i.consume_key(Modifiers::COMMAND, Key::Plus)
+                || i.consume_key(Modifiers::COMMAND, Key::Equals)
+            {
+                preview.zoom = clamp_preview_zoom(preview.zoom + 0.25);
+            } else if i.consume_key(Modifiers::NONE, Key::Minus)
+                || i.consume_key(Modifiers::COMMAND, Key::Minus)
+            {
+                preview.zoom = clamp_preview_zoom(preview.zoom - 0.25);
+            } else if i.consume_key(Modifiers::NONE, Key::Num0)
+                || i.consume_key(Modifiers::COMMAND, Key::Num0)
+            {
+                preview.zoom = 1.0;
+            }
+        });
+    }
 
     let screen_rect = ctx.screen_rect();
     let mut close_requested = false;
@@ -146,11 +148,12 @@ pub fn render_image_preview_modal(
     let modal_w = modal_size.x;
     let modal_h = modal_size.y;
     let toolbar_h = 50.0;
-    let file_name = path
+    let raw_file_name = path
         .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("image.png")
-        .to_string();
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image.png".to_string());
+    let file_name = crate::media::display_file_name(&raw_file_name)
+        .unwrap_or_else(|| "image.png".to_string());
 
     Window::new("image_preview_modal")
         .title_bar(false)
@@ -263,40 +266,56 @@ pub fn render_image_preview_modal(
                                 .data_mut(|d| d.insert_temp(save_id, save_resp.rect));
 
                             if save_resp.clicked() {
-                                on_toast(
-                                    "กำลังเปิดหน้าต่างบันทึกรูปภาพ...".to_string(),
-                                    ToastKind::Info,
-                                );
-                                let src_path = path.clone();
-                                let suggested_name = file_name.clone();
-                                let tx = toast_tx.clone();
-                                let ctx_clone = ctx.clone();
-                                std::thread::spawn(move || {
-                                    if let Some(dest) = rfd::FileDialog::new()
-                                        .set_file_name(&suggested_name)
-                                        .save_file()
-                                    {
-                                        match std::fs::copy(&src_path, &dest) {
-                                            Ok(_) => {
-                                                let _ = tx.send((
-                                                    "บันทึกรูปภาพสำเร็จ".to_string(),
-                                                    ToastKind::Info,
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                warn!(
-                                                    "Failed to save preview image to {}: {err}",
-                                                    dest.display()
-                                                );
-                                                let _ = tx.send((
-                                                    format!("บันทึกรูปภาพไม่สำเร็จ: {err}"),
-                                                    ToastKind::Error,
-                                                ));
-                                            }
+                                if !crate::media::is_non_empty_file(&path) {
+                                    on_toast(
+                                        "ไม่พบไฟล์รูปภาพในแคชแล้ว".to_string(),
+                                        ToastKind::Error,
+                                    );
+                                } else {
+                                    on_toast(
+                                        "กำลังเปิดหน้าต่างบันทึกรูปภาพ...".to_string(),
+                                        ToastKind::Info,
+                                    );
+                                    let src_path = path.clone();
+                                    let suggested_name =
+                                        crate::media::sanitize_save_filename(&file_name)
+                                            .unwrap_or_else(|| "image.png".to_string());
+                                    let default_dir = crate::media::default_save_directory();
+                                    let tx = toast_tx.clone();
+                                    let ctx_clone = ctx.clone();
+                                    std::thread::spawn(move || {
+                                        let mut dlg = rfd::FileDialog::new()
+                                            .set_file_name(&suggested_name);
+                                        if let Some(dir) = default_dir {
+                                            dlg = dlg.set_directory(dir);
                                         }
-                                        ctx_clone.request_repaint();
-                                    }
-                                });
+                                        if let Some(dest) = dlg.save_file() {
+                                            match crate::media::copy_file_atomic(&src_path, &dest) {
+                                                Ok(()) => {
+                                                    let saved_name = dest
+                                                        .file_name()
+                                                        .map(|n| n.to_string_lossy().into_owned())
+                                                        .unwrap_or_else(|| "รูปภาพ".to_string());
+                                                    let _ = tx.send((
+                                                        format!("บันทึกรูปภาพสำเร็จ: {saved_name}"),
+                                                        ToastKind::Info,
+                                                    ));
+                                                }
+                                                Err(err) => {
+                                                    warn!(
+                                                        "Failed to save preview image to {}: {err}",
+                                                        dest.display()
+                                                    );
+                                                    let _ = tx.send((
+                                                        format!("บันทึกรูปภาพไม่สำเร็จ: {err}"),
+                                                        ToastKind::Error,
+                                                    ));
+                                                }
+                                            }
+                                            ctx_clone.request_repaint();
+                                        }
+                                    });
+                                }
                             }
 
                             if icons::icon_button(

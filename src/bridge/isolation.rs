@@ -2,8 +2,12 @@ use super::*;
 use crate::protocol::LoginProfile;
 
 fn account_store(base: &AppPaths, mid: &str) -> Result<(AppPaths, SqliteStore)> {
-    anyhow::ensure!(!mid.trim().is_empty(), "บัญชีไม่มีรหัสผู้ใช้");
-    let mut paths = base.for_account(mid);
+    let trimmed = mid.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty() && trimmed != "unknown_mid",
+        "บัญชีไม่มีรหัสผู้ใช้ที่ถูกต้อง"
+    );
+    let mut paths = base.for_account(trimmed);
     paths.ensure_dirs()?;
     // A legacy DB without reliable ownership stays untouched. Once bound, it
     // never changes owner, including when the user clears their local history.
@@ -21,8 +25,16 @@ fn account_store(base: &AppPaths, mid: &str) -> Result<(AppPaths, SqliteStore)> 
 impl WorkerCtx {
     pub(super) fn allow_command(&self, cmd: &UiCommand) -> bool {
         match cmd {
-            UiCommand::RestoreSession | UiCommand::StartQrLogin => {
+            UiCommand::RestoreSession => {
                 self.my_mid().is_none() && !self.authenticating.swap(true, Ordering::AcqRel)
+            }
+            UiCommand::StartQrLogin => {
+                if self.my_mid().is_some() {
+                    return false;
+                }
+                // Allow cancelling/regenerating an in-flight QR login attempt.
+                self.authenticating.store(true, Ordering::Release);
+                true
             }
             UiCommand::Flush(_)
             | UiCommand::UpdateNotificationSound(_)
@@ -41,9 +53,13 @@ impl WorkerCtx {
         self.db_path = paths.db_path;
         self.retired = Arc::new(AtomicBool::new(false));
         self.my_mid = Arc::new(StdMutex::new(None));
+        self.active_chat_mid = Arc::new(StdMutex::new(None));
+        self.chat_mutation_seq = Arc::new(AtomicU64::new(0));
+        self.local_chat_mutations = Arc::new(StdMutex::new(HashMap::new()));
         self.refresh_in_flight = Arc::new(AtomicBool::new(false));
         self.automation = Default::default();
         self.downloads = Default::default();
+        self.cache_epoch = Arc::new(AtomicU64::new(0));
         self.emit(BackendEvent::AccountDatabase(self.db_path.clone()));
         self.restore_composer(profile.my_mid.clone()).await;
         self.reload_automation(profile.my_mid.clone()).await;
@@ -113,6 +129,21 @@ mod tests {
         assert_eq!(account_store(&base, "a")?.0.db_path, base.db_path);
         old.clear_all()?;
         assert!(!old.bind_legacy_owner("b")?);
+        Ok(())
+    }
+
+    #[test]
+    fn account_store_rejects_empty_and_unknown_mid() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = AppPaths::from_base_dirs(
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            tmp.path().join("config"),
+        );
+        assert!(account_store(&base, "").is_err());
+        assert!(account_store(&base, "   ").is_err());
+        assert!(account_store(&base, "unknown_mid").is_err());
+        assert!(account_store(&base, " unknown_mid ").is_err());
         Ok(())
     }
 }

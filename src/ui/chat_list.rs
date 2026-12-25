@@ -108,7 +108,7 @@ pub(super) fn render_chat_list(
     tab_manager: &TabManager,
     search_query: &mut String,
     last_searched_query: &mut String,
-    search_results: &[SearchHit],
+    search_results: &mut Vec<SearchHit>,
     on_open_settings: &mut dyn FnMut(),
     on_cmd: &mut dyn FnMut(UiCommand),
 ) {
@@ -203,22 +203,63 @@ pub(super) fn render_chat_list(
 
                             ui.separator();
 
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 28.0],
-                                    egui::Button::new(
-                                        RichText::new("ออกจากระบบ").color(palette.error_text),
+                            let confirm_logout_id =
+                                ui.make_persistent_id("chat_list_confirm_logout");
+                            let confirming_logout: bool = ui
+                                .ctx()
+                                .data(|d| d.get_temp(confirm_logout_id))
+                                .unwrap_or(false);
+                            if !confirming_logout {
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 28.0],
+                                        egui::Button::new(
+                                            RichText::new("ออกจากระบบ").color(palette.error_text),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE),
                                     )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                on_cmd(UiCommand::Logout);
-                                ui.memory_mut(|m| m.close_popup());
+                                    .clicked()
+                                {
+                                    ui.ctx()
+                                        .data_mut(|d| d.insert_temp(confirm_logout_id, true));
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("ยืนยันการออกจากระบบ?")
+                                        .small()
+                                        .strong()
+                                        .color(palette.error_text),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("ยืนยัน").color(Color32::WHITE),
+                                            )
+                                            .fill(palette.notification),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.ctx()
+                                            .data_mut(|d| d.remove_temp::<bool>(confirm_logout_id));
+                                        on_cmd(UiCommand::Logout);
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if ui.button("ยกเลิก").clicked() {
+                                        ui.ctx()
+                                            .data_mut(|d| d.remove_temp::<bool>(confirm_logout_id));
+                                    }
+                                });
                             }
                         },
                     );
+                    if !menu_open {
+                        let confirm_logout_id =
+                            ui.make_persistent_id("chat_list_confirm_logout");
+                        ui.ctx()
+                            .data_mut(|d| d.remove_temp::<bool>(confirm_logout_id));
+                    }
 
                     if icons::icon_button(
                         ui,
@@ -342,6 +383,7 @@ pub(super) fn render_chat_list(
                         {
                             search_query.clear();
                             last_searched_query.clear();
+                            search_results.clear();
                         }
                     });
                 });
@@ -353,8 +395,10 @@ pub(super) fn render_chat_list(
         on_cmd(UiCommand::SearchLocal {
             query: trimmed.clone(),
         });
-    } else if trimmed.is_empty() && !last_searched_query.is_empty() {
+    } else if trimmed.is_empty() && (!last_searched_query.is_empty() || !search_results.is_empty())
+    {
         last_searched_query.clear();
+        search_results.clear();
     }
 
     ui.add_space(10.0);
@@ -457,17 +501,21 @@ pub(super) fn render_chat_list(
                 ui.separator();
             }
 
-            let mut previews = std::collections::HashMap::new();
+            let mut previews: std::collections::HashMap<&String, (String, bool)> =
+                std::collections::HashMap::new();
             for (mid, text) in drafts {
                 if !text.is_empty() {
                     previews.insert(
                         mid,
-                        format!("ร่าง · {}", text.chars().take(80).collect::<String>()),
+                        (
+                            format!("ร่าง · {}", text.chars().take(80).collect::<String>()),
+                            false,
+                        ),
                     );
                 }
             }
             for item in outbox.values().filter(|item| !item.sending) {
-                previews.insert(&item.chat_mid, "รอตรวจสอบการส่ง".to_owned());
+                previews.insert(&item.chat_mid, ("รอตรวจสอบการส่ง".to_owned(), true));
             }
             let filtered = filter_chats(chats, *active_tab, false, &trimmed);
             let filtered: Vec<_> = filtered
@@ -503,10 +551,13 @@ pub(super) fn render_chat_list(
             for chat in filtered {
                 let is_selected = selected_chat_mid == Some(chat.chat_mid.as_str());
                 let is_pinned = tab_manager.is_pinned(&chat.chat_mid);
+                let local_preview = previews
+                    .get(&chat.chat_mid)
+                    .map(|(text, is_error)| (text.as_str(), *is_error));
                 render_chat_row(
                     ui,
                     chat,
-                    previews.get(&chat.chat_mid).map(String::as_str),
+                    local_preview,
                     organizer,
                     chat_density,
                     is_selected,
@@ -655,10 +706,11 @@ fn lerp_alpha(color: Color32, factor: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_chat_row(
     ui: &mut Ui,
     chat: &ChatSummary,
-    local_preview: Option<&str>,
+    local_preview: Option<(&str, bool)>,
     organizer: &mut super::organizer::Organizer,
     density: ChatDensity,
     is_selected: bool,
@@ -821,23 +873,24 @@ fn render_chat_row(
                 }
 
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let preview = if let Some(local) = local_preview {
-                        local
-                    } else if chat.last_message_preview.is_empty() {
-                        " "
-                    } else {
-                        chat.last_message_preview.as_str()
-                    };
-                    ui.add(
-                        Label::new(RichText::new(preview).size(13.0).color(
-                            if local_preview.is_some() {
+                    let (preview, preview_color) = if let Some((local, is_error)) = local_preview {
+                        (
+                            local,
+                            if is_error {
                                 palette.error_text
                             } else {
-                                palette.muted_text
+                                palette.accent
                             },
-                        ))
-                        .truncate()
-                        .selectable(false),
+                        )
+                    } else if chat.last_message_preview.is_empty() {
+                        (" ", palette.muted_text)
+                    } else {
+                        (chat.last_message_preview.as_str(), palette.muted_text)
+                    };
+                    ui.add(
+                        Label::new(RichText::new(preview).size(13.0).color(preview_color))
+                            .truncate()
+                            .selectable(false),
                     );
                 });
             });

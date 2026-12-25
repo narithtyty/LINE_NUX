@@ -1,6 +1,9 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use egui::{
@@ -29,6 +32,80 @@ const COMPOSER_TOOLBAR_W: f32 = 5.0 * 34.0 + 4.0 * 4.0;
 const COMPOSER_SEND_BTN_D: f32 = 42.0;
 const COMPOSER_ROW_GAP: f32 = 8.0;
 const COMPOSER_TEXT_MARGIN: Margin = Margin::symmetric(4, 2);
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+static CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Delete an ephemeral clipboard/screenshot file inside `images_dir` when cancelled or replaced.
+pub(crate) fn cleanup_ephemeral_staged_file(path: &Path, images_dir: &Path) {
+    if path.parent() != Some(images_dir) {
+        return;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if name.starts_with("clipboard_") || name.starts_with("screenshot_") {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Insert `emoji` into `draft` at the character offset `char_idx`, returning the new cursor char index.
+fn insert_at_char_idx(draft: &mut String, char_idx: usize, emoji: &str) -> usize {
+    let clamped_chars = char_idx.min(draft.chars().count());
+    let byte_idx = draft
+        .char_indices()
+        .nth(clamped_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(draft.len());
+    draft.insert_str(byte_idx, emoji);
+    clamped_chars + emoji.chars().count()
+}
+
+fn read_clipboard_command_stdout(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut limited = Vec::new();
+    let max_read = (MAX_CLIPBOARD_IMAGE_BYTES + 1) as u64;
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = (&mut stdout).take(max_read).read_to_end(&mut buf);
+        res.ok().map(|_| buf)
+    });
+
+    let deadline = Instant::now() + CLIPBOARD_CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    if let Some(bytes) = reader_handle.join().ok().flatten() {
+        limited = bytes;
+    }
+    let st = status?;
+    if !st.success() || limited.len() > MAX_CLIPBOARD_IMAGE_BYTES || !is_valid_png_bytes(&limited) {
+        return None;
+    }
+    Some(limited)
+}
 
 const EMOJI_CATEGORIES: [(&str, &[&str]); 4] = [
     (
@@ -142,12 +219,14 @@ pub(super) fn render_composer_panel(
                 Stroke::new(1.0_f32, palette.border),
             );
 
-            let can_enter_send_staged = staged_attachment.is_some()
+            let can_enter_send_staged = !view_state.modal_open
+                && staged_attachment.is_some()
                 && draft.trim().is_empty()
                 && !ui.ctx().wants_keyboard_input();
 
             // Non-blocking clipboard image paste (Ctrl+V when clipboard has no text payload).
-            let paste_image_triggered = editor_focused
+            let paste_image_triggered = !view_state.modal_open
+                && editor_focused
                 && ui.input(|i| {
                     let ctrl_v = i.modifiers.command && i.key_pressed(Key::V);
                     let has_text_paste = i
@@ -166,7 +245,8 @@ pub(super) fn render_composer_panel(
             }
 
             // Consume plain Enter before TextEdit processes it so Enter sends without inserting '\n'.
-            let send_via_enter = (editor_focused || can_enter_send_staged)
+            let send_via_enter = !view_state.modal_open
+                && (editor_focused || can_enter_send_staged)
                 && ui.input_mut(|i| {
                     !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter)
                 });
@@ -537,6 +617,7 @@ pub(super) fn render_reply_preview_bar(
 pub(super) fn render_staged_attachment_strip(
     ui: &mut Ui,
     chat_mid: &str,
+    images_dir: &Path,
     staged_attachment: &mut Option<StagedAttachment>,
     palette: &LinePalette,
     on_cmd: &mut dyn FnMut(UiCommand),
@@ -558,6 +639,18 @@ pub(super) fn render_staged_attachment_strip(
                 .stroke(Stroke::new(1.0_f32, palette.border)),
         )
         .show_inside(ui, |ui| {
+            let file_name = staged_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .and_then(|s| crate::media::display_file_name(&s))
+                .unwrap_or_else(|| {
+                    if is_image {
+                        "image".to_string()
+                    } else {
+                        "file".to_string()
+                    }
+                });
+
             ui.horizontal(|ui| {
                 if is_image {
                     ui.add(
@@ -566,12 +659,7 @@ pub(super) fn render_staged_attachment_strip(
                             .corner_radius(CornerRadius::same(8)),
                     );
                 } else {
-                    let ext_badge = staged_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.chars().take(4).collect::<String>().to_ascii_uppercase())
-                        .unwrap_or_else(|| "FILE".to_string());
+                    let ext_badge = crate::media::file_extension_badge(&file_name);
                     Frame::new()
                         .fill(palette.card_bg)
                         .stroke(Stroke::new(1.0_f32, palette.border))
@@ -591,18 +679,16 @@ pub(super) fn render_staged_attachment_strip(
 
                 ui.add_space(8.0);
 
-                let file_name = staged_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(if is_image { "image" } else { "file" });
-
                 let subtitle = if is_image {
                     "พร้อมส่งรูปภาพ — กด Enter หรือคลิก \"ส่งรูป\"".to_string()
                 } else {
+                    let ext_prefix = crate::media::file_extension(&file_name)
+                        .map(|ext| format!("ไฟล์ {ext}  •  "))
+                        .unwrap_or_default();
                     let size_prefix = std::fs::metadata(&staged_path)
                         .map(|m| format!("{}  •  ", format_file_size(m.len())))
                         .unwrap_or_default();
-                    format!("{size_prefix}พร้อมส่งไฟล์ — กด Enter หรือคลิก \"ส่งไฟล์\"")
+                    format!("{ext_prefix}{size_prefix}พร้อมส่งไฟล์ — กด Enter หรือคลิก \"ส่งไฟล์\"")
                 };
 
                 let action_label = if is_image { "ส่งรูป" } else { "ส่งไฟล์" };
@@ -625,12 +711,13 @@ pub(super) fn render_staged_attachment_strip(
                         ui.vertical(|ui| {
                             ui.add(
                                 Label::new(
-                                    RichText::new(file_name)
+                                    RichText::new(&file_name)
                                         .strong()
                                         .color(palette.primary_text),
                                 )
                                 .truncate(),
-                            );
+                            )
+                            .on_hover_text(&file_name);
                             ui.label(
                                 RichText::new(subtitle)
                                     .small()
@@ -659,7 +746,9 @@ pub(super) fn render_staged_attachment_strip(
             }
         }
     } else if cancel_staged {
-        *staged_attachment = None;
+        if let Some(old) = staged_attachment.take() {
+            cleanup_ephemeral_staged_file(old.path(), images_dir);
+        }
     }
 }
 
@@ -670,20 +759,14 @@ pub(super) fn spawn_clipboard_image_paste(
     ctx: Context,
 ) {
     std::thread::spawn(move || {
-        let png_bytes = Command::new("wl-paste")
-            .args(["--no-newline", "--type", "image/png"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success() && is_valid_png_bytes(&out.stdout))
-            .map(|out| out.stdout)
-            .or_else(|| {
-                Command::new("xclip")
-                    .args(["-selection", "clipboard", "-t", "image/png", "-o"])
-                    .output()
-                    .ok()
-                    .filter(|out| out.status.success() && is_valid_png_bytes(&out.stdout))
-                    .map(|out| out.stdout)
-            });
+        let png_bytes =
+            read_clipboard_command_stdout("wl-paste", &["--no-newline", "--type", "image/png"])
+                .or_else(|| {
+                    read_clipboard_command_stdout(
+                        "xclip",
+                        &["-selection", "clipboard", "-t", "image/png", "-o"],
+                    )
+                });
 
         let Some(bytes) = png_bytes else {
             return;
@@ -697,10 +780,23 @@ pub(super) fn spawn_clipboard_image_paste(
             return;
         }
         let now_ms = Utc::now().timestamp_millis();
-        let file_path = images_dir.join(format!("clipboard_{now_ms}.png"));
-        if let Err(err) = std::fs::write(&file_path, &bytes) {
+        let pid = std::process::id();
+        let seq = CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = format!("clipboard_{now_ms}_{pid}_{seq}.png");
+        let file_path = images_dir.join(&file_name);
+        let tmp_path = images_dir.join(format!(".{file_name}.tmp"));
+        if let Err(err) = std::fs::write(&tmp_path, &bytes) {
             warn!(
-                "Failed to write clipboard PNG {}: {err}",
+                "Failed to write temp clipboard PNG {}: {err}",
+                tmp_path.display()
+            );
+            return;
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &file_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            warn!(
+                "Failed to rename clipboard PNG {} to {}: {err}",
+                tmp_path.display(),
                 file_path.display()
             );
             return;
@@ -860,18 +956,39 @@ pub(super) fn render_emoji_picker_drawer(
     }
 
     if let Some(em) = picked_emoji {
-        draft.push_str(em);
-        if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), editor_id)
-        {
-            let end_char = draft.chars().count();
+        let existing_state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), editor_id);
+        let cursor_idx = existing_state
+            .as_ref()
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| r.primary.index)
+            .unwrap_or_else(|| draft.chars().count());
+        let next_cursor = insert_at_char_idx(draft, cursor_idx, em);
+        if let Some(mut state) = existing_state {
             state
                 .cursor
                 .set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(end_char),
+                    egui::text::CCursor::new(next_cursor),
                 )));
             state.store(ui.ctx(), editor_id);
         }
         ui.memory_mut(|m| m.request_focus(editor_id));
         ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_at_char_idx_handles_thai_and_emoji_boundaries() {
+        let mut draft = "สวัสดีครับ".to_string();
+        let next = insert_at_char_idx(&mut draft, 6, "🦀");
+        assert_eq!(draft, "สวัสดี🦀ครับ");
+        assert_eq!(next, 7);
+
+        let next2 = insert_at_char_idx(&mut draft, 999, "!");
+        assert_eq!(draft, "สวัสดี🦀ครับ!");
+        assert_eq!(next2, draft.chars().count());
     }
 }

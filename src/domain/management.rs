@@ -50,7 +50,11 @@ impl ChatMessage {
                 message_id,
                 file_name,
                 ..
-            } => (message_id, MediaKind::File, Some(file_name.clone())),
+            } => (
+                message_id,
+                MediaKind::File,
+                crate::media::display_file_name(file_name),
+            ),
             _ => return None,
         };
         Some(Attachment {

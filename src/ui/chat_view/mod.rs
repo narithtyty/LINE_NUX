@@ -5,7 +5,6 @@ mod preview;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -27,12 +26,12 @@ use crate::ui::tab_bar::TabBarAction;
 use crate::ui::theme::{ChatDensity, LinePalette};
 use crate::ui::{sticker_picker, ToastKind};
 
-pub(crate) use bubble::save_media_to_disk;
 pub use bubble::{split_text_and_urls, TextSegment};
 pub use preview::{
     clamp_preview_zoom, compute_preview_display_size, compute_preview_modal_size,
     is_supported_image_path, is_valid_png_bytes, render_image_preview_modal, ImagePreviewState,
 };
+pub(crate) use composer::cleanup_ephemeral_staged_file;
 
 pub(super) fn compute_max_bubble_width(available_width: f32) -> f32 {
     let avail = available_width.max(160.0);
@@ -109,9 +108,18 @@ pub fn format_file_size(bytes: u64) -> String {
 }
 
 pub(crate) fn open_local_file(path: &Path, on_toast: &mut dyn FnMut(String, ToastKind)) {
-    if let Err(err) = Command::new("xdg-open").arg(path).spawn() {
-        warn!("Failed to launch xdg-open for {}: {err}", path.display());
-        on_toast(format!("เปิดไฟล์ไม่สำเร็จ: {err}"), ToastKind::Error);
+    match crate::media::open_path_safely(path) {
+        Ok(crate::media::OpenFileOutcome::Opened) => {}
+        Ok(crate::media::OpenFileOutcome::OpenedParentForSafety(ext)) => {
+            on_toast(
+                format!("เปิดโฟลเดอร์แทนเพื่อความปลอดภัย (ไฟล์ชนิด .{ext})"),
+                ToastKind::Info,
+            );
+        }
+        Err(err) => {
+            warn!("Failed to launch xdg-open for {}: {err}", path.display());
+            on_toast(format!("เปิดไฟล์ไม่สำเร็จ: {err}"), ToastKind::Error);
+        }
     }
 }
 
@@ -225,6 +233,7 @@ pub struct ChatViewState {
     pub confirm_unsend_msg_id: Option<String>,
     pub announcements_expanded: bool,
     pub requested_media_keys: HashSet<String>,
+    pub modal_open: bool,
 }
 
 impl ChatViewState {
@@ -338,6 +347,7 @@ pub fn render_chat_view(
     selected_sticker_pack: &mut usize,
     sticker_paths: &HashMap<String, PathBuf>,
     prefetched_stickers: &mut HashSet<String>,
+    download_states: &HashMap<String, crate::domain::DownloadState>,
     palette: &LinePalette,
     emoji_cache: &mut ColorEmojiCache,
     draft: &mut String,
@@ -403,8 +413,20 @@ pub fn render_chat_view(
     // Handle dropped files onto the active chat window (supports both images and any general file)
     let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
     if !dropped_files.is_empty() {
-        if let Some(path) = dropped_files.iter().filter_map(|f| f.path.as_ref()).next() {
-            *staged_attachment = Some(StagedAttachment::from_path(path.clone()));
+        let valid_paths: Vec<PathBuf> = dropped_files
+            .iter()
+            .filter_map(|f| f.path.clone())
+            .collect();
+        if let Some(first_path) = valid_paths.first() {
+            if let Some(old) = staged_attachment.replace(StagedAttachment::from_path(first_path.clone())) {
+                cleanup_ephemeral_staged_file(old.path(), images_dir);
+            }
+            if valid_paths.len() > 1 {
+                on_toast(
+                    "แนบได้ทีละ 1 ไฟล์ (เลือกไฟล์แรกแล้ว)".to_string(),
+                    ToastKind::Info,
+                );
+            }
         } else {
             on_toast(
                 "ไม่สามารถอ่านพาธไฟล์ที่ลากวางได้".to_string(),
@@ -1020,6 +1042,7 @@ pub fn render_chat_view(
     composer::render_staged_attachment_strip(
         ui,
         &chat.chat_mid,
+        images_dir,
         staged_attachment,
         palette,
         on_cmd,
@@ -1233,6 +1256,7 @@ pub fn render_chat_view(
                                     is_focused_match,
                                     max_bubble_w,
                                     sticker_paths,
+                                    download_states,
                                     palette,
                                     emoji_cache,
                                     preview_image,
@@ -1797,6 +1821,7 @@ mod tests {
                             &mut selected_sticker_pack,
                             &sticker_paths,
                             &mut prefetched_stickers,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             draft,
@@ -2068,6 +2093,7 @@ mod tests {
                                 &mut selected_sticker_pack,
                                 &sticker_paths,
                                 &mut prefetched_stickers,
+                                &HashMap::new(),
                                 &palette,
                                 &mut emoji_cache,
                                 &mut draft,
@@ -2131,6 +2157,7 @@ mod tests {
                             &mut selected_sticker_pack,
                             &sticker_paths,
                             &mut prefetched_stickers,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             &mut draft,
@@ -2240,6 +2267,7 @@ mod tests {
                     &mut selected_sticker_pack,
                     &sticker_paths,
                     &mut prefetched_stickers,
+                    &HashMap::new(),
                     palette,
                     &mut emoji_cache,
                     &mut draft,
@@ -2862,6 +2890,7 @@ mod tests {
                         &mut selected_sticker_pack,
                         &sticker_paths,
                         &mut prefetched_stickers,
+                        &HashMap::new(),
                         &palette,
                         &mut emoji_cache,
                         &mut draft,

@@ -127,7 +127,7 @@ fn badge(base: &RgbaImage, unread: u32) -> Icon {
         }
     }
     let mut data = img.into_raw();
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
     }
     Icon {

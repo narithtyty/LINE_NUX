@@ -114,11 +114,8 @@ CREATE TABLE IF NOT EXISTS saved_messages (
     PRIMARY KEY(account, message_id)
 );
 
-CREATE TRIGGER IF NOT EXISTS clear_unsent_bookmarks AFTER UPDATE OF is_unsent ON messages
-WHEN new.is_unsent = 1
-BEGIN
-    DELETE FROM saved_messages WHERE message_id = new.id;
-END;
+CREATE INDEX IF NOT EXISTS idx_saved_messages_message_id
+    ON saved_messages(message_id);
 
 CREATE TABLE IF NOT EXISTS automation_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,15 +130,14 @@ CREATE TABLE IF NOT EXISTS automation_jobs (
 CREATE INDEX IF NOT EXISTS idx_automation_due ON automation_jobs(account, fired, due, id);
 CREATE INDEX IF NOT EXISTS idx_reminder_message ON automation_jobs(reference_id) WHERE kind='reminder';
 
-CREATE TRIGGER IF NOT EXISTS clear_unsent_reminders AFTER UPDATE OF is_unsent ON messages
-WHEN new.is_unsent=1
-BEGIN
-    DELETE FROM automation_jobs WHERE kind='reminder' AND reference_id=new.id;
-END;
-
 CREATE TABLE IF NOT EXISTS reply_cooldowns (
     account TEXT NOT NULL,
     chat_mid TEXT NOT NULL,
     last_reply INTEGER NOT NULL,
     PRIMARY KEY(account,chat_mid)
+);
+
+CREATE TABLE IF NOT EXISTS media_raw_cache (
+    message_id TEXT PRIMARY KEY,
+    raw_json TEXT NOT NULL
 );

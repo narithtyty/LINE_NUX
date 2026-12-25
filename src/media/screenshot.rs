@@ -9,6 +9,7 @@ use image::ImageFormat;
 use tracing::warn;
 
 static SCREENSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_SCREENSHOT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Result of an interactive screen-crop capture request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,14 @@ pub async fn capture_interactive_screenshot(dest_dir: &Path) -> Result<Screensho
                         shot.uri()
                     )
                 })?;
+                let meta = tokio::fs::metadata(&src).await.with_context(|| {
+                    format!("failed to stat portal screenshot {}", src.display())
+                })?;
+                if meta.len() > MAX_SCREENSHOT_BYTES as u64 {
+                    return Err(anyhow!(
+                        "screenshot file exceeds maximum allowed size ({MAX_SCREENSHOT_BYTES} bytes)"
+                    ));
+                }
                 let bytes = tokio::fs::read(&src).await.with_context(|| {
                     format!("failed to read portal screenshot {}", src.display())
                 })?;
@@ -141,6 +150,13 @@ fn run_cli_fallbacks(dest_dir: &Path, stem: &str) -> Result<Option<CliFallbackRe
         Ok(status) => {
             if status.success() {
                 if is_non_empty_file(&png_path) {
+                    let len = std::fs::metadata(&png_path).map(|m| m.len()).unwrap_or(0);
+                    if len > MAX_SCREENSHOT_BYTES as u64 {
+                        let _ = std::fs::remove_file(&png_path);
+                        return Err(anyhow!(
+                            "screenshot file exceeds maximum allowed size ({MAX_SCREENSHOT_BYTES} bytes)"
+                        ));
+                    }
                     return Ok(Some(CliFallbackResult::CapturedFile(png_path)));
                 }
                 let _ = std::fs::remove_file(&png_path);
@@ -159,14 +175,20 @@ fn run_cli_fallbacks(dest_dir: &Path, stem: &str) -> Result<Option<CliFallbackRe
     match Command::new("flameshot").args(["gui", "--raw"]).output() {
         Ok(output) => {
             if output.status.success() && !output.stdout.is_empty() {
+                if output.stdout.len() > MAX_SCREENSHOT_BYTES {
+                    return Err(anyhow!(
+                        "screenshot output exceeds maximum allowed size ({MAX_SCREENSHOT_BYTES} bytes)"
+                    ));
+                }
                 return Ok(Some(CliFallbackResult::CapturedBytes(output.stdout)));
             }
-            if output.stdout.is_empty() {
+            if output.status.success() || (output.stdout.is_empty() && output.stderr.is_empty()) {
                 return Ok(Some(CliFallbackResult::Cancelled));
             }
             warn!(
-                "flameshot exited with status {}; trying next fallback",
-                output.status
+                "flameshot exited with status {} ({}); trying next fallback",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
             );
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -195,6 +217,13 @@ fn run_cli_fallbacks(dest_dir: &Path, stem: &str) -> Result<Option<CliFallbackRe
             {
                 Ok(grim_status) => {
                     if grim_status.success() && is_non_empty_file(&png_path) {
+                        let len = std::fs::metadata(&png_path).map(|m| m.len()).unwrap_or(0);
+                        if len > MAX_SCREENSHOT_BYTES as u64 {
+                            let _ = std::fs::remove_file(&png_path);
+                            return Err(anyhow!(
+                                "screenshot file exceeds maximum allowed size ({MAX_SCREENSHOT_BYTES} bytes)"
+                            ));
+                        }
                         return Ok(Some(CliFallbackResult::CapturedFile(png_path)));
                     }
                     let _ = std::fs::remove_file(&png_path);

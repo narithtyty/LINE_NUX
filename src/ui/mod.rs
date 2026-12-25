@@ -104,9 +104,18 @@ pub(crate) fn is_rect_near_viewport(rect: egui::Rect, clip_rect: egui::Rect, mar
     rect.intersects(clip_rect.expand2(egui::vec2(0.0, margin.max(0.0))))
 }
 
-/// Convert a local filesystem path into a `file://` URI accepted by `egui_extras` image loaders.
+/// Convert a local filesystem path into a properly percent-encoded `file://` URI accepted by
+/// `egui_extras` image loaders.
 pub(crate) fn file_uri(path: &Path) -> String {
-    format!("file://{}", path.display())
+    ashpd::url::Url::from_file_path(path)
+        .or_else(|()| {
+            let abs = std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf());
+            ashpd::url::Url::from_file_path(abs)
+        })
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| format!("file://{}", path.display()))
 }
 
 /// Format a millisecond UNIX timestamp as `HH:MM` if today in local time, else `DD/MM`.
@@ -421,6 +430,26 @@ impl UiState {
                                 apply_video_preview_path(&mut msg.content, cached_prev);
                             }
                         }
+                        if let (
+                            MessageContent::File {
+                                file_name: old_name,
+                                file_size: old_size,
+                                ..
+                            },
+                            MessageContent::File {
+                                file_name,
+                                file_size,
+                                ..
+                            },
+                        ) = (&existing.content, &mut msg.content)
+                        {
+                            if file_name.trim().is_empty() && !old_name.trim().is_empty() {
+                                *file_name = old_name.clone();
+                            }
+                            if *file_size == 0 && *old_size > 0 {
+                                *file_size = *old_size;
+                            }
+                        }
                         if msg.reply_to_message_id.is_none() {
                             msg.reply_to_message_id = existing.reply_to_message_id.clone();
                         }
@@ -605,6 +634,59 @@ impl UiState {
                 }
             }
 
+            BackendEvent::MediaCacheCleared { .. } => {
+                for messages in self
+                    .messages_by_chat
+                    .values_mut()
+                    .chain(self.contexts.values_mut())
+                {
+                    for msg in messages {
+                        match &mut msg.content {
+                            MessageContent::Image { local_path, .. }
+                            | MessageContent::Sticker { local_path, .. }
+                            | MessageContent::Audio { local_path, .. }
+                            | MessageContent::File { local_path, .. } => {
+                                *local_path = None;
+                            }
+                            MessageContent::Video {
+                                preview_local_path,
+                                local_path,
+                                ..
+                            } => {
+                                *preview_local_path = None;
+                                *local_path = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.manager.browser.clear_media_paths();
+                self.manager.jobs.retain(|(_, state)| match state {
+                    crate::domain::DownloadState::Completed(p) => {
+                        crate::media::is_non_empty_file(p)
+                    }
+                    _ => true,
+                });
+                self.staged_attachments_by_chat
+                    .retain(|_, att| crate::media::is_non_empty_file(att.path()));
+                if self
+                    .preview_image
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| !crate::media::is_non_empty_file(p))
+                {
+                    self.preview_image.close();
+                }
+                for chat in &mut self.chats {
+                    chat.avatar_local_path = None;
+                }
+                self.sticker_paths.clear();
+                self.prefetched_stickers.clear();
+                for vs in self.chat_view_states.values_mut() {
+                    vs.requested_media_keys.clear();
+                }
+            }
+
             BackendEvent::SearchResults(hits) => {
                 self.search_results = hits;
             }
@@ -627,8 +709,15 @@ impl UiState {
                 file_path,
             } => {
                 if chat_view::is_supported_image_path(&file_path) {
-                    self.staged_attachments_by_chat
-                        .insert(chat_mid, StagedAttachment::Image(file_path));
+                    let images_dir = file_path.parent().map(Path::to_path_buf);
+                    if let Some(old) = self
+                        .staged_attachments_by_chat
+                        .insert(chat_mid, StagedAttachment::Image(file_path))
+                    {
+                        if let Some(dir) = images_dir {
+                            chat_view::cleanup_ephemeral_staged_file(old.path(), &dir);
+                        }
+                    }
                     self.toast = Some((
                         "แคปหน้าจอแล้ว — กด Enter หรือคลิก \"ส่งรูป\" เพื่อส่ง".to_string(),
                         ToastKind::Info,
@@ -652,6 +741,36 @@ impl UiState {
                 chat_mid,
                 message_id,
             } => {
+                // Capture any cached local_path before clearing so we can close the preview lightbox if open on it.
+                let mut unsent_paths: Vec<PathBuf> = Vec::new();
+                for messages in self
+                    .messages_by_chat
+                    .values()
+                    .chain(self.contexts.values())
+                {
+                    for msg in messages {
+                        if msg.id == message_id {
+                            if let Some(p) = extract_local_path(&msg.content) {
+                                unsent_paths.push(p);
+                            }
+                        }
+                    }
+                }
+                if self
+                    .preview_image
+                    .path
+                    .as_ref()
+                    .is_some_and(|open| unsent_paths.iter().any(|p| p == open))
+                {
+                    self.preview_image.close();
+                }
+
+                self.search_results
+                    .retain(|hit| hit.message_id != message_id);
+                for anns in self.announcements_by_chat.values_mut() {
+                    anns.retain(|a| a.message_id.as_deref() != Some(message_id.as_str()));
+                }
+                self.automation.clear_reminder_for(&message_id);
                 self.automation.data.jobs.retain(|job| {
                     job.kind != crate::domain::automation::JobKind::Reminder
                         || job.reference.as_ref() != Some(&message_id)
@@ -660,12 +779,22 @@ impl UiState {
                 if let Some(f) = &mut self.manager.forward {
                     f.messages.retain(|m| m.id != message_id);
                 }
-                if let Some(ids) = self
-                    .chat_view_states
-                    .get_mut(&chat_mid)
-                    .and_then(|vs| vs.selection.as_mut())
-                {
-                    ids.remove(&message_id);
+                if let Some(vs) = self.chat_view_states.get_mut(&chat_mid) {
+                    if let Some(ids) = vs.selection.as_mut() {
+                        ids.remove(&message_id);
+                    }
+                    if vs.reply_target_id.as_deref() == Some(message_id.as_str()) {
+                        vs.reply_target_id = None;
+                    }
+                    if vs.reaction_picker_msg_id.as_deref() == Some(message_id.as_str()) {
+                        vs.reaction_picker_msg_id = None;
+                    }
+                    if vs.confirm_unsend_msg_id.as_deref() == Some(message_id.as_str()) {
+                        vs.confirm_unsend_msg_id = None;
+                    }
+                    if vs.jump_to_message_id.as_deref() == Some(message_id.as_str()) {
+                        vs.jump_to_message_id = None;
+                    }
                 }
                 self.organizer
                     .saved
@@ -1011,13 +1140,28 @@ impl LineNuxApp {
             UiCommand::Logout => {
                 self.dirty_drafts.clear();
                 self.qr_state.clear();
+                self.emoji_cache.clear();
+                for att in self.state.staged_attachments_by_chat.values() {
+                    chat_view::cleanup_ephemeral_staged_file(att.path(), &self.paths.images_dir);
+                }
                 self.state.tab_manager.clear();
                 self.state.staged_attachments_by_chat.clear();
                 self.state.scroll_to_bottom_frames.clear();
                 self.state.sticker_picker_open_by_chat.clear();
                 self.state.chat_view_states.clear();
+                self.state.messages_by_chat.clear();
+                self.state.read_receipts_by_chat.clear();
+                self.state.announcements_by_chat.clear();
+                self.state.contexts.clear();
+                self.state.chats.clear();
+                self.state.search_results.clear();
+                self.state.preview_image.close();
+                self.state.automation.open = false;
+                while self.state.manager.dismiss() {}
+                self.state.organizer.close_all();
                 self.quick_switcher.close();
                 self.settings_modal.close();
+                self.state.auth_state = AuthState::Initializing;
             }
             _ => {}
         }
@@ -1073,6 +1217,10 @@ impl LineNuxApp {
                 self.state.sticker_picker_open_by_chat.remove(&mid);
                 self.state.chat_view_states.remove(&mid);
                 self.state.contexts.remove(&mid);
+                self.state.messages_by_chat.remove(&mid);
+                self.state.read_receipts_by_chat.remove(&mid);
+                self.state.announcements_by_chat.remove(&mid);
+                self.state.scroll_to_bottom_frames.remove(&mid);
             }
         }
 
@@ -1095,12 +1243,20 @@ impl LineNuxApp {
                 self.paths.db_path = db;
             }
             let is_tabs_restored = matches!(event, BackendEvent::OpenTabsRestored { .. });
+            if matches!(event, BackendEvent::MediaCacheCleared { .. }) {
+                ctx.forget_all_images();
+                flex_view::clear_remote_image_cache();
+                self.emoji_cache.clear();
+                self.settings_modal.cached_storage_bytes = None;
+            }
             if matches!(event, BackendEvent::AuthStateChanged(AuthState::LoggedOut)) {
                 ctx.memory_mut(|m| {
                     m.data.clear();
                     m.close_popup();
                 });
                 ctx.forget_all_images();
+                flex_view::clear_remote_image_cache();
+                self.emoji_cache.clear();
                 self.dirty_drafts.clear();
                 self.deferred_chat = None;
                 self.paths = self.base_paths.clone();
@@ -1128,9 +1284,13 @@ impl LineNuxApp {
         }
 
         while let Ok((chat_mid, attachment)) = self.file_picker_rx.try_recv() {
-            self.state
+            if let Some(old) = self
+                .state
                 .staged_attachments_by_chat
-                .insert(chat_mid, attachment);
+                .insert(chat_mid, attachment)
+            {
+                chat_view::cleanup_ephemeral_staged_file(old.path(), &self.paths.images_dir);
+            }
         }
 
         while let Ok((msg, kind)) = self.toast_rx.try_recv() {
@@ -1139,238 +1299,22 @@ impl LineNuxApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, pending_cmds: &mut Vec<UiCommand>) {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::A)) {
-            self.state
-                .automation
-                .show(self.state.tab_manager.active_chat_mid());
-            return;
+        let (tab_action, should_persist_tabs) = handle_shortcuts_with(
+            ctx,
+            &mut self.state,
+            &mut self.settings_modal,
+            &mut self.quick_switcher,
+            &mut self.focus_search_requested,
+            self.active_tab,
+            self.settings.hide_empty_chats,
+            &self.paths.images_dir,
+            pending_cmds,
+        );
+        if should_persist_tabs {
+            self.persist_tabs();
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F)) {
-            self.state
-                .manager
-                .browser
-                .start(None, false, &mut |cmd| pending_cmds.push(cmd));
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G)) {
-            let mid = self.state.active_chat_mid().map(str::to_owned);
-            self.state
-                .manager
-                .browser
-                .start(mid, true, &mut |cmd| pending_cmds.push(cmd));
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
-            self.state.manager.downloads_open = !self.state.manager.downloads_open;
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
-            self.state.organizer.saved_open = !self.state.organizer.saved_open;
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) {
-            self.state.organizer.replies_open = !self.state.organizer.replies_open;
-            return;
-        }
-        // Ctrl+K / Command+K toggles Quick Switcher
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
-            if self.quick_switcher.open {
-                self.quick_switcher.close();
-            } else {
-                self.quick_switcher.open();
-            }
-            return;
-        }
-
-        // Ctrl+F / Command+F focuses sidebar search
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
-            self.quick_switcher.close();
-            self.focus_search_requested = true;
-            return;
-        }
-
-        // Tab & sidebar navigation shortcuts when Quick Switcher is closed
-        if !self.quick_switcher.open {
-            // Ctrl+Shift+S / Command+Shift+S captures an interactive screenshot for active chat
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
-                if let Some(active_mid) = self.state.active_chat_mid().map(str::to_string) {
-                    pending_cmds.push(UiCommand::CaptureScreenshot {
-                        chat_mid: active_mid,
-                    });
-                }
-                return;
-            }
-
-            // Ctrl+W / Command+W closes active unpinned tab
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
-                if let Some(active_mid) = self.state.active_chat_mid().map(str::to_string) {
-                    if !self.state.tab_manager.is_pinned(&active_mid) {
-                        self.handle_tab_action(TabBarAction::Close(active_mid));
-                    }
-                }
-                return;
-            }
-
-            // Ctrl+Tab / Ctrl+Shift+Tab cycles open tabs
-            let tab_delta = ctx.input_mut(|i| {
-                if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
-                    Some(-1isize)
-                } else if i.consume_key(Modifiers::CTRL, Key::Tab) {
-                    Some(1isize)
-                } else {
-                    None
-                }
-            });
-            if let Some(delta) = tab_delta {
-                let prev = self.state.active_chat_mid().map(str::to_string);
-                if let Some(next_mid) = self.state.tab_manager.cycle_active(delta) {
-                    if prev.as_deref() != Some(next_mid.as_str()) {
-                        self.persist_tabs();
-                        pending_cmds.push(UiCommand::SelectChat { chat_mid: next_mid });
-                    }
-                }
-                return;
-            }
-
-            let alt_delta = ctx.input_mut(|i| {
-                if i.consume_key(Modifiers::ALT, Key::ArrowUp) {
-                    Some(-1isize)
-                } else if i.consume_key(Modifiers::ALT, Key::ArrowDown) {
-                    Some(1isize)
-                } else {
-                    None
-                }
-            });
-
-            if let Some(delta) = alt_delta {
-                let visible = chat_list::filter_chats(
-                    &self.state.chats,
-                    self.active_tab,
-                    self.settings.hide_empty_chats,
-                    &self.state.search_query,
-                );
-                let visible: Vec<_> = visible
-                    .into_iter()
-                    .filter(|c| self.state.organizer.includes(&c.chat_mid))
-                    .collect();
-                if !visible.is_empty() {
-                    let target_idx = match self.state.active_chat_mid() {
-                        Some(current_mid) => {
-                            if let Some(pos) =
-                                visible.iter().position(|c| c.chat_mid == current_mid)
-                            {
-                                let mut idx = pos;
-                                quick_switcher::move_selection(&mut idx, visible.len(), delta);
-                                idx
-                            } else {
-                                0
-                            }
-                        }
-                        None => {
-                            if delta < 0 {
-                                visible.len() - 1
-                            } else {
-                                0
-                            }
-                        }
-                    };
-                    pending_cmds.push(UiCommand::SelectChat {
-                        chat_mid: visible[target_idx].chat_mid.clone(),
-                    });
-                }
-            }
-        }
-
-        // Escape dismisses active overlays/inputs in strict priority order
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if tab_bar::cancel_active_drag(ctx) {
-                // Cancelled active tab drag gesture.
-            } else if self.state.preview_image.path.is_some() {
-                self.state.preview_image.close();
-            } else if self.state.automation.open {
-                self.state.automation.open = false;
-            } else if self.state.manager.dismiss() {
-                // Closed the top message-management window.
-            } else if self.settings_modal.open {
-                self.settings_modal.close();
-            } else if self.quick_switcher.open {
-                self.quick_switcher.close();
-            } else if let Some(active_mid) = self.state.active_chat_mid().map(str::to_string) {
-                if self
-                    .state
-                    .chat_view_states
-                    .get_mut(&active_mid)
-                    .and_then(|v| v.selection.take())
-                    .is_some()
-                {
-                    return;
-                }
-                if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.confirm_unsend_msg_id.is_some())
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.confirm_unsend_msg_id = None;
-                    }
-                } else if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.reaction_picker_msg_id.is_some())
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.reaction_picker_msg_id = None;
-                    }
-                } else if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.in_chat_search_open)
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.in_chat_search_open = false;
-                        vs.in_chat_search_query.clear();
-                        vs.in_chat_search_match_idx = 0;
-                    }
-                } else if self
-                    .state
-                    .staged_attachments_by_chat
-                    .remove(&active_mid)
-                    .is_some()
-                {
-                    // Dismissed staged attachment for active tab.
-                } else if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.reply_target_id.is_some())
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.reply_target_id = None;
-                    }
-                } else if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.emoji_picker_open)
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.emoji_picker_open = false;
-                    }
-                } else if self.state.sticker_picker_open_by_chat.remove(&active_mid) {
-                    // Dismissed sticker picker for active tab.
-                } else if !self.state.search_query.is_empty() {
-                    self.state.search_query.clear();
-                    self.state.last_searched_query.clear();
-                    self.state.search_results.clear();
-                }
-            } else if !self.state.search_query.is_empty() {
-                self.state.search_query.clear();
-                self.state.last_searched_query.clear();
-                self.state.search_results.clear();
-            }
+        if let Some(action) = tab_action {
+            self.handle_tab_action(action);
         }
     }
 
@@ -1474,6 +1418,251 @@ fn render_outbox<'a>(
                 }
             });
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_shortcuts_with(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    settings_modal: &mut SettingsModalState,
+    quick_switcher: &mut QuickSwitcherState,
+    focus_search_requested: &mut bool,
+    active_tab: ChatFilterTab,
+    hide_empty_chats: bool,
+    images_dir: &Path,
+    pending_cmds: &mut Vec<UiCommand>,
+) -> (Option<TabBarAction>, bool) {
+    let blocking_modal_open = settings_modal.open || state.preview_image.path.is_some();
+
+    // Ctrl+K / Command+K toggles Quick Switcher (and closes Settings so it isn't hidden behind it).
+    if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+        if quick_switcher.open {
+            quick_switcher.close();
+        } else {
+            settings_modal.close();
+            quick_switcher.open();
+        }
+        return (None, false);
+    }
+
+    if !blocking_modal_open {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::A)) {
+            state
+                .automation
+                .show(state.tab_manager.active_chat_mid());
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F)) {
+            state
+                .manager
+                .browser
+                .start(None, false, &mut |cmd| pending_cmds.push(cmd));
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G)) {
+            let mid = state.active_chat_mid().map(str::to_owned);
+            state
+                .manager
+                .browser
+                .start(mid, true, &mut |cmd| pending_cmds.push(cmd));
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
+            state.manager.downloads_open = !state.manager.downloads_open;
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            state.organizer.saved_open = !state.organizer.saved_open;
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) {
+            state.organizer.replies_open = !state.organizer.replies_open;
+            return (None, false);
+        }
+        // Ctrl+F / Command+F focuses sidebar search
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            quick_switcher.close();
+            *focus_search_requested = true;
+            return (None, false);
+        }
+
+        // Tab & sidebar navigation shortcuts when Quick Switcher is closed
+        if !quick_switcher.open {
+            // Ctrl+Shift+S / Command+Shift+S captures an interactive screenshot for active chat
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
+                if let Some(active_mid) = state.active_chat_mid().map(str::to_string) {
+                    pending_cmds.push(UiCommand::CaptureScreenshot {
+                        chat_mid: active_mid,
+                    });
+                }
+                return (None, false);
+            }
+
+            // Ctrl+W / Command+W closes active unpinned tab
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
+                if let Some(active_mid) = state.active_chat_mid().map(str::to_string) {
+                    if !state.tab_manager.is_pinned(&active_mid) {
+                        return (Some(TabBarAction::Close(active_mid)), false);
+                    }
+                }
+                return (None, false);
+            }
+
+            // Ctrl+Tab / Ctrl+Shift+Tab cycles open tabs
+            let tab_delta = ctx.input_mut(|i| {
+                if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
+                    Some(-1isize)
+                } else if i.consume_key(Modifiers::CTRL, Key::Tab) {
+                    Some(1isize)
+                } else {
+                    None
+                }
+            });
+            if let Some(delta) = tab_delta {
+                let prev = state.active_chat_mid().map(str::to_string);
+                if let Some(next_mid) = state.tab_manager.cycle_active(delta) {
+                    if prev.as_deref() != Some(next_mid.as_str()) {
+                        pending_cmds.push(UiCommand::SelectChat { chat_mid: next_mid });
+                        return (None, true);
+                    }
+                }
+                return (None, false);
+            }
+
+            let alt_delta = ctx.input_mut(|i| {
+                if i.consume_key(Modifiers::ALT, Key::ArrowUp) {
+                    Some(-1isize)
+                } else if i.consume_key(Modifiers::ALT, Key::ArrowDown) {
+                    Some(1isize)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(delta) = alt_delta {
+                let visible = chat_list::filter_chats(
+                    &state.chats,
+                    active_tab,
+                    hide_empty_chats,
+                    &state.search_query,
+                );
+                let visible: Vec<_> = visible
+                    .into_iter()
+                    .filter(|c| state.organizer.includes(&c.chat_mid))
+                    .collect();
+                if !visible.is_empty() {
+                    let target_idx = match state.active_chat_mid() {
+                        Some(current_mid) => {
+                            if let Some(pos) =
+                                visible.iter().position(|c| c.chat_mid == current_mid)
+                            {
+                                let mut idx = pos;
+                                quick_switcher::move_selection(&mut idx, visible.len(), delta);
+                                idx
+                            } else {
+                                0
+                            }
+                        }
+                        None => {
+                            if delta < 0 {
+                                visible.len() - 1
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    pending_cmds.push(UiCommand::SelectChat {
+                        chat_mid: visible[target_idx].chat_mid.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Escape dismisses active overlays/inputs in strict priority order
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if tab_bar::cancel_active_drag(ctx) {
+            // Cancelled active tab drag gesture.
+        } else if state.preview_image.path.is_some() {
+            state.preview_image.close();
+        } else if state.automation.open {
+            state.automation.open = false;
+        } else if state.manager.dismiss() {
+            // Closed the top message-management window.
+        } else if state.organizer.dismiss() {
+            // Closed the top organizer window (replies -> saved -> folders).
+        } else if settings_modal.open {
+            settings_modal.close();
+        } else if quick_switcher.open {
+            quick_switcher.close();
+        } else if let Some(active_mid) = state.active_chat_mid().map(str::to_string) {
+            if state
+                .chat_view_states
+                .get_mut(&active_mid)
+                .and_then(|v| v.selection.take())
+                .is_some()
+            {
+                return (None, false);
+            }
+            if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.confirm_unsend_msg_id.is_some())
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.confirm_unsend_msg_id = None;
+                }
+            } else if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.reaction_picker_msg_id.is_some())
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.reaction_picker_msg_id = None;
+                }
+            } else if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.in_chat_search_open)
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.in_chat_search_open = false;
+                    vs.in_chat_search_query.clear();
+                    vs.in_chat_search_match_idx = 0;
+                }
+            } else if let Some(old) = state.staged_attachments_by_chat.remove(&active_mid) {
+                chat_view::cleanup_ephemeral_staged_file(old.path(), images_dir);
+            } else if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.reply_target_id.is_some())
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.reply_target_id = None;
+                }
+            } else if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.emoji_picker_open)
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.emoji_picker_open = false;
+                }
+            } else if state.sticker_picker_open_by_chat.remove(&active_mid) {
+                // Dismissed sticker picker for active tab.
+            } else if !state.search_query.is_empty() {
+                state.search_query.clear();
+                state.last_searched_query.clear();
+                state.search_results.clear();
+            }
+        } else if !state.search_query.is_empty() {
+            state.search_query.clear();
+            state.last_searched_query.clear();
+            state.search_results.clear();
+        }
+    }
+
+    (None, false)
 }
 
 impl eframe::App for LineNuxApp {
@@ -1788,7 +1977,7 @@ impl eframe::App for LineNuxApp {
                                 &self.state.tab_manager,
                                 &mut self.state.search_query,
                                 &mut self.state.last_searched_query,
-                                &self.state.search_results,
+                                &mut self.state.search_results,
                                 &mut on_open_settings,
                                 &mut on_cmd,
                             );
@@ -1856,6 +2045,9 @@ impl eframe::App for LineNuxApp {
                     .as_deref()
                     .and_then(|mid| self.state.chat_view_states.get(mid).cloned())
                     .unwrap_or_default();
+                active_view_state.modal_open = self.settings_modal.open
+                    || self.state.preview_image.path.is_some()
+                    || self.quick_switcher.open;
                 let active_is_pinned = active_mid
                     .as_deref()
                     .is_some_and(|mid| self.state.tab_manager.is_pinned(mid));
@@ -1913,7 +2105,7 @@ impl eframe::App for LineNuxApp {
                                 &self.state.tab_manager,
                                 &mut self.state.search_query,
                                 &mut self.state.last_searched_query,
-                                &self.state.search_results,
+                                &mut self.state.search_results,
                                 &mut on_open_settings,
                                 &mut on_cmd,
                             );
@@ -2016,6 +2208,12 @@ impl eframe::App for LineNuxApp {
                             }
                             let force_scroll_bottom =
                                 force_scroll_bottom && !active_view_state.showing_context;
+                            let mut download_states = HashMap::new();
+                            for (att, st) in &self.state.manager.jobs {
+                                download_states
+                                    .entry(att.id.clone())
+                                    .or_insert_with(|| st.clone());
+                            }
                             chat_view_action = chat_view::render_chat_view(
                                 ui,
                                 selected_chat.as_ref(),
@@ -2031,6 +2229,7 @@ impl eframe::App for LineNuxApp {
                                 &mut self.state.selected_sticker_pack,
                                 &self.state.sticker_paths,
                                 &mut self.state.prefetched_stickers,
+                                &download_states,
                                 &palette,
                                 &mut self.emoji_cache,
                                 &mut draft,
@@ -2296,6 +2495,176 @@ mod tests {
     fn file_uri_formats_unix_path() {
         let p = Path::new("/tmp/line_nux/stickers/1988.png");
         assert_eq!(file_uri(p), "file:///tmp/line_nux/stickers/1988.png");
+
+        let special = Path::new("/tmp/my folder/a#b?c%20d.png");
+        let uri = file_uri(special);
+        assert_eq!(uri, "file:///tmp/my%20folder/a%23b%3Fc%2520d.png");
+    }
+
+    #[test]
+    fn message_unsent_clears_search_announcements_preview_and_view_state() {
+        let mut state = UiState::default();
+        let img_path = PathBuf::from("/tmp/unsent_img.png");
+        state.messages_by_chat.insert(
+            "room".into(),
+            vec![ChatMessage {
+                id: "m1".into(),
+                chat_mid: "room".into(),
+                sender_mid: "me".into(),
+                sender_name: None,
+                is_outgoing: true,
+                content: MessageContent::Image {
+                    message_id: "m1".into(),
+                    local_path: Some(img_path.clone()),
+                },
+                created_at: 1,
+                is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: vec![],
+            }],
+        );
+        state.preview_image.open(img_path);
+        state.search_results.push(SearchHit {
+            message_id: "m1".into(),
+            chat_mid: "room".into(),
+            chat_name: "Room".into(),
+            snippet: "hit".into(),
+            created_at: 1,
+        });
+        state.announcements_by_chat.insert(
+            "room".into(),
+            vec![ChatAnnouncement {
+                chat_mid: "room".into(),
+                seq: 1,
+                message_id: Some("m1".into()),
+                text: "pinned".into(),
+                creator_mid: Some("me".into()),
+                created_at: 1,
+            }],
+        );
+        state.chat_view_states.insert(
+            "room".into(),
+            ChatViewState {
+                reply_target_id: Some("m1".into()),
+                reaction_picker_msg_id: Some("m1".into()),
+                confirm_unsend_msg_id: Some("m1".into()),
+                jump_to_message_id: Some("m1".into()),
+                ..Default::default()
+            },
+        );
+        state
+            .automation
+            .remind("room".into(), "m1".into(), "preview".into());
+
+        state.apply_event(BackendEvent::MessageUnsent {
+            chat_mid: "room".into(),
+            message_id: "m1".into(),
+        });
+
+        assert!(state.preview_image.path.is_none());
+        assert!(state.search_results.is_empty());
+        assert!(state.announcements_by_chat["room"].is_empty());
+        let vs = &state.chat_view_states["room"];
+        assert!(vs.reply_target_id.is_none());
+        assert!(vs.reaction_picker_msg_id.is_none());
+        assert!(vs.confirm_unsend_msg_id.is_none());
+        assert!(vs.jump_to_message_id.is_none());
+    }
+
+    #[test]
+    fn ctrl_k_closes_settings_and_esc_dismisses_organizer_first() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut settings_modal = SettingsModalState::default();
+        let mut quick_switcher = QuickSwitcherState::default();
+        let mut focus_search = false;
+        let mut cmds = Vec::new();
+        let tmp = tempfile::tempdir().unwrap();
+
+        settings_modal.open_default();
+        let ctrl_k = egui::RawInput {
+            modifiers: Modifiers::COMMAND,
+            events: vec![egui::Event::Key {
+                key: Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(ctrl_k, |ctx| {
+            handle_shortcuts_with(
+                ctx,
+                &mut state,
+                &mut settings_modal,
+                &mut quick_switcher,
+                &mut focus_search,
+                ChatFilterTab::All,
+                false,
+                tmp.path(),
+                &mut cmds,
+            );
+        });
+        assert!(!settings_modal.open);
+        assert!(quick_switcher.open);
+
+        // Esc dismisses Organizer windows before staged attachment / reply target / chat search.
+        quick_switcher.close();
+        state.tab_manager.open_or_focus("room".into());
+        state.organizer.saved_open = true;
+        state.organizer.replies_open = true;
+        state.staged_attachments_by_chat.insert(
+            "room".into(),
+            StagedAttachment::Image(tmp.path().join("keep.png")),
+        );
+        state.chat_view_states.insert(
+            "room".into(),
+            ChatViewState {
+                reply_target_id: Some("r1".into()),
+                ..Default::default()
+            },
+        );
+        let send_esc = |state: &mut UiState,
+                        settings_modal: &mut SettingsModalState,
+                        quick_switcher: &mut QuickSwitcherState,
+                        focus_search: &mut bool,
+                        cmds: &mut Vec<UiCommand>| {
+            let esc = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(esc, |ctx| {
+                handle_shortcuts_with(
+                    ctx,
+                    state,
+                    settings_modal,
+                    quick_switcher,
+                    focus_search,
+                    ChatFilterTab::All,
+                    false,
+                    tmp.path(),
+                    cmds,
+                );
+            });
+        };
+
+        send_esc(&mut state, &mut settings_modal, &mut quick_switcher, &mut focus_search, &mut cmds);
+        assert!(!state.organizer.replies_open);
+        assert!(state.organizer.saved_open);
+        assert!(state.staged_attachments_by_chat.contains_key("room"));
+
+        send_esc(&mut state, &mut settings_modal, &mut quick_switcher, &mut focus_search, &mut cmds);
+        assert!(!state.organizer.saved_open);
+        assert!(state.staged_attachments_by_chat.contains_key("room"));
+        assert!(state.chat_view_states["room"].reply_target_id.is_some());
     }
 
     #[test]
@@ -2406,6 +2775,134 @@ mod tests {
                 local_path: Some(stk_path),
             }
         );
+    }
+
+    #[test]
+    fn media_cache_cleared_resets_all_cached_paths_and_requested_keys() {
+        let mut state = UiState::default();
+        state.chats.push(ChatSummary {
+            chat_mid: "c1".into(),
+            name: "Alice".into(),
+            chat_type: ChatType::User,
+            avatar_url: Some("https://example.com/a.jpg".into()),
+            avatar_local_path: Some(PathBuf::from("/cache/a.jpg")),
+            last_message_preview: String::new(),
+            last_message_at: 1,
+            unread_count: 0,
+            is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
+        });
+        let img = ChatMessage {
+            id: "i1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::Image {
+                message_id: "i1".into(),
+                local_path: Some(PathBuf::from("/cache/i1.png")),
+            },
+            created_at: 1,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        let vid = ChatMessage {
+            id: "v1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::Video {
+                message_id: "v1".into(),
+                duration_ms: Some(1000),
+                preview_local_path: Some(PathBuf::from("/cache/vprev_v1.jpg")),
+                local_path: Some(PathBuf::from("/cache/v1.mp4")),
+            },
+            created_at: 2,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        let file = ChatMessage {
+            id: "f1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::File {
+                message_id: "f1".into(),
+                file_name: "a.pdf".into(),
+                file_size: 10,
+                local_path: Some(PathBuf::from("/cache/f1_a.pdf")),
+            },
+            created_at: 3,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        state
+            .messages_by_chat
+            .insert("c1".into(), vec![img.clone(), vid, file.clone()]);
+        state.contexts.insert("c1".into(), vec![img]);
+        state.manager.browser.rows.push(file);
+        state.manager.jobs.push((
+            crate::domain::Attachment {
+                id: "stale_dl".into(),
+                kind: crate::domain::MediaKind::File,
+                filename: Some("gone.pdf".into()),
+            },
+            crate::domain::DownloadState::Completed(PathBuf::from("/nonexistent/gone.pdf")),
+        ));
+        state
+            .staged_attachments_by_chat
+            .insert("c1".into(), StagedAttachment::Image(PathBuf::from("/nonexistent/shot.png")));
+        state.preview_image.open(PathBuf::from("/nonexistent/preview.png"));
+        state
+            .sticker_paths
+            .insert("1988".into(), PathBuf::from("/cache/1988.png"));
+        state.prefetched_stickers.insert("1988".into());
+        let mut vs = chat_view::ChatViewState::default();
+        vs.requested_media_keys.insert("img:i1".into());
+        state.chat_view_states.insert("c1".into(), vs);
+
+        state.apply_event(BackendEvent::MediaCacheCleared { freed_bytes: 1234 });
+
+        assert_eq!(state.chats[0].avatar_local_path, None);
+        assert!(state.sticker_paths.is_empty());
+        assert!(state.prefetched_stickers.is_empty());
+        assert!(state.chat_view_states["c1"].requested_media_keys.is_empty());
+        assert!(state.manager.jobs.is_empty());
+        assert!(state.staged_attachments_by_chat.is_empty());
+        assert!(state.preview_image.path.is_none());
+
+        for msg in &state.messages_by_chat["c1"] {
+            match &msg.content {
+                MessageContent::Image { local_path, .. }
+                | MessageContent::File { local_path, .. } => assert_eq!(*local_path, None),
+                MessageContent::Video {
+                    preview_local_path,
+                    local_path,
+                    ..
+                } => {
+                    assert_eq!(*preview_local_path, None);
+                    assert_eq!(*local_path, None);
+                }
+                _ => {}
+            }
+        }
+        match &state.contexts["c1"][0].content {
+            MessageContent::Image { local_path, .. } => assert_eq!(*local_path, None),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match &state.manager.browser.rows[0].content {
+            MessageContent::File { local_path, .. } => assert_eq!(*local_path, None),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]
@@ -3104,5 +3601,54 @@ mod tests {
             egui::Rect::NOTHING,
             LAZY_IMAGE_PRELOAD_MARGIN_PX
         ));
+    }
+
+    #[test]
+    fn message_received_preserves_existing_file_meta_against_empty_echo() {
+        let mut state = UiState::default();
+        let rich = ChatMessage {
+            id: "f1".to_string(),
+            chat_mid: "u_mint".to_string(),
+            sender_mid: "u_mint".to_string(),
+            sender_name: Some("Mint".to_string()),
+            is_outgoing: false,
+            content: MessageContent::File {
+                message_id: "f1".to_string(),
+                file_name: "contract.pdf".to_string(),
+                file_size: 4096,
+                local_path: None,
+            },
+            created_at: 1000,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
+        };
+        state.apply_event(BackendEvent::MessageReceived(rich.clone()));
+
+        let echo = ChatMessage {
+            content: MessageContent::File {
+                message_id: "f1".to_string(),
+                file_name: "   ".to_string(),
+                file_size: 0,
+                local_path: Some(PathBuf::from("/cache/f1.bin")),
+            },
+            ..rich
+        };
+        state.apply_event(BackendEvent::MessageReceived(echo));
+
+        match &state.messages_by_chat["u_mint"][0].content {
+            MessageContent::File {
+                file_name,
+                file_size,
+                local_path,
+                ..
+            } => {
+                assert_eq!(file_name, "contract.pdf");
+                assert_eq!(*file_size, 4096);
+                assert_eq!(local_path, &Some(PathBuf::from("/cache/f1.bin")));
+            }
+            other => panic!("unexpected content: {other:?}"),
+        }
     }
 }

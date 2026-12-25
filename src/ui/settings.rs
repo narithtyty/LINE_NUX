@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result};
 use egui::{
@@ -17,6 +19,7 @@ use crate::ui::theme::{AccentPreset, ChatDensity, FontScale, LinePalette, ThemeM
 use crate::ui::ToastKind;
 
 const SETTINGS_FILE_NAME: &str = "ui_settings.json";
+static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub const MIN_SIDEBAR_WIDTH: f32 = 260.0;
 pub const MAX_SIDEBAR_WIDTH: f32 = 450.0;
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 320.0;
@@ -209,16 +212,23 @@ impl UiSettings {
         let json = serde_json::to_string_pretty(&sanitized)
             .context("failed to serialize UiSettings")?;
         let target = config_dir.join(SETTINGS_FILE_NAME);
-        let tmp = config_dir.join(format!("{SETTINGS_FILE_NAME}.tmp"));
+        let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = config_dir.join(format!(
+            "{SETTINGS_FILE_NAME}.{}.{seq}.tmp",
+            std::process::id()
+        ));
         std::fs::write(&tmp, json)
             .with_context(|| format!("failed to write temporary settings {}", tmp.display()))?;
-        std::fs::rename(&tmp, &target).with_context(|| {
-            format!(
-                "failed to replace settings file {} from {}",
-                target.display(),
-                tmp.display()
-            )
-        })?;
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to replace settings file {} from {}",
+                    target.display(),
+                    tmp.display()
+                )
+            });
+        }
         Ok(())
     }
 }
@@ -229,7 +239,9 @@ pub struct SettingsModalState {
     pub open: bool,
     pub active_tab: SettingsTab,
     pub confirm_logout: bool,
+    pub confirm_clear_cache: bool,
     pub cached_storage_bytes: Option<StorageStats>,
+    pub storage_stats_rx: Option<Receiver<StorageStats>>,
     pub desktop: crate::desktop::Status,
 }
 
@@ -237,11 +249,43 @@ impl SettingsModalState {
     pub fn open_default(&mut self) {
         self.open = true;
         self.confirm_logout = false;
+        self.confirm_clear_cache = false;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.confirm_logout = false;
+        self.confirm_clear_cache = false;
+    }
+
+    fn start_storage_scan(&mut self, paths: &AppPaths, ctx: &egui::Context) {
+        let paths_owned = paths.clone();
+        let repaint_ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let stats = compute_storage_stats(&paths_owned);
+            let _ = tx.send(stats);
+            repaint_ctx.request_repaint();
+        });
+        self.storage_stats_rx = Some(rx);
+    }
+
+    fn poll_storage_scan(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.storage_stats_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(stats) => {
+                self.cached_storage_bytes = Some(stats);
+                self.storage_stats_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.storage_stats_rx = None;
+            }
+        }
     }
 }
 
@@ -286,11 +330,18 @@ fn dir_size_bytes(dir: &Path) -> u64 {
     total
 }
 
-/// Inspect local disk usage for SQLite database and media cache folders.
+/// Inspect local disk usage for SQLite database (including `-wal` and `-shm`) and media cache folders.
 pub fn compute_storage_stats(paths: &AppPaths) -> StorageStats {
-    let db_bytes = std::fs::metadata(&paths.db_path)
+    let mut db_bytes = std::fs::metadata(&paths.db_path)
         .map(|m| m.len())
         .unwrap_or(0);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = paths.db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        if let Ok(meta) = std::fs::metadata(Path::new(&sidecar)) {
+            db_bytes = db_bytes.saturating_add(meta.len());
+        }
+    }
     StorageStats {
         db_bytes,
         avatars_bytes: dir_size_bytes(&paths.avatars_dir),
@@ -385,7 +436,7 @@ pub fn render_settings_modal(
     paths: &AppPaths,
     palette: &LinePalette,
     on_cmd: &mut dyn FnMut(UiCommand),
-    on_toast: &mut dyn FnMut(String, ToastKind),
+    _on_toast: &mut dyn FnMut(String, ToastKind),
 ) -> bool {
     if !modal.open {
         return false;
@@ -495,11 +546,12 @@ pub fn render_settings_modal(
                                             if render_nav_tab_row(ui, tab, active, palette) {
                                                 modal.active_tab = tab;
                                                 modal.confirm_logout = false;
+                                                modal.confirm_clear_cache = false;
                                                 if tab == SettingsTab::Storage
                                                     && modal.cached_storage_bytes.is_none()
+                                                    && modal.storage_stats_rx.is_none()
                                                 {
-                                                    modal.cached_storage_bytes =
-                                                        Some(compute_storage_stats(paths));
+                                                    modal.start_storage_scan(paths, ui.ctx());
                                                 }
                                             }
                                             ui.add_space(2.0);
@@ -612,7 +664,7 @@ pub fn render_settings_modal(
                                                 render_privacy_tab(ui, paths, palette);
                                             }
                                             SettingsTab::Storage => render_storage_tab(
-                                                ui, modal, paths, palette, on_toast,
+                                                ui, modal, paths, palette, on_cmd,
                                             ),
                                             SettingsTab::About => render_about_tab(
                                                 ui,
@@ -1089,11 +1141,13 @@ fn render_notifications_tab(
         });
 
         ui.add_space(8.0);
-        ui.checkbox(
-            &mut settings.mute_active_chat_sound,
-            "ปิดเสียงสำหรับห้องแชทที่กำลังเปิดดูอยู่",
-        );
     });
+
+    ui.add_space(8.0);
+    ui.checkbox(
+        &mut settings.mute_active_chat_sound,
+        "ปิดเสียงและการแจ้งเตือนสำหรับห้องแชทที่กำลังเปิดดูอยู่",
+    );
 
     ui.add_space(16.0);
     section_heading(ui, "การแจ้งเตือนเดสก์ท็อป (Linux)", palette);
@@ -1149,6 +1203,12 @@ fn render_shortcuts_tab(ui: &mut Ui, palette: &LinePalette) {
         ("Ctrl + Shift + P", "เปิดหรือปิดโหมดส่วนตัว"),
         ("Ctrl + K", "เปิด/ปิด Quick Switcher เพื่อสลับห้องแชทอย่างรวดเร็ว"),
         ("Ctrl + F", "โฟกัสช่องค้นหาแชทและข้อความ (SQLite FTS5)"),
+        ("Ctrl + Shift + F", "เปิดหน้าต่างค้นหาข้อความขั้นสูง"),
+        ("Ctrl + G", "เปิดแกลเลอรีสื่อของห้องแชทปัจจุบัน"),
+        ("Ctrl + D", "เปิด/ปิดหน้าต่างดาวน์โหลด"),
+        ("Ctrl + B", "เปิด/ปิดหน้าต่างข้อความที่บันทึกไว้"),
+        ("Ctrl + J", "เปิด/ปิดหน้าต่างข้อความตอบกลับสำเร็จรูป"),
+        ("Ctrl + Shift + A", "เปิดหน้าต่างงานอัตโนมัติ (ตั้งเวลาส่ง/เตือนฉัน)"),
         ("Ctrl + Shift + S", "แคปภาพหน้าจอสำหรับส่งในห้องแชทที่เปิดอยู่"),
         ("Ctrl + W", "ปิดแท็บแชทปัจจุบัน (เฉพาะแท็บที่ไม่ได้ปักหมุด)"),
         ("Ctrl + Tab", "สลับไปยังแท็บแชทถัดไป"),
@@ -1248,100 +1308,138 @@ fn render_storage_tab(
     modal: &mut SettingsModalState,
     paths: &AppPaths,
     palette: &LinePalette,
-    on_toast: &mut dyn FnMut(String, ToastKind),
+    on_cmd: &mut dyn FnMut(UiCommand),
 ) {
-    let stats = *modal
-        .cached_storage_bytes
-        .get_or_insert_with(|| compute_storage_stats(paths));
+    modal.poll_storage_scan(ui.ctx());
+    if modal.cached_storage_bytes.is_none() && modal.storage_stats_rx.is_none() {
+        modal.start_storage_scan(paths, ui.ctx());
+    }
+    let scanning = modal.storage_stats_rx.is_some();
 
     section_heading(ui, "สรุปการใช้พื้นที่บนดิสก์", palette);
-    let rows = [
-        ("ฐานข้อมูลแชท (SQLite)", stats.db_bytes),
-        ("แคชรูปโปรไฟล์ (Avatars)", stats.avatars_bytes),
-        ("แคชรูปภาพ (Images)", stats.images_bytes),
-        ("แคชสติกเกอร์ (Stickers)", stats.stickers_bytes),
-        ("แคชไฟล์และวิดีโอ (Files)", stats.files_bytes),
-    ];
-
     Frame::new()
         .fill(palette.surface_subtle)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            for (label, bytes) in rows {
+            if let Some(stats) = modal.cached_storage_bytes {
+                let rows = [
+                    ("ฐานข้อมูลแชท (SQLite)", stats.db_bytes),
+                    ("แคชรูปโปรไฟล์ (Avatars)", stats.avatars_bytes),
+                    ("แคชรูปภาพ (Images)", stats.images_bytes),
+                    ("แคชสติกเกอร์ (Stickers)", stats.stickers_bytes),
+                    ("แคชไฟล์และวิดีโอ (Files)", stats.files_bytes),
+                ];
+                for (label, bytes) in rows {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).small().color(palette.primary_text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format_bytes(bytes))
+                                    .small()
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.muted_text),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.separator();
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).small().color(palette.primary_text));
+                    ui.label(
+                        RichText::new("รวมแคชสื่อทั้งหมด")
+                            .small()
+                            .strong()
+                            .color(palette.primary_text),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format_bytes(bytes))
+                            RichText::new(format_bytes(stats.total_cache_bytes()))
                                 .small()
                                 .monospace()
                                 .strong()
-                                .color(palette.muted_text),
+                                .color(palette.accent),
                         );
                     });
                 });
-                ui.add_space(4.0);
-            }
-            ui.separator();
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("รวมแคชสื่อทั้งหมด")
-                        .small()
-                        .strong()
-                        .color(palette.primary_text),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spinner();
                     ui.label(
-                        RichText::new(format_bytes(stats.total_cache_bytes()))
+                        RichText::new("กำลังคำนวณพื้นที่จัดเก็บ...")
                             .small()
-                            .monospace()
-                            .strong()
-                            .color(palette.accent),
+                            .color(palette.muted_text),
                     );
                 });
-            });
+            }
         });
 
     ui.add_space(12.0);
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add(
-                Button::new(RichText::new("คำนวณใหม่").color(palette.primary_text))
-                    .fill(palette.surface_subtle)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(CornerRadius::same(8)),
-            )
-            .clicked()
-        {
-            modal.cached_storage_bytes = Some(compute_storage_stats(paths));
-        }
-
-        if ui
-            .add(
-                Button::new(RichText::new("ล้างแคชสื่อ").color(palette.error_text))
-                    .fill(palette.error_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.error_text))
-                    .corner_radius(CornerRadius::same(8)),
-            )
-            .clicked()
-        {
-            match clear_media_cache(paths) {
-                Ok(freed) => {
-                    modal.cached_storage_bytes = Some(compute_storage_stats(paths));
-                    on_toast(
-                        format!("ล้างแคชสื่อเรียบร้อยแล้ว ({})", format_bytes(freed)),
-                        ToastKind::Info,
-                    );
-                }
-                Err(err) => {
-                    on_toast(format!("ไม่สามารถล้างแคชสื่อได้: {err}"), ToastKind::Error);
-                }
+    if !modal.confirm_clear_cache {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !scanning,
+                    Button::new(RichText::new("คำนวณใหม่").color(palette.primary_text))
+                        .fill(palette.surface_subtle)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                modal.start_storage_scan(paths, ui.ctx());
             }
-        }
-    });
+
+            if ui
+                .add(
+                    Button::new(RichText::new("ล้างแคชสื่อ").color(palette.error_text))
+                        .fill(palette.error_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.error_text))
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                modal.confirm_clear_cache = true;
+            }
+        });
+    } else {
+        Frame::new()
+            .fill(palette.error_bg)
+            .stroke(Stroke::new(1.0_f32, palette.error_text))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new("ยืนยันการล้างแคชสื่อทั้งหมด? ประวัติแชทและการเข้าสู่ระบบจะไม่ถูกลบ")
+                            .small()
+                            .strong()
+                            .color(palette.error_text),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            Button::new(RichText::new("ยืนยันล้างแคช").color(Color32::WHITE))
+                                .fill(palette.notification)
+                                .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        modal.confirm_clear_cache = false;
+                        on_cmd(UiCommand::ClearMediaCache);
+                    }
+                    if ui.button("ยกเลิก").clicked() {
+                        modal.confirm_clear_cache = false;
+                    }
+                });
+            });
+    }
 
     ui.add_space(8.0);
     ui.add(
@@ -1604,7 +1702,9 @@ mod tests {
                     open: true,
                     active_tab: tab,
                     confirm_logout: tab == SettingsTab::General,
+                    confirm_clear_cache: false,
                     desktop: Default::default(),
+                    storage_stats_rx: None,
                     cached_storage_bytes: Some(StorageStats {
                         db_bytes: 1_500_000,
                         avatars_bytes: 256_000,

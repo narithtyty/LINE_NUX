@@ -19,6 +19,30 @@ pub(super) struct Organizer {
 }
 
 impl Organizer {
+    /// Dismiss the top-most open organizer window, returning `true` if one was closed.
+    pub fn dismiss(&mut self) -> bool {
+        if self.replies_open {
+            self.replies_open = false;
+            return true;
+        }
+        if self.saved_open {
+            self.saved_open = false;
+            return true;
+        }
+        if self.folders_open {
+            self.folders_open = false;
+            return true;
+        }
+        false
+    }
+
+    /// Close all open organizer windows immediately (e.g. on logout).
+    pub fn close_all(&mut self) {
+        self.replies_open = false;
+        self.saved_open = false;
+        self.folders_open = false;
+    }
+
     pub fn append_reply(draft: &mut String, text: &str) {
         if !draft.is_empty() && !draft.ends_with('\n') {
             draft.push('\n');
@@ -326,8 +350,10 @@ mod tests {
 
     #[test]
     fn rename_preserves_membership_and_active_filter() {
-        let mut tools = Organizer::default();
-        tools.folder_name = " งาน ".into();
+        let mut tools = Organizer {
+            folder_name: " งาน ".into(),
+            ..Default::default()
+        };
         tools.save_folder();
         tools
             .data

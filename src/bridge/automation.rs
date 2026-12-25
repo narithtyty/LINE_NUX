@@ -24,18 +24,26 @@ impl Automation {
         self.online.store(online, Ordering::Relaxed);
     }
     pub fn quiet(&self) -> bool {
-        self.prefs.lock().unwrap().quiet.active()
+        self.prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quiet
+            .active()
     }
     pub fn reset(&self) {
         self.connected(false);
         self.pending.store(false, Ordering::Relaxed);
-        *self.prefs.lock().unwrap() = Preferences::default();
+        *self.prefs.lock().unwrap_or_else(|e| e.into_inner()) = Preferences::default();
     }
 }
 
 impl WorkerCtx {
     fn publish_automation(&self, snapshot: Snapshot) {
-        *self.automation.prefs.lock().unwrap() = snapshot.prefs.clone();
+        *self
+            .automation
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = snapshot.prefs.clone();
         self.automation
             .pending
             .store(snapshot.jobs.iter().any(|j| !j.fired), Ordering::Relaxed);
@@ -63,6 +71,9 @@ impl WorkerCtx {
             Ok(snapshot) => {
                 self.publish_automation(snapshot);
                 self.emit(BackendEvent::AutomationSaved(Ok(())));
+                if !self.concealed.load(Ordering::Acquire) && !self.automation.quiet() {
+                    self.run_automation().await;
+                }
             }
             Err(err) => self.emit(BackendEvent::AutomationSaved(Err(err.to_string()))),
         }
@@ -77,8 +88,10 @@ impl WorkerCtx {
         };
         let owner = account.clone();
         let online = self.automation.online();
+        let deliver_reminders =
+            !self.concealed.load(Ordering::Acquire) && !self.automation.quiet();
         let due = match self
-            .with_store(move |s| s.take_due(&owner, now_ms(), online))
+            .with_store(move |s| s.take_due(&owner, now_ms(), online, deliver_reminders))
             .await
         {
             Ok(Some(due)) => due,
@@ -97,7 +110,12 @@ impl WorkerCtx {
             && !self.automation.quiet()
         {
             self.emit(BackendEvent::RemindersDue(due.reminders.len()));
-            if self.desktop_notify_config.lock().unwrap().enabled {
+            if self
+                .desktop_notify_config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .enabled
+            {
                 // One desktop alert for a burst of overdue reminders after startup.
                 self.desktop_notifier
                     .notify_reminder(&due.reminders[0], due.reminders.len());
@@ -113,7 +131,11 @@ impl WorkerCtx {
             return;
         };
         let prefs = {
-            let guard = self.automation.prefs.lock().unwrap();
+            let guard = self
+                .automation
+                .prefs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !guard.rules.contains_key(&msg.chat_mid) {
                 return;
             }
