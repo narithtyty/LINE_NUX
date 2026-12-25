@@ -1,3 +1,6 @@
+pub mod automation;
+pub mod management;
+pub use management::*;
 pub mod flex;
 
 use std::collections::HashSet;
@@ -240,13 +243,10 @@ impl MessageContent {
             Self::Sticker { .. } => "[Sticker]".to_string(),
             Self::Video { .. } => "[วิดีโอ]".to_string(),
             Self::Audio { .. } => "[ข้อความเสียง]".to_string(),
-            Self::File { file_name, .. } => {
-                if file_name.trim().is_empty() {
-                    "[ไฟล์]".to_string()
-                } else {
-                    format!("[ไฟล์] {file_name}")
-                }
-            }
+            Self::File { file_name, .. } => match crate::media::display_file_name(file_name) {
+                Some(clean) => format!("[ไฟล์] {clean}"),
+                None => "[ไฟล์]".to_string(),
+            },
             Self::Location { title, address, .. } => {
                 let label = if !title.trim().is_empty() {
                     title.trim()
@@ -659,15 +659,62 @@ impl Default for DesktopNotificationConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingText {
+    pub id: i64,
+    pub chat_mid: String,
+    pub text: String,
+    pub reply_to_message_id: Option<String>,
+    pub sending: bool,
+}
+
+/// Local, per-account chat organization and reusable reply text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTools {
+    pub folders: std::collections::BTreeMap<String, HashSet<String>>,
+    pub replies: std::collections::BTreeMap<String, String>,
+}
+
 /// Commands dispatched from the `egui` UI thread to the async Tokio backend.
 #[derive(Debug, Clone)]
 pub enum UiCommand {
+    Automation(automation::Change),
+    BrowseMessages {
+        request: u64,
+        filter: MessageFilter,
+    },
+    ExportChat {
+        chat_mid: String,
+        format: ExportFormat,
+    },
+    ForwardMessages {
+        source: String,
+        ids: Vec<String>,
+        recipients: Vec<String>,
+    },
+    CancelDownload(String),
+    SaveChatTools(ChatTools),
+    SetSavedMessage {
+        message_id: String,
+        saved: bool,
+    },
     RestoreSession,
     StartQrLogin,
     RefreshChats,
     SelectChat {
         chat_mid: String,
     },
+    JumpToMessage {
+        chat_mid: String,
+        message_id: String,
+    },
+    SaveDraft {
+        chat_mid: String,
+        text: String,
+    },
+    Flush(std::sync::mpsc::Sender<()>),
+    RetryText(i64),
+    DiscardText(i64),
     ClearActiveChat,
     SaveOpenTabs {
         json: String,
@@ -727,6 +774,13 @@ pub enum UiCommand {
         suggested_filename: Option<String>,
         open_after: bool,
     },
+    SaveMediaAs {
+        message_id: String,
+        kind: MediaKind,
+        suggested_filename: Option<String>,
+        cached_path: Option<PathBuf>,
+    },
+    ClearMediaCache,
     SearchLocal {
         query: String,
     },
@@ -765,10 +819,41 @@ pub enum UiCommand {
 /// Events emitted by the async Tokio backend to update UI state.
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
+    AccountDatabase(PathBuf),
+    AutomationLoaded(automation::Snapshot),
+    AutomationSaved(Result<(), String>),
+    RemindersDue(usize),
+    ForwardFinished {
+        sent: usize,
+        failed: Vec<String>,
+    },
+    BrowseResults {
+        request: u64,
+        messages: Vec<ChatMessage>,
+        error: Option<String>,
+    },
+    DownloadChanged {
+        attachment: Attachment,
+        state: DownloadState,
+    },
     AuthStateChanged(AuthState),
     QrChallengeUpdated {
         url: String,
         pin: Option<String>,
+    },
+    ChatToolsLoaded(ChatTools),
+    SavedMessagesLoaded(Vec<SearchHit>),
+    DraftsLoaded(Vec<(String, String)>),
+    OutboxUpdated(PendingText),
+    OutboxRemoved(i64),
+    DraftSaveFailed {
+        chat_mid: String,
+        text: String,
+    },
+    MessageContext {
+        chat_mid: String,
+        message_id: String,
+        messages: Vec<ChatMessage>,
     },
     ChatsLoaded(Vec<ChatSummary>),
     MessagesLoaded {
@@ -783,6 +868,9 @@ pub enum BackendEvent {
     MediaReady {
         key: String,
         local_path: PathBuf,
+    },
+    MediaCacheCleared {
+        freed_bytes: u64,
     },
     SearchResults(Vec<SearchHit>),
     StickerPacksLoaded(Vec<StickerPack>),

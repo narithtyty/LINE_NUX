@@ -1,0 +1,53 @@
+[     624ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[     624ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[     624ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'browsing-topics'. @ :0
+[     624ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[     624ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[     624ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[    1741ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[    1741ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[    1741ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[    1741ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[    1741ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[    1792ms] [ERROR] Permissions policy violation: unload is not allowed in this document. @ https://static.xx.fbcdn.net/rsrc.php/v4/yx/r/uCUPskHvV6l.js:321
+[    2053ms] [WARNING] Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently @ https://static.xx.fbcdn.net/rsrc.php/v4in5O4/yP/l/th_TH-j/H0gV6JRg9eIzkLWeooh7OnIzmP69wpxSODlIEszQA1hmqolkBIt5iLcrdLkOBaBpG6kCScBqwi-YKAzWK3lhuA9Uehq8U5ZcPo8wyDEHM09HpPf9lpu0b8qfBo2N98QxaomIQkZbmDrXTWVDhCzZ-sSMeigm76VmvTlFV1OmN02ff_Qtg6aZ34hRaaymds2h8q8YTLK2-HiKns5opASlYAxAyAEZbLryxJORS5L.js:140
+[    3691ms] [LOG] 
+%cหยุด! font-family:helvetica; font-size:20px; font-size:50px; font-weight:bold; color:red; -webkit-text-stroke:1px black; @ https://static.xx.fbcdn.net/rsrc.php/v4itTL4/yp/l/th_TH-j/niPZQrtriG4uR55fX91jW-3QC_nVd0ras6NXXHena7Y0p-T_JQGeBxomFH6IuKNF_kSBEKc3MKZb-NVQsPAIB7MtSafhvLpfG_Bv8RucjZQmnUV4zhgvoRXhuWdrZKyYe51jieLT_s5J4p5W6L5jKiViQmhKzpNpPDxWpfoO5eYFLS--NY-i3Q9BdZvUWSXEMK8zvCKeARpibD__FgTTNvwoL-vfBOdE45EBUtSFgb91-xVUUynCkgCYRKQb4G7vDKnAcGXTxTz9rtlTgrR8y0LXSinz1_oEghIzwar7Co15P6AjKymf-GQ6icTMZCw2dBW9Hc2ECk.js:5
+[    3691ms] [LOG] 
+%cฟีเจอร์นี้เป็นฟีเจอร์ของเบราว์เซอร์ที่มีจุดมุ่งหมายให้ใช้สำหรับผู้พัฒนา หากผู้ใดบอกให้คุณคัดลอกแล้ววางข้อความบางอย่างที่นี่เพื่อเปิดใช้งานฟีเจอร์บน Facebook หรือเพื่อ "แฮ็ก" บัญชีของผู้อื่น คำบอกกล่าวเช่นนี้เป็นการหลอกลวงและจะทำให้ผู้นั้นมีสิทธิ์เข้าถึงบัญชี Facebook ของคุณ font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4itTL4/yp/l/th_TH-j/niPZQrtriG4uR55fX91jW-3QC_nVd0ras6NXXHena7Y0p-T_JQGeBxomFH6IuKNF_kSBEKc3MKZb-NVQsPAIB7MtSafhvLpfG_Bv8RucjZQmnUV4zhgvoRXhuWdrZKyYe51jieLT_s5J4p5W6L5jKiViQmhKzpNpPDxWpfoO5eYFLS--NY-i3Q9BdZvUWSXEMK8zvCKeARpibD__FgTTNvwoL-vfBOdE45EBUtSFgb91-xVUUynCkgCYRKQb4G7vDKnAcGXTxTz9rtlTgrR8y0LXSinz1_oEghIzwar7Co15P6AjKymf-GQ6icTMZCw2dBW9Hc2ECk.js:5
+[    3691ms] [LOG] 
+%cดูข้อมูลเพิ่มเติมได้ที่ https://www.facebook.com/selfxss font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4itTL4/yp/l/th_TH-j/niPZQrtriG4uR55fX91jW-3QC_nVd0ras6NXXHena7Y0p-T_JQGeBxomFH6IuKNF_kSBEKc3MKZb-NVQsPAIB7MtSafhvLpfG_Bv8RucjZQmnUV4zhgvoRXhuWdrZKyYe51jieLT_s5J4p5W6L5jKiViQmhKzpNpPDxWpfoO5eYFLS--NY-i3Q9BdZvUWSXEMK8zvCKeARpibD__FgTTNvwoL-vfBOdE45EBUtSFgb91-xVUUynCkgCYRKQb4G7vDKnAcGXTxTz9rtlTgrR8y0LXSinz1_oEghIzwar7Co15P6AjKymf-GQ6icTMZCw2dBW9Hc2ECk.js:5
+[    3691ms] [LOG] 
+%c  @ https://static.xx.fbcdn.net/rsrc.php/v4itTL4/yp/l/th_TH-j/niPZQrtriG4uR55fX91jW-3QC_nVd0ras6NXXHena7Y0p-T_JQGeBxomFH6IuKNF_kSBEKc3MKZb-NVQsPAIB7MtSafhvLpfG_Bv8RucjZQmnUV4zhgvoRXhuWdrZKyYe51jieLT_s5J4p5W6L5jKiViQmhKzpNpPDxWpfoO5eYFLS--NY-i3Q9BdZvUWSXEMK8zvCKeARpibD__FgTTNvwoL-vfBOdE45EBUtSFgb91-xVUUynCkgCYRKQb4G7vDKnAcGXTxTz9rtlTgrR8y0LXSinz1_oEghIzwar7Co15P6AjKymf-GQ6icTMZCw2dBW9Hc2ECk.js:5
+[    4089ms] [ERROR] Failed to load resource: net::ERR_FAILED @ chrome-extension://invalid/:0
+[    4110ms] [ERROR] Failed to load resource: net::ERR_FAILED @ chrome-extension://invalid/:0
+[    4184ms] [ERROR] Failed to load resource: net::ERR_FAILED @ chrome-extension://invalid/:0
+[    4187ms] [ERROR] Failed to load resource: net::ERR_FAILED @ chrome-extension://invalid/:0
+[   13621ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[   13621ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[   13621ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'browsing-topics'. @ :0
+[   13621ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[   13621ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[   13621ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[   14477ms] [ERROR] Applying inline speculation rules violates the following Content Security Policy directive 'script-src *.facebook.com *.fbcdn.net *.facebook.net 127.0.0.1:* blob: 'self' 'inline-speculation-rules' 'nonce-GtYRDv0G' 'wasm-unsafe-eval' https://*.google-analytics.com *.google.com'. Either the 'unsafe-inline' keyword, a hash ('sha256-+M2DBUri8hlcMc3solHXznSHtc0Sz93MmxPj++j41pM='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked. @ https://static.xx.fbcdn.net/rsrc.php/v4/yF/r/aK7HZRQtVuY.js:291
+[   14728ms] Error: Minified React error #418; visit https://react.dev/errors/418?args[]=HTML&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.
+    at ur (https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1018:28772)
+    at mr (https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1018:30164)
+    at vs (https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1018:96339)
+    at Ad (https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1018:146374)
+    at Nd (https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1018:145501)
+    at Pd (https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1018:145412)
+    at $d (https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1018:145273)
+    at fd (https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1018:140051)
+    at Qr (https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1018:35659)
+    at Object.applyWithGuard (https://static.xx.fbcdn.net/rsrc.php/v4/yF/r/aK7HZRQtVuY.js:85:10301)
+    at e (https://static.xx.fbcdn.net/rsrc.php/v4/yF/r/aK7HZRQtVuY.js:85:10998)
+    at MessagePort.N (https://static.xx.fbcdn.net/rsrc.php/v4/yF/r/aK7HZRQtVuY.js:244:1878)
+[   16958ms] [LOG] 
+%cหยุด! font-family:helvetica; font-size:20px; font-size:50px; font-weight:bold; color:red; -webkit-text-stroke:1px black; @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[   16958ms] [LOG] 
+%cฟีเจอร์นี้เป็นฟีเจอร์ของเบราว์เซอร์ที่มีจุดมุ่งหมายให้ใช้สำหรับผู้พัฒนา หากผู้ใดบอกให้คุณคัดลอกแล้ววางข้อความบางอย่างที่นี่เพื่อเปิดใช้งานฟีเจอร์บน Facebook หรือเพื่อ "แฮ็ก" บัญชีของผู้อื่น คำบอกกล่าวเช่นนี้เป็นการหลอกลวงและจะทำให้ผู้นั้นมีสิทธิ์เข้าถึงบัญชี Facebook ของคุณ font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[   16958ms] [LOG] 
+%cดูข้อมูลเพิ่มเติมได้ที่ https://www.facebook.com/selfxss font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[   16958ms] [LOG] 
+%c  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163

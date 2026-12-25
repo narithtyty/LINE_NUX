@@ -1,3 +1,4 @@
+mod automation;
 pub mod chat_list;
 pub mod chat_view;
 pub mod emoji;
@@ -5,7 +6,10 @@ pub mod flex_view;
 pub mod fonts;
 pub mod icons;
 pub mod login_view;
+mod management;
 pub mod nav_rail;
+mod organizer;
+mod privacy;
 pub mod quick_switcher;
 pub mod settings;
 pub mod sticker_picker;
@@ -27,7 +31,7 @@ use crate::bridge::BridgeHandle;
 use crate::config::AppPaths;
 use crate::domain::{
     default_sticker_packs, AuthState, BackendEvent, ChatAnnouncement, ChatMessage, ChatSummary,
-    ConnectionState, MessageContent, ReadReceipt, SearchHit, StickerPack, UiCommand,
+    ConnectionState, MessageContent, PendingText, ReadReceipt, SearchHit, StickerPack, UiCommand,
 };
 use crate::ui::chat_list::ChatFilterTab;
 use crate::ui::chat_view::{ChatViewAction, ChatViewState, ImagePreviewState, StagedAttachment};
@@ -100,9 +104,18 @@ pub(crate) fn is_rect_near_viewport(rect: egui::Rect, clip_rect: egui::Rect, mar
     rect.intersects(clip_rect.expand2(egui::vec2(0.0, margin.max(0.0))))
 }
 
-/// Convert a local filesystem path into a `file://` URI accepted by `egui_extras` image loaders.
+/// Convert a local filesystem path into a properly percent-encoded `file://` URI accepted by
+/// `egui_extras` image loaders.
 pub(crate) fn file_uri(path: &Path) -> String {
-    format!("file://{}", path.display())
+    url::Url::from_file_path(path)
+        .or_else(|()| {
+            let abs = std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf());
+            url::Url::from_file_path(abs)
+        })
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| format!("file://{}", path.display()))
 }
 
 /// Format a millisecond UNIX timestamp as `HH:MM` if it falls on `today` in local time,
@@ -122,7 +135,6 @@ pub(crate) fn format_timestamp_short_with_today(ms: i64, today: chrono::NaiveDat
 }
 
 /// Format a millisecond UNIX timestamp as `HH:MM` if today in local time, else `DD/MM`.
-#[cfg(test)]
 pub(crate) fn format_timestamp_short(ms: i64) -> String {
     format_timestamp_short_with_today(ms, Local::now().date_naive())
 }
@@ -167,6 +179,9 @@ pub(crate) fn normalize_ime_commit_events(events: &mut Vec<egui::Event>) {
 
 /// Pure UI state decoupled from `BridgeHandle` and GPU textures for straightforward testing.
 pub(crate) struct UiState {
+    organizer: organizer::Organizer,
+    automation: automation::AutomationUi,
+    manager: management::Manager,
     pub auth_state: AuthState,
     pub qr_url: Option<String>,
     pub chats: Vec<ChatSummary>,
@@ -182,6 +197,8 @@ pub(crate) struct UiState {
     pub search_query: String,
     pub last_searched_query: String,
     pub search_results: Vec<SearchHit>,
+    pub outbox: std::collections::BTreeMap<i64, PendingText>,
+    pub contexts: HashMap<String, Vec<ChatMessage>>,
     pub drafts_by_chat: HashMap<String, String>,
     pub staged_attachments_by_chat: HashMap<String, Vec<StagedAttachment>>,
     pub scroll_to_bottom_frames: HashMap<String, u8>,
@@ -194,6 +211,9 @@ pub(crate) struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            organizer: Default::default(),
+            automation: Default::default(),
+            manager: Default::default(),
             auth_state: AuthState::Initializing,
             qr_url: None,
             chats: Vec::new(),
@@ -209,6 +229,8 @@ impl Default for UiState {
             search_query: String::new(),
             last_searched_query: String::new(),
             search_results: Vec::new(),
+            outbox: Default::default(),
+            contexts: HashMap::new(),
             drafts_by_chat: HashMap::new(),
             staged_attachments_by_chat: HashMap::new(),
             scroll_to_bottom_frames: HashMap::new(),
@@ -228,26 +250,11 @@ impl UiState {
     /// Apply a single [`BackendEvent`] to the in-memory UI state.
     pub(crate) fn apply_event(&mut self, event: BackendEvent) {
         match event {
+            BackendEvent::AccountDatabase(_) => {}
             BackendEvent::AuthStateChanged(next_state) => {
                 match &next_state {
                     AuthState::LoggedOut => {
-                        self.tab_manager.clear();
-                        self.messages_by_chat.clear();
-                        self.read_receipts_by_chat.clear();
-                        self.announcements_by_chat.clear();
-                        self.connection_state = ConnectionState::Connected;
-                        self.qr_url = None;
-                        self.search_results.clear();
-                        self.search_query.clear();
-                        self.last_searched_query.clear();
-                        self.drafts_by_chat.clear();
-                        self.staged_attachments_by_chat.clear();
-                        self.scroll_to_bottom_frames.clear();
-                        self.sticker_picker_open_by_chat.clear();
-                        self.chat_view_states.clear();
-                        self.sticker_packs = default_sticker_packs();
-                        self.selected_sticker_pack = 0;
-                        self.preview_image.close();
+                        *self = Self::default();
                     }
                     AuthState::LoggedIn { .. } => {
                         self.qr_url = None;
@@ -288,6 +295,42 @@ impl UiState {
                 self.chats = chats;
             }
 
+            BackendEvent::ChatToolsLoaded(data) => self.organizer.data = data,
+            BackendEvent::SavedMessagesLoaded(saved) => self.organizer.saved = saved,
+            BackendEvent::DraftsLoaded(drafts) => {
+                self.drafts_by_chat = drafts.into_iter().collect();
+            }
+            BackendEvent::DraftSaveFailed { chat_mid, text } => {
+                let draft = self.drafts_by_chat.entry(chat_mid).or_default();
+                if !draft.is_empty() {
+                    draft.insert(0, '\n');
+                }
+                draft.insert_str(0, &text);
+            }
+            BackendEvent::OutboxUpdated(item) => {
+                self.outbox.insert(item.id, item);
+            }
+            BackendEvent::OutboxRemoved(id) => {
+                self.outbox.remove(&id);
+            }
+            BackendEvent::MessageContext {
+                chat_mid,
+                message_id,
+                mut messages,
+            } => {
+                if self.active_chat_mid() != Some(&chat_mid) {
+                    return;
+                }
+                for msg in &mut messages {
+                    self.hydrate_known_sticker(msg);
+                }
+                self.scroll_to_bottom_frames.remove(&chat_mid);
+                let view = self.chat_view_states.entry(chat_mid.clone()).or_default();
+                view.jump_to_bottom_requested = false;
+                view.jump_to_message_id = Some(message_id.clone());
+                view.highlight_message = Some((message_id, Instant::now()));
+                self.contexts.insert(chat_mid, messages);
+            }
             BackendEvent::MessagesLoaded {
                 chat_mid,
                 mut messages,
@@ -392,6 +435,26 @@ impl UiState {
                                 apply_video_preview_path(&mut msg.content, cached_prev);
                             }
                         }
+                        if let (
+                            MessageContent::File {
+                                file_name: old_name,
+                                file_size: old_size,
+                                ..
+                            },
+                            MessageContent::File {
+                                file_name,
+                                file_size,
+                                ..
+                            },
+                        ) = (&existing.content, &mut msg.content)
+                        {
+                            if file_name.trim().is_empty() && !old_name.trim().is_empty() {
+                                *file_name = old_name.clone();
+                            }
+                            if *file_size == 0 && *old_size > 0 {
+                                *file_size = *old_size;
+                            }
+                        }
                         if msg.reply_to_message_id.is_none() {
                             msg.reply_to_message_id = existing.reply_to_message_id.clone();
                         }
@@ -416,20 +479,68 @@ impl UiState {
                 }
 
                 if is_outgoing {
+                    self.contexts.remove(&msg_chat_mid);
                     self.scroll_to_bottom_frames.insert(msg_chat_mid.clone(), 4);
                     if let Some(view_state) = self.chat_view_states.get_mut(&msg_chat_mid) {
                         view_state.on_message_received(true);
                     }
-                } else if is_new_message
-                    && self.active_chat_mid() == Some(msg_chat_mid.as_str())
-                {
+                } else if is_new_message && self.active_chat_mid() == Some(msg_chat_mid.as_str()) {
                     if let Some(view_state) = self.chat_view_states.get_mut(&msg_chat_mid) {
                         view_state.on_message_received(false);
                     }
                 }
             }
 
+            BackendEvent::AutomationLoaded(data) => self.automation.load(data),
+            BackendEvent::AutomationSaved(result) => {
+                if result.is_ok() {
+                    self.toast = Some(("บันทึกแล้ว".into(), ToastKind::Info, Instant::now()));
+                }
+                self.automation.saved(result);
+            }
+            BackendEvent::RemindersDue(count) => {
+                self.toast = Some((
+                    format!("ถึงเวลาเตือน {count} รายการ"),
+                    ToastKind::Info,
+                    Instant::now(),
+                ));
+            }
+            BackendEvent::BrowseResults {
+                request,
+                messages,
+                error,
+            } => self.manager.browser.receive(request, messages, error),
+            BackendEvent::DownloadChanged { attachment, state } => {
+                self.manager.progress(attachment, state)
+            }
+            BackendEvent::ForwardFinished { sent, failed } => {
+                self.manager.forwarding = false;
+                if failed.is_empty() {
+                    self.toast = Some((
+                        format!("ส่งต่อสำเร็จ {sent} รายการ"),
+                        ToastKind::Info,
+                        Instant::now(),
+                    ));
+                } else {
+                    let names = self
+                        .chats
+                        .iter()
+                        .filter(|c| failed.contains(&c.chat_mid))
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.toast = Some((
+                        format!(
+                            "ส่งต่อแล้ว {sent} รายการ ไม่สำเร็จ {} รายการใน {names}",
+                            failed.len()
+                        ),
+                        ToastKind::Error,
+                        Instant::now(),
+                    ));
+                }
+            }
             BackendEvent::MediaReady { key, local_path } => {
+                self.manager.browser.media(&key, &local_path);
                 if let Some(mid) = key.strip_prefix("avatar:") {
                     for chat in &mut self.chats {
                         if chat.chat_mid == mid {
@@ -437,7 +548,11 @@ impl UiState {
                         }
                     }
                 } else if let Some(msg_id) = key.strip_prefix("img:") {
-                    for messages in self.messages_by_chat.values_mut() {
+                    for messages in self
+                        .messages_by_chat
+                        .values_mut()
+                        .chain(self.contexts.values_mut())
+                    {
                         for msg in messages {
                             if let MessageContent::Image {
                                 message_id,
@@ -452,7 +567,11 @@ impl UiState {
                     }
                     self.bump_scroll_if_newest_matches(msg_id);
                 } else if let Some(msg_id) = key.strip_prefix("vprev:") {
-                    for messages in self.messages_by_chat.values_mut() {
+                    for messages in self
+                        .messages_by_chat
+                        .values_mut()
+                        .chain(self.contexts.values_mut())
+                    {
                         for msg in messages {
                             if let MessageContent::Video {
                                 message_id,
@@ -467,7 +586,11 @@ impl UiState {
                         }
                     }
                 } else if let Some(msg_id) = key.strip_prefix("media:") {
-                    for messages in self.messages_by_chat.values_mut() {
+                    for messages in self
+                        .messages_by_chat
+                        .values_mut()
+                        .chain(self.contexts.values_mut())
+                    {
                         for msg in messages {
                             match &mut msg.content {
                                 MessageContent::Video {
@@ -495,7 +618,11 @@ impl UiState {
                 } else if let Some(sticker_id) = key.strip_prefix("sticker:") {
                     self.sticker_paths
                         .insert(sticker_id.to_string(), local_path.clone());
-                    for messages in self.messages_by_chat.values_mut() {
+                    for messages in self
+                        .messages_by_chat
+                        .values_mut()
+                        .chain(self.contexts.values_mut())
+                    {
                         for msg in messages {
                             if let MessageContent::Sticker {
                                 sticker_id: sid,
@@ -509,6 +636,62 @@ impl UiState {
                             }
                         }
                     }
+                }
+            }
+
+            BackendEvent::MediaCacheCleared { .. } => {
+                for messages in self
+                    .messages_by_chat
+                    .values_mut()
+                    .chain(self.contexts.values_mut())
+                {
+                    for msg in messages {
+                        match &mut msg.content {
+                            MessageContent::Image { local_path, .. }
+                            | MessageContent::Sticker { local_path, .. }
+                            | MessageContent::Audio { local_path, .. }
+                            | MessageContent::File { local_path, .. } => {
+                                *local_path = None;
+                            }
+                            MessageContent::Video {
+                                preview_local_path,
+                                local_path,
+                                ..
+                            } => {
+                                *preview_local_path = None;
+                                *local_path = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.manager.browser.clear_media_paths();
+                self.manager.jobs.retain(|(_, state)| match state {
+                    crate::domain::DownloadState::Completed(p) => {
+                        crate::media::is_non_empty_file(p)
+                    }
+                    _ => true,
+                });
+                for list in self.staged_attachments_by_chat.values_mut() {
+                    list.retain(|att| crate::media::is_non_empty_file(att.path()));
+                }
+                self.staged_attachments_by_chat
+                    .retain(|_, list| !list.is_empty());
+                if self
+                    .preview_image
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| !crate::media::is_non_empty_file(p))
+                {
+                    self.preview_image.close();
+                }
+                for chat in &mut self.chats {
+                    chat.avatar_local_path = None;
+                }
+                self.sticker_paths.clear();
+                self.prefetched_stickers.clear();
+                for vs in self.chat_view_states.values_mut() {
+                    vs.requested_media_keys.clear();
                 }
             }
 
@@ -562,6 +745,73 @@ impl UiState {
                 chat_mid,
                 message_id,
             } => {
+                // Capture any cached local_path before clearing so we can close the preview lightbox if open on it.
+                let mut unsent_paths: Vec<PathBuf> = Vec::new();
+                for messages in self
+                    .messages_by_chat
+                    .values()
+                    .chain(self.contexts.values())
+                {
+                    for msg in messages {
+                        if msg.id == message_id {
+                            if let Some(p) = extract_local_path(&msg.content) {
+                                unsent_paths.push(p);
+                            }
+                        }
+                    }
+                }
+                if self
+                    .preview_image
+                    .path
+                    .as_ref()
+                    .is_some_and(|open| unsent_paths.iter().any(|p| p == open))
+                {
+                    self.preview_image.close();
+                }
+
+                self.search_results
+                    .retain(|hit| hit.message_id != message_id);
+                for anns in self.announcements_by_chat.values_mut() {
+                    anns.retain(|a| a.message_id.as_deref() != Some(message_id.as_str()));
+                }
+                self.automation.clear_reminder_for(&message_id);
+                self.automation.data.jobs.retain(|job| {
+                    job.kind != crate::domain::automation::JobKind::Reminder
+                        || job.reference.as_ref() != Some(&message_id)
+                });
+                self.manager.browser.remove_unsent(&message_id);
+                if let Some(f) = &mut self.manager.forward {
+                    f.messages.retain(|m| m.id != message_id);
+                }
+                if let Some(vs) = self.chat_view_states.get_mut(&chat_mid) {
+                    if let Some(ids) = vs.selection.as_mut() {
+                        ids.remove(&message_id);
+                    }
+                    if vs.reply_target_id.as_deref() == Some(message_id.as_str()) {
+                        vs.reply_target_id = None;
+                    }
+                    if vs.reaction_picker_msg_id.as_deref() == Some(message_id.as_str()) {
+                        vs.reaction_picker_msg_id = None;
+                    }
+                    if vs.confirm_unsend_msg_id.as_deref() == Some(message_id.as_str()) {
+                        vs.confirm_unsend_msg_id = None;
+                    }
+                    if vs.jump_to_message_id.as_deref() == Some(message_id.as_str()) {
+                        vs.jump_to_message_id = None;
+                    }
+                }
+                self.organizer
+                    .saved
+                    .retain(|hit| hit.message_id != message_id);
+
+                if let Some(msg) = self
+                    .contexts
+                    .get_mut(&chat_mid)
+                    .and_then(|messages| messages.iter_mut().find(|msg| msg.id == message_id))
+                {
+                    msg.is_unsent = true;
+                    msg.reactions.clear();
+                }
                 if let Some(messages) = self.messages_by_chat.get_mut(&chat_mid) {
                     for msg in messages {
                         if msg.id == message_id {
@@ -570,7 +820,11 @@ impl UiState {
                         }
                     }
                 } else {
-                    for messages in self.messages_by_chat.values_mut() {
+                    for messages in self
+                        .messages_by_chat
+                        .values_mut()
+                        .chain(self.contexts.values_mut())
+                    {
                         for msg in messages {
                             if msg.id == message_id {
                                 msg.is_unsent = true;
@@ -586,6 +840,13 @@ impl UiState {
                 message_id,
                 reactions,
             } => {
+                if let Some(msg) = self
+                    .contexts
+                    .get_mut(&chat_mid)
+                    .and_then(|messages| messages.iter_mut().find(|msg| msg.id == message_id))
+                {
+                    msg.reactions = reactions.clone();
+                }
                 if let Some(messages) = self.messages_by_chat.get_mut(&chat_mid) {
                     for msg in messages {
                         if msg.id == message_id {
@@ -593,7 +854,11 @@ impl UiState {
                         }
                     }
                 } else {
-                    for messages in self.messages_by_chat.values_mut() {
+                    for messages in self
+                        .messages_by_chat
+                        .values_mut()
+                        .chain(self.contexts.values_mut())
+                    {
                         for msg in messages {
                             if msg.id == message_id {
                                 msg.reactions = reactions.clone();
@@ -725,6 +990,11 @@ fn apply_video_preview_path(content: &mut MessageContent, path: PathBuf) {
 
 /// Top-level `eframe::App` implementing the LINE_NUX desktop interface.
 pub struct LineNuxApp {
+    privacy: privacy::Privacy,
+    base_paths: AppPaths,
+    deferred_chat: Option<String>,
+    desktop: crate::desktop::Desktop,
+    dirty_drafts: HashMap<String, Instant>,
     bridge: BridgeHandle,
     paths: AppPaths,
     is_mock: bool,
@@ -756,10 +1026,15 @@ impl LineNuxApp {
         is_mock: bool,
         thai_font_name: Option<String>,
         paths: AppPaths,
+        mut desktop: crate::desktop::Desktop,
     ) -> Self {
         let (file_picker_tx, file_picker_rx) = mpsc::channel();
         let (toast_tx, toast_rx) = mpsc::channel();
-        let settings = UiSettings::load(&paths.config_dir);
+        let mut settings = UiSettings::load(&paths.config_dir);
+        settings.autostart = desktop.autostart();
+        if let Err(err) = desktop.configure(&mut settings) {
+            tracing::warn!("Desktop setup failed: {err}");
+        }
         let system_dark_mode = detect_system_dark_mode();
         bridge.send(UiCommand::UpdateNotificationSound(
             settings.notification_sound_config(),
@@ -767,9 +1042,21 @@ impl LineNuxApp {
         bridge.send(UiCommand::UpdateDesktopNotification(
             settings.desktop_notification_config(),
         ));
+        let privacy = privacy::Privacy::load(&paths.config_dir);
+        bridge
+            .concealed
+            .store(privacy.covered(), std::sync::atomic::Ordering::Release);
+        if privacy.covered() {
+            bridge.send(UiCommand::WindowFocusChanged(false));
+        }
         bridge.send(UiCommand::RestoreSession);
 
         Self {
+            privacy,
+            base_paths: paths.clone(),
+            deferred_chat: None,
+            desktop,
+            dirty_drafts: HashMap::new(),
             bridge,
             paths,
             is_mock,
@@ -795,7 +1082,14 @@ impl LineNuxApp {
         }
     }
 
-    fn persist_settings(&self) {
+    fn persist_settings(&mut self) {
+        if let Err(err) = self.desktop.configure(&mut self.settings) {
+            self.state.toast = Some((
+                format!("ตั้งค่าเริ่มโปรแกรมไม่ได้ {err}"),
+                ToastKind::Error,
+                Instant::now(),
+            ));
+        }
         self.bridge.send(UiCommand::UpdateNotificationSound(
             self.settings.notification_sound_config(),
         ));
@@ -813,22 +1107,77 @@ impl LineNuxApp {
         });
     }
 
+    fn save_drafts(&mut self, force: bool) {
+        self.dirty_drafts.retain(|mid, changed| {
+            if !force && changed.elapsed() < Duration::from_millis(500) {
+                return true;
+            }
+            if let Some(text) = self.state.drafts_by_chat.get(mid) {
+                self.bridge.send(UiCommand::SaveDraft {
+                    chat_mid: mid.clone(),
+                    text: text.clone(),
+                });
+            }
+            false
+        });
+    }
+
     fn dispatch_command(&mut self, cmd: UiCommand) {
         match &cmd {
+            UiCommand::JumpToMessage { chat_mid, .. } => {
+                self.dispatch_command(UiCommand::SelectChat {
+                    chat_mid: chat_mid.clone(),
+                });
+            }
+            UiCommand::DownloadMedia {
+                open_after: false, ..
+            } => {
+                self.state.manager.downloads_open = true;
+            }
+            UiCommand::SendText { chat_mid, .. } => {
+                // The outbox transaction deletes the saved draft atomically.
+                self.dirty_drafts.remove(chat_mid);
+            }
             UiCommand::SelectChat { chat_mid } => {
+                if self.state.contexts.remove(chat_mid).is_some() {
+                    self.state
+                        .scroll_to_bottom_frames
+                        .insert(chat_mid.clone(), 4);
+                }
                 if self.state.tab_manager.open_or_focus(chat_mid.clone()) {
                     self.persist_tabs();
                 }
             }
             UiCommand::Logout => {
+                self.dirty_drafts.clear();
                 self.qr_state.clear();
+                self.emoji_cache.clear();
+                for list in self.state.staged_attachments_by_chat.values() {
+                    for att in list {
+                        chat_view::cleanup_ephemeral_staged_file(
+                            att.path(),
+                            &self.paths.images_dir,
+                        );
+                    }
+                }
                 self.state.tab_manager.clear();
                 self.state.staged_attachments_by_chat.clear();
                 self.state.scroll_to_bottom_frames.clear();
                 self.state.sticker_picker_open_by_chat.clear();
                 self.state.chat_view_states.clear();
+                self.state.messages_by_chat.clear();
+                self.state.read_receipts_by_chat.clear();
+                self.state.announcements_by_chat.clear();
+                self.state.contexts.clear();
+                self.state.chats.clear();
+                self.state.search_results.clear();
+                self.state.preview_image.close();
+                self.state.automation.open = false;
+                while self.state.manager.dismiss() {}
+                self.state.organizer.close_all();
                 self.quick_switcher.close();
                 self.settings_modal.close();
+                self.state.auth_state = AuthState::Initializing;
             }
             _ => {}
         }
@@ -883,6 +1232,11 @@ impl LineNuxApp {
             if !remaining_mids.contains(mid.as_str()) {
                 self.state.sticker_picker_open_by_chat.remove(&mid);
                 self.state.chat_view_states.remove(&mid);
+                self.state.contexts.remove(&mid);
+                self.state.messages_by_chat.remove(&mid);
+                self.state.read_receipts_by_chat.remove(&mid);
+                self.state.announcements_by_chat.remove(&mid);
+                self.state.scroll_to_bottom_frames.remove(&mid);
             }
         }
 
@@ -894,34 +1248,72 @@ impl LineNuxApp {
         }
     }
 
-    fn drain_channels(&mut self) {
+    fn drain_channels(&mut self, ctx: &egui::Context) {
         for event in self.bridge.drain_events() {
             if let BackendEvent::NotificationClicked { chat_mid } = event {
                 self.dispatch_command(UiCommand::SelectChat { chat_mid });
                 self.focus_from_notification = true;
                 continue;
             }
+            if let BackendEvent::AccountDatabase(db) = &event {
+                self.paths.db_path = db.clone();
+            }
+            if let BackendEvent::AuthStateChanged(AuthState::LoggedIn { my_mid, .. }) = &event {
+                let db = self.paths.db_path.clone();
+                self.paths = self.base_paths.for_account(my_mid);
+                self.paths.db_path = db;
+            }
             let is_tabs_restored = matches!(event, BackendEvent::OpenTabsRestored { .. });
+            if matches!(event, BackendEvent::MediaCacheCleared { .. }) {
+                ctx.forget_all_images();
+                flex_view::clear_remote_image_cache();
+                self.emoji_cache.clear();
+                self.settings_modal.cached_storage_bytes = None;
+            }
             if matches!(event, BackendEvent::AuthStateChanged(AuthState::LoggedOut)) {
+                ctx.memory_mut(|m| {
+                    m.data.clear();
+                    m.close_popup();
+                });
+                ctx.forget_all_images();
+                flex_view::clear_remote_image_cache();
+                self.emoji_cache.clear();
+                self.dirty_drafts.clear();
+                self.deferred_chat = None;
+                self.paths = self.base_paths.clone();
+                self.settings_modal.cached_storage_bytes = None;
+                self.quick_switcher = Default::default();
+                (self.file_picker_tx, self.file_picker_rx) = mpsc::channel();
+                (self.toast_tx, self.toast_rx) = mpsc::channel();
                 self.qr_state.clear();
                 self.quick_switcher.close();
                 self.settings_modal.close();
             }
+            if let BackendEvent::DraftSaveFailed { chat_mid, .. } = &event {
+                self.dirty_drafts.insert(chat_mid.clone(), Instant::now());
+            }
             self.state.apply_event(event);
             if is_tabs_restored {
                 if let Some(mid) = self.state.active_chat_mid().map(str::to_string) {
-                    self.bridge.send(UiCommand::SelectChat { chat_mid: mid });
+                    if self.privacy.covered() {
+                        self.deferred_chat = Some(mid);
+                    } else {
+                        self.bridge.send(UiCommand::SelectChat { chat_mid: mid });
+                    }
                 }
             }
         }
 
         while let Ok((chat_mid, attachment)) = self.file_picker_rx.try_recv() {
+            let images_dir = self.paths.images_dir.clone();
             let list = self
                 .state
                 .staged_attachments_by_chat
                 .entry(chat_mid)
                 .or_default();
-            if !list.contains(&attachment) {
+            if list.contains(&attachment) {
+                chat_view::cleanup_ephemeral_staged_file(attachment.path(), &images_dir);
+            } else {
                 list.push(attachment);
             }
         }
@@ -932,188 +1324,22 @@ impl LineNuxApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, pending_cmds: &mut Vec<UiCommand>) {
-        // Ctrl+K / Command+K toggles Quick Switcher
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
-            if self.quick_switcher.open {
-                self.quick_switcher.close();
-            } else {
-                self.quick_switcher.open();
-            }
-            return;
+        let (tab_action, should_persist_tabs) = handle_shortcuts_with(
+            ctx,
+            &mut self.state,
+            &mut self.settings_modal,
+            &mut self.quick_switcher,
+            &mut self.focus_search_requested,
+            self.active_tab,
+            self.settings.hide_empty_chats,
+            &self.paths.images_dir,
+            pending_cmds,
+        );
+        if should_persist_tabs {
+            self.persist_tabs();
         }
-
-        // Ctrl+F / Command+F focuses sidebar search
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
-            self.quick_switcher.close();
-            self.focus_search_requested = true;
-            return;
-        }
-
-        // Tab & sidebar navigation shortcuts when Quick Switcher is closed
-        if !self.quick_switcher.open {
-            // Ctrl+Shift+S / Command+Shift+S captures an interactive screenshot for active chat
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
-                if let Some(active_mid) = self.state.active_chat_mid().map(str::to_string) {
-                    pending_cmds.push(UiCommand::CaptureScreenshot {
-                        chat_mid: active_mid,
-                    });
-                }
-                return;
-            }
-
-            // Ctrl+W / Command+W closes active unpinned tab
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
-                if let Some(active_mid) = self.state.active_chat_mid().map(str::to_string) {
-                    if !self.state.tab_manager.is_pinned(&active_mid) {
-                        self.handle_tab_action(TabBarAction::Close(active_mid));
-                    }
-                }
-                return;
-            }
-
-            // Ctrl+Tab / Ctrl+Shift+Tab cycles open tabs
-            let tab_delta = ctx.input_mut(|i| {
-                if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
-                    Some(-1isize)
-                } else if i.consume_key(Modifiers::CTRL, Key::Tab) {
-                    Some(1isize)
-                } else {
-                    None
-                }
-            });
-            if let Some(delta) = tab_delta {
-                let prev = self.state.active_chat_mid().map(str::to_string);
-                if let Some(next_mid) = self.state.tab_manager.cycle_active(delta) {
-                    if prev.as_deref() != Some(next_mid.as_str()) {
-                        self.persist_tabs();
-                        pending_cmds.push(UiCommand::SelectChat { chat_mid: next_mid });
-                    }
-                }
-                return;
-            }
-
-            let alt_delta = ctx.input_mut(|i| {
-                if i.consume_key(Modifiers::ALT, Key::ArrowUp) {
-                    Some(-1isize)
-                } else if i.consume_key(Modifiers::ALT, Key::ArrowDown) {
-                    Some(1isize)
-                } else {
-                    None
-                }
-            });
-
-            if let Some(delta) = alt_delta {
-                let visible = chat_list::filter_chats(
-                    &self.state.chats,
-                    self.active_tab,
-                    self.settings.hide_empty_chats,
-                    &self.state.search_query,
-                );
-                if !visible.is_empty() {
-                    let target_idx = match self.state.active_chat_mid() {
-                        Some(current_mid) => {
-                            if let Some(pos) =
-                                visible.iter().position(|c| c.chat_mid == current_mid)
-                            {
-                                let mut idx = pos;
-                                quick_switcher::move_selection(&mut idx, visible.len(), delta);
-                                idx
-                            } else {
-                                0
-                            }
-                        }
-                        None => {
-                            if delta < 0 {
-                                visible.len() - 1
-                            } else {
-                                0
-                            }
-                        }
-                    };
-                    pending_cmds.push(UiCommand::SelectChat {
-                        chat_mid: visible[target_idx].chat_mid.clone(),
-                    });
-                }
-            }
-        }
-
-        // Escape dismisses active overlays/inputs in strict priority order
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if tab_bar::cancel_active_drag(ctx) {
-                // Cancelled active tab drag gesture.
-            } else if self.state.preview_image.path.is_some() {
-                self.state.preview_image.close();
-            } else if self.settings_modal.open {
-                self.settings_modal.close();
-            } else if self.quick_switcher.open {
-                self.quick_switcher.close();
-            } else if let Some(active_mid) = self.state.active_chat_mid().map(str::to_string) {
-                if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.confirm_unsend_msg_id.is_some())
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.confirm_unsend_msg_id = None;
-                    }
-                } else if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.reaction_picker_msg_id.is_some())
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.reaction_picker_msg_id = None;
-                    }
-                } else if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.in_chat_search_open)
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.in_chat_search_open = false;
-                        vs.in_chat_search_query.clear();
-                        vs.in_chat_search_match_idx = 0;
-                    }
-                } else if self
-                    .state
-                    .staged_attachments_by_chat
-                    .remove(&active_mid)
-                    .is_some()
-                {
-                    // Dismissed staged attachment for active tab.
-                } else if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.reply_target_id.is_some())
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.reply_target_id = None;
-                    }
-                } else if self
-                    .state
-                    .chat_view_states
-                    .get(&active_mid)
-                    .is_some_and(|vs| vs.emoji_picker_open)
-                {
-                    if let Some(vs) = self.state.chat_view_states.get_mut(&active_mid) {
-                        vs.emoji_picker_open = false;
-                    }
-                } else if self.state.sticker_picker_open_by_chat.remove(&active_mid) {
-                    // Dismissed sticker picker for active tab.
-                } else if !self.state.search_query.is_empty() {
-                    self.state.search_query.clear();
-                    self.state.last_searched_query.clear();
-                    self.state.search_results.clear();
-                }
-            } else if !self.state.search_query.is_empty() {
-                self.state.search_query.clear();
-                self.state.last_searched_query.clear();
-                self.state.search_results.clear();
-            }
+        if let Some(action) = tab_action {
+            self.handle_tab_action(action);
         }
     }
 
@@ -1180,9 +1406,320 @@ impl LineNuxApp {
     }
 }
 
+fn render_outbox<'a>(
+    ui: &mut egui::Ui,
+    items: impl Iterator<Item = &'a PendingText>,
+    palette: &LinePalette,
+    on_cmd: &mut dyn FnMut(UiCommand),
+) {
+    let mut items = items.peekable();
+    if items.peek().is_none() {
+        return;
+    }
+    TopBottomPanel::bottom("text_outbox").show_inside(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(110.0)
+            .show(ui, |ui| {
+                for item in items {
+                    ui.push_id(item.id, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if item.sending {
+                                ui.spinner();
+                                ui.label("กำลังส่ง");
+                            } else {
+                                ui.colored_label(
+                                    palette.error_text,
+                                    "ยังไม่ยืนยันการส่ง · ตรวจแชตก่อนส่งซ้ำ",
+                                );
+                                if ui.button("ส่งอีกครั้ง").clicked() {
+                                    on_cmd(UiCommand::RetryText(item.id));
+                                }
+                                if ui.button("ลบจากคิว").clicked() {
+                                    on_cmd(UiCommand::DiscardText(item.id));
+                                }
+                            }
+                        });
+                        ui.add(egui::Label::new(&item.text).truncate())
+                            .on_hover_text(&item.text);
+                    });
+                }
+            });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_shortcuts_with(
+    ctx: &egui::Context,
+    state: &mut UiState,
+    settings_modal: &mut SettingsModalState,
+    quick_switcher: &mut QuickSwitcherState,
+    focus_search_requested: &mut bool,
+    active_tab: ChatFilterTab,
+    hide_empty_chats: bool,
+    images_dir: &Path,
+    pending_cmds: &mut Vec<UiCommand>,
+) -> (Option<TabBarAction>, bool) {
+    let blocking_modal_open = settings_modal.open || state.preview_image.path.is_some();
+
+    // Ctrl+K / Command+K toggles Quick Switcher (and closes Settings so it isn't hidden behind it).
+    if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+        if quick_switcher.open {
+            quick_switcher.close();
+        } else {
+            settings_modal.close();
+            quick_switcher.open();
+        }
+        return (None, false);
+    }
+
+    if !blocking_modal_open {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::A)) {
+            state
+                .automation
+                .show(state.tab_manager.active_chat_mid());
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F)) {
+            state
+                .manager
+                .browser
+                .start(None, false, &mut |cmd| pending_cmds.push(cmd));
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G)) {
+            let mid = state.active_chat_mid().map(str::to_owned);
+            state
+                .manager
+                .browser
+                .start(mid, true, &mut |cmd| pending_cmds.push(cmd));
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
+            state.manager.downloads_open = !state.manager.downloads_open;
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
+            state.organizer.saved_open = !state.organizer.saved_open;
+            return (None, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) {
+            state.organizer.replies_open = !state.organizer.replies_open;
+            return (None, false);
+        }
+        // Ctrl+F / Command+F focuses sidebar search
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            quick_switcher.close();
+            *focus_search_requested = true;
+            return (None, false);
+        }
+
+        // Tab & sidebar navigation shortcuts when Quick Switcher is closed
+        if !quick_switcher.open {
+            // Ctrl+Shift+S / Command+Shift+S captures an interactive screenshot for active chat
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
+                if let Some(active_mid) = state.active_chat_mid().map(str::to_string) {
+                    pending_cmds.push(UiCommand::CaptureScreenshot {
+                        chat_mid: active_mid,
+                    });
+                }
+                return (None, false);
+            }
+
+            // Ctrl+W / Command+W closes active unpinned tab
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
+                if let Some(active_mid) = state.active_chat_mid().map(str::to_string) {
+                    if !state.tab_manager.is_pinned(&active_mid) {
+                        return (Some(TabBarAction::Close(active_mid)), false);
+                    }
+                }
+                return (None, false);
+            }
+
+            // Ctrl+Tab / Ctrl+Shift+Tab cycles open tabs
+            let tab_delta = ctx.input_mut(|i| {
+                if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
+                    Some(-1isize)
+                } else if i.consume_key(Modifiers::CTRL, Key::Tab) {
+                    Some(1isize)
+                } else {
+                    None
+                }
+            });
+            if let Some(delta) = tab_delta {
+                let prev = state.active_chat_mid().map(str::to_string);
+                if let Some(next_mid) = state.tab_manager.cycle_active(delta) {
+                    if prev.as_deref() != Some(next_mid.as_str()) {
+                        pending_cmds.push(UiCommand::SelectChat { chat_mid: next_mid });
+                        return (None, true);
+                    }
+                }
+                return (None, false);
+            }
+
+            let alt_delta = ctx.input_mut(|i| {
+                if i.consume_key(Modifiers::ALT, Key::ArrowUp) {
+                    Some(-1isize)
+                } else if i.consume_key(Modifiers::ALT, Key::ArrowDown) {
+                    Some(1isize)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(delta) = alt_delta {
+                let visible = chat_list::filter_chats(
+                    &state.chats,
+                    active_tab,
+                    hide_empty_chats,
+                    &state.search_query,
+                );
+                let visible: Vec<_> = visible
+                    .into_iter()
+                    .filter(|c| state.organizer.includes(&c.chat_mid))
+                    .collect();
+                if !visible.is_empty() {
+                    let target_idx = match state.active_chat_mid() {
+                        Some(current_mid) => {
+                            if let Some(pos) =
+                                visible.iter().position(|c| c.chat_mid == current_mid)
+                            {
+                                let mut idx = pos;
+                                quick_switcher::move_selection(&mut idx, visible.len(), delta);
+                                idx
+                            } else {
+                                0
+                            }
+                        }
+                        None => {
+                            if delta < 0 {
+                                visible.len() - 1
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    pending_cmds.push(UiCommand::SelectChat {
+                        chat_mid: visible[target_idx].chat_mid.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Escape dismisses active overlays/inputs in strict priority order
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if tab_bar::cancel_active_drag(ctx) {
+            // Cancelled active tab drag gesture.
+        } else if state.preview_image.path.is_some() {
+            state.preview_image.close();
+        } else if state.automation.open {
+            state.automation.open = false;
+        } else if state.manager.dismiss() {
+            // Closed the top message-management window.
+        } else if state.organizer.dismiss() {
+            // Closed the top organizer window (replies -> saved -> folders).
+        } else if settings_modal.open {
+            settings_modal.close();
+        } else if quick_switcher.open {
+            quick_switcher.close();
+        } else if let Some(active_mid) = state.active_chat_mid().map(str::to_string) {
+            if state
+                .chat_view_states
+                .get_mut(&active_mid)
+                .and_then(|v| v.selection.take())
+                .is_some()
+            {
+                return (None, false);
+            }
+            if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.confirm_unsend_msg_id.is_some())
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.confirm_unsend_msg_id = None;
+                }
+            } else if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.reaction_picker_msg_id.is_some())
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.reaction_picker_msg_id = None;
+                }
+            } else if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.in_chat_search_open)
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.in_chat_search_open = false;
+                    vs.in_chat_search_query.clear();
+                    vs.in_chat_search_match_idx = 0;
+                }
+            } else if state
+                .staged_attachments_by_chat
+                .get(&active_mid)
+                .is_some_and(|list| !list.is_empty())
+            {
+                if let Some(list) = state.staged_attachments_by_chat.remove(&active_mid) {
+                    for att in list {
+                        chat_view::cleanup_ephemeral_staged_file(att.path(), images_dir);
+                    }
+                }
+            } else if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.reply_target_id.is_some())
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.reply_target_id = None;
+                }
+            } else if state
+                .chat_view_states
+                .get(&active_mid)
+                .is_some_and(|vs| vs.emoji_picker_open)
+            {
+                if let Some(vs) = state.chat_view_states.get_mut(&active_mid) {
+                    vs.emoji_picker_open = false;
+                }
+            } else if state.sticker_picker_open_by_chat.remove(&active_mid) {
+                // Dismissed sticker picker for active tab.
+            } else if !state.search_query.is_empty() {
+                state.search_query.clear();
+                state.last_searched_query.clear();
+                state.search_results.clear();
+            }
+        } else if !state.search_query.is_empty() {
+            state.search_query.clear();
+            state.last_searched_query.clear();
+            state.search_results.clear();
+        }
+    }
+
+    (None, false)
+}
+
 impl eframe::App for LineNuxApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_drafts(true);
+        let (tx, rx) = mpsc::channel();
+        self.bridge.send(UiCommand::Flush(tx));
+        if rx.recv_timeout(Duration::from_secs(3)).is_err() {
+            tracing::warn!("Could not confirm pending writes before exit");
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_channels();
+        self.privacy.update(
+            ctx,
+            self.desktop.hidden || ctx.input(|i| i.viewport().minimized == Some(true)),
+        );
+        let mut covered = self.privacy.covered();
+        self.bridge
+            .concealed
+            .store(covered, std::sync::atomic::Ordering::Release);
+        self.drain_channels(ctx);
         if self.focus_from_notification {
             self.focus_from_notification = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1192,20 +1729,54 @@ impl eframe::App for LineNuxApp {
         ctx.input_mut(|i| normalize_ime_commit_events(&mut i.events));
 
         // Sync native window unread badge title when total unread count changes
-        let total_unread_for_title: u32 = if matches!(self.state.auth_state, AuthState::LoggedIn { .. })
-        {
+        let logged_in = matches!(self.state.auth_state, AuthState::LoggedIn { .. });
+        let total_unread_for_title = if logged_in && !covered {
             self.state.chats.iter().map(|c| c.unread_count).sum()
         } else {
             0
         };
-        let desired_title = format_window_title(self.is_mock, total_unread_for_title);
+        if let Some(chat_mid) = self
+            .desktop
+            .update(ctx, &self.settings, total_unread_for_title)
+        {
+            if !covered
+                && logged_in
+                && self
+                    .state
+                    .chats
+                    .iter()
+                    .any(|chat| chat.chat_mid == chat_mid)
+            {
+                self.settings_modal.close();
+                self.quick_switcher.close();
+                self.dispatch_command(UiCommand::SelectChat { chat_mid });
+            }
+        }
+        if self.desktop.hidden && !covered {
+            self.privacy.update(ctx, true);
+            covered = self.privacy.covered();
+            self.bridge
+                .concealed
+                .store(covered, std::sync::atomic::Ordering::Release);
+        }
+        self.settings_modal.desktop = self.desktop.status.clone();
+        if covered {
+            self.desktop.set_badge(0);
+        }
+        let desired_title = format_window_title(self.is_mock, if covered { 0 } else { total_unread_for_title });
         if desired_title != self.last_window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
             self.last_window_title = desired_title;
         }
 
         // Track OS window focus transitions for desktop notification suppression & auto-read
-        if let Some(focused) = ctx.input(|i| i.viewport().focused) {
+        if let Some(focused) = ctx.input(|i| {
+            if covered || self.desktop.hidden || i.viewport().minimized == Some(true) {
+                Some(false)
+            } else {
+                i.viewport().focused
+            }
+        }) {
             if self.last_window_focused != Some(focused) {
                 self.last_window_focused = Some(focused);
                 self.bridge.send(UiCommand::WindowFocusChanged(focused));
@@ -1237,6 +1808,15 @@ impl eframe::App for LineNuxApp {
         let palette =
             LinePalette::for_theme_with_accent(effective_dark, self.settings.accent_preset);
 
+        if covered {
+            self.settings_modal.close();
+            self.save_drafts(true);
+            self.privacy.screen(ctx);
+            return;
+        }
+        if let Some(chat_mid) = self.deferred_chat.take() {
+            self.bridge.send(UiCommand::SelectChat { chat_mid });
+        }
         let mut pending_cmds: Vec<UiCommand> = Vec::new();
         let mut pending_toast: Option<(String, ToastKind)> = None;
         let mut settings_dirty = false;
@@ -1320,6 +1900,11 @@ impl eframe::App for LineNuxApp {
                         });
                 }
 
+                if self.state.automation.has_status() {
+                    TopBottomPanel::top("automation_status").show(ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| self.state.automation.status(ui));
+                    });
+                }
                 let my_avatar_path = self
                     .state
                     .chats
@@ -1425,10 +2010,15 @@ impl eframe::App for LineNuxApp {
                                 &mut self.focus_search_requested,
                                 &palette,
                                 &self.state.chats,
+                                &self.state.drafts_by_chat,
+                                &self.state.outbox,
+                                &mut self.state.organizer,
+                                &mut self.state.manager,
+                                &mut self.state.automation,
                                 &self.state.tab_manager,
                                 &mut self.state.search_query,
                                 &mut self.state.last_searched_query,
-                                &self.state.search_results,
+                                &mut self.state.search_results,
                                 &mut on_open_settings,
                                 &mut on_cmd,
                             );
@@ -1457,41 +2047,49 @@ impl eframe::App for LineNuxApp {
                 let active_mid = self.state.active_chat_mid().map(str::to_string);
                 let selected_chat = active_mid
                     .as_deref()
-                    .and_then(|mid| self.state.chats.iter().find(|c| c.chat_mid == mid));
+                    .and_then(|mid| self.state.chats.iter().find(|c| c.chat_mid == mid))
+                    .cloned();
 
-                // Move active chat buffers out of the maps for the duration of this frame
-                // instead of cloning entire message histories and view state every repaint.
                 let messages_slice: Vec<ChatMessage> = active_mid
-                    .as_ref()
-                    .and_then(|mid| self.state.messages_by_chat.remove(mid))
+                    .as_deref()
+                    .and_then(|mid| {
+                        self.state
+                            .contexts
+                            .get(mid)
+                            .or_else(|| self.state.messages_by_chat.get(mid))
+                    })
+                    .cloned()
                     .unwrap_or_default();
                 let read_receipts_slice: Vec<ReadReceipt> = active_mid
-                    .as_ref()
-                    .and_then(|mid| self.state.read_receipts_by_chat.remove(mid))
+                    .as_deref()
+                    .and_then(|mid| self.state.read_receipts_by_chat.get(mid))
+                    .cloned()
                     .unwrap_or_default();
                 let announcements_slice: Vec<ChatAnnouncement> = active_mid
-                    .as_ref()
-                    .and_then(|mid| self.state.announcements_by_chat.remove(mid))
+                    .as_deref()
+                    .and_then(|mid| self.state.announcements_by_chat.get(mid))
+                    .cloned()
                     .unwrap_or_default();
 
-                let mut fallback_draft = String::new();
-                let draft_ref = if let Some(mid) = active_mid.as_ref() {
-                    self.state.drafts_by_chat.entry(mid.clone()).or_default()
-                } else {
-                    &mut fallback_draft
-                };
-
-                let mut active_staged_attachments = active_mid
+                let mut draft = active_mid
                     .as_ref()
-                    .and_then(|mid| self.state.staged_attachments_by_chat.remove(mid))
+                    .and_then(|mid| self.state.drafts_by_chat.get(mid))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut active_staged_attachments: Vec<StagedAttachment> = active_mid
+                    .as_deref()
+                    .and_then(|mid| self.state.staged_attachments_by_chat.get(mid).cloned())
                     .unwrap_or_default();
                 let mut active_sticker_open = active_mid
                     .as_deref()
                     .is_some_and(|mid| self.state.sticker_picker_open_by_chat.contains(mid));
                 let mut active_view_state = active_mid
-                    .as_ref()
-                    .and_then(|mid| self.state.chat_view_states.remove(mid))
+                    .as_deref()
+                    .and_then(|mid| self.state.chat_view_states.get(mid).cloned())
                     .unwrap_or_default();
+                active_view_state.modal_open = self.settings_modal.open
+                    || self.state.preview_image.path.is_some()
+                    || self.quick_switcher.open;
                 let active_is_pinned = active_mid
                     .as_deref()
                     .is_some_and(|mid| self.state.tab_manager.is_pinned(mid));
@@ -1541,10 +2139,15 @@ impl eframe::App for LineNuxApp {
                                 &mut self.focus_search_requested,
                                 &palette,
                                 &self.state.chats,
+                                &self.state.drafts_by_chat,
+                                &self.state.outbox,
+                                &mut self.state.organizer,
+                                &mut self.state.manager,
+                                &mut self.state.automation,
                                 &self.state.tab_manager,
                                 &mut self.state.search_query,
                                 &mut self.state.last_searched_query,
-                                &self.state.search_results,
+                                &mut self.state.search_results,
                                 &mut on_open_settings,
                                 &mut on_cmd,
                             );
@@ -1568,9 +2171,94 @@ impl eframe::App for LineNuxApp {
                                 &self.state.chats,
                                 &palette,
                             );
+                            if let Some(mid) = active_mid.as_ref() {
+                                active_view_state.showing_context =
+                                    self.state.contexts.contains_key(mid);
+                                TopBottomPanel::bottom("quick_reply_bar").show_inside(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.small_button("ตอบกลับสำเร็จรูป · Ctrl+J").clicked()
+                                        {
+                                            self.state.organizer.replies_open = true;
+                                        }
+                                        if ui.small_button("บันทึกไว้ · Ctrl+B").clicked()
+                                        {
+                                            self.state.organizer.saved_open = true;
+                                        }
+                                        ui.menu_button(
+                                            "จัดการข้อความ",
+                                            |ui| {
+                                                if ui.button("เลือกหลายข้อความ").clicked()
+                                                {
+                                                    active_view_state.selection =
+                                                        Some(Default::default());
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("แกลเลอรีสื่อ · Ctrl+G").clicked()
+                                                {
+                                                    self.state.manager.browser.start(
+                                                        Some(mid.clone()),
+                                                        true,
+                                                        &mut on_cmd,
+                                                    );
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("ค้นหาขั้นสูง · Ctrl+Shift+F").clicked()
+                                                {
+                                                    self.state.manager.browser.start(
+                                                        Some(mid.clone()),
+                                                        false,
+                                                        &mut on_cmd,
+                                                    );
+                                                    ui.close_menu();
+                                                }
+                                                management::export_menu(ui, mid, &mut on_cmd);
+                                                if ui.button("ดาวน์โหลด · Ctrl+D").clicked()
+                                                {
+                                                    self.state.manager.downloads_open = true;
+                                                    ui.close_menu();
+                                                }
+                                            },
+                                        );
+                                        let active = self
+                                            .state
+                                            .manager
+                                            .jobs
+                                            .iter()
+                                            .filter(|(_, s)| s.active())
+                                            .count();
+                                        if active > 0
+                                            && ui
+                                                .small_button(format!("กำลังโหลด {active}"))
+                                                .clicked()
+                                        {
+                                            self.state.manager.downloads_open = true;
+                                        }
+                                        if self.state.manager.forwarding {
+                                            ui.small("กำลังส่งต่อ…");
+                                        }
+                                    });
+                                });
+                                render_outbox(
+                                    ui,
+                                    self.state
+                                        .outbox
+                                        .values()
+                                        .filter(|item| &item.chat_mid == mid),
+                                    &palette,
+                                    &mut on_cmd,
+                                );
+                            }
+                            let force_scroll_bottom =
+                                force_scroll_bottom && !active_view_state.showing_context;
+                            let mut download_states = HashMap::new();
+                            for (att, st) in &self.state.manager.jobs {
+                                download_states
+                                    .entry(att.id.clone())
+                                    .or_insert_with(|| st.clone());
+                            }
                             chat_view_action = chat_view::render_chat_view(
                                 ui,
-                                selected_chat,
+                                selected_chat.as_ref(),
                                 &messages_slice,
                                 &read_receipts_slice,
                                 &announcements_slice,
@@ -1583,9 +2271,10 @@ impl eframe::App for LineNuxApp {
                                 &mut self.state.selected_sticker_pack,
                                 &self.state.sticker_paths,
                                 &mut self.state.prefetched_stickers,
+                                &download_states,
                                 &palette,
                                 &mut self.emoji_cache,
-                                draft_ref,
+                                &mut draft,
                                 &mut active_staged_attachments,
                                 &mut active_sticker_open,
                                 &mut self.state.preview_image,
@@ -1603,20 +2292,16 @@ impl eframe::App for LineNuxApp {
                 }
 
                 if let Some(mid) = active_mid {
-                    if !messages_slice.is_empty() {
-                        self.state
-                            .messages_by_chat
-                            .insert(mid.clone(), messages_slice);
-                    }
-                    if !read_receipts_slice.is_empty() {
-                        self.state
-                            .read_receipts_by_chat
-                            .insert(mid.clone(), read_receipts_slice);
-                    }
-                    if !announcements_slice.is_empty() {
-                        self.state
-                            .announcements_by_chat
-                            .insert(mid.clone(), announcements_slice);
+                    if self
+                        .state
+                        .drafts_by_chat
+                        .get(&mid)
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                        != draft
+                    {
+                        self.state.drafts_by_chat.insert(mid.clone(), draft);
+                        self.dirty_drafts.insert(mid.clone(), Instant::now());
                     }
                     if active_staged_attachments.is_empty() {
                         self.state.staged_attachments_by_chat.remove(&mid);
@@ -1629,6 +2314,15 @@ impl eframe::App for LineNuxApp {
                         self.state.sticker_picker_open_by_chat.insert(mid.clone());
                     } else {
                         self.state.sticker_picker_open_by_chat.remove(&mid);
+                    }
+                    if let Some((id, preview)) = active_view_state.reminder_request.take() {
+                        self.state.automation.remind(mid.clone(), id, preview);
+                    }
+                    if !active_view_state.forward_request.is_empty() {
+                        self.state.manager.forward = Some(management::Forward::new(
+                            mid.clone(),
+                            std::mem::take(&mut active_view_state.forward_request),
+                        ));
                     }
                     self.state.chat_view_states.insert(mid, active_view_state);
                 }
@@ -1651,6 +2345,43 @@ impl eframe::App for LineNuxApp {
                     }
                 }
 
+                let target = self.state.active_chat_mid().map(str::to_owned);
+                if let Some(text) = self
+                    .state
+                    .organizer
+                    .windows(ctx, target.is_some(), &mut on_cmd)
+                {
+                    if let Some(mid) = target {
+                        let draft = self.state.drafts_by_chat.entry(mid.clone()).or_default();
+                        organizer::Organizer::append_reply(draft, &text);
+                        let editor_id = Id::new(("chat_composer_input", &mid));
+                        if let Some(mut editor) =
+                            egui::widgets::text_edit::TextEditState::load(ctx, editor_id)
+                        {
+                            editor
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(
+                                    egui::text::CCursor::new(draft.chars().count()),
+                                )));
+                            editor.store(ctx, editor_id);
+                        }
+                        ctx.memory_mut(|m| m.request_focus(editor_id));
+                        self.dirty_drafts.insert(mid, Instant::now());
+                    }
+                }
+                if std::mem::take(&mut self.state.organizer.dirty) {
+                    on_cmd(UiCommand::SaveChatTools(self.state.organizer.data.clone()));
+                }
+                self.state
+                    .automation
+                    .window(ctx, &self.state.chats, &my_mid, &mut on_cmd);
+                self.state.manager.windows(
+                    ctx,
+                    &self.state.chats,
+                    &mut self.state.preview_image,
+                    &mut on_cmd,
+                    &mut on_toast,
+                );
                 quick_switcher::render_quick_switcher(
                     ctx,
                     &mut self.quick_switcher,
@@ -1671,6 +2402,7 @@ impl eframe::App for LineNuxApp {
                     && settings::render_settings_modal(
                         ctx,
                         &mut self.settings_modal,
+                        &mut self.privacy,
                         &mut self.settings,
                         self.system_dark_mode,
                         &display_name,
@@ -1715,6 +2447,17 @@ impl eframe::App for LineNuxApp {
             }
         }
 
+        if !self.settings_modal.open
+            || self.settings_modal.active_tab != settings::SettingsTab::Privacy
+        {
+            self.privacy.clear_fields();
+        }
+        if self.privacy.covered() {
+            self.bridge
+                .concealed
+                .store(true, std::sync::atomic::Ordering::Release);
+            ctx.request_repaint();
+        }
         if settings_dirty {
             self.persist_settings();
         }
@@ -1727,6 +2470,10 @@ impl eframe::App for LineNuxApp {
             self.dispatch_command(cmd);
         }
 
+        self.save_drafts(false);
+        if !self.dirty_drafts.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.render_toast(ctx, &palette);
     }
 }
@@ -1737,9 +2484,226 @@ mod tests {
     use crate::domain::ChatType;
 
     #[test]
+    fn search_jump_survives_refresh_and_logout_clears_local_state() {
+        let mut state = UiState::default();
+        state.tab_manager.open_or_focus("a".into());
+        state.apply_event(BackendEvent::DraftsLoaded(vec![("a".into(), "new".into())]));
+        state.apply_event(BackendEvent::DraftSaveFailed {
+            chat_mid: "a".into(),
+            text: "old".into(),
+        });
+        assert_eq!(state.drafts_by_chat["a"], "old\nnew");
+        let msg = ChatMessage {
+            id: "old".into(),
+            chat_mid: "a".into(),
+            sender_mid: "b".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::Text("ค้นหา".into()),
+            created_at: 1,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        state.apply_event(BackendEvent::MessageContext {
+            chat_mid: "a".into(),
+            message_id: "old".into(),
+            messages: vec![msg],
+        });
+        state.apply_event(BackendEvent::MessagesLoaded {
+            chat_mid: "a".into(),
+            messages: vec![],
+            prepend: false,
+        });
+        assert_eq!(state.contexts["a"][0].id, "old");
+        assert_eq!(
+            state.chat_view_states["a"].jump_to_message_id.as_deref(),
+            Some("old")
+        );
+        state.apply_event(BackendEvent::MessageUnsent {
+            chat_mid: "a".into(),
+            message_id: "old".into(),
+        });
+        assert!(state.contexts["a"][0].is_unsent);
+        state.apply_event(BackendEvent::AuthStateChanged(AuthState::LoggedOut));
+        assert!(state.contexts.is_empty() && state.drafts_by_chat.is_empty());
+    }
+
+    #[test]
     fn file_uri_formats_unix_path() {
         let p = Path::new("/tmp/line_nux/stickers/1988.png");
         assert_eq!(file_uri(p), "file:///tmp/line_nux/stickers/1988.png");
+
+        let special = Path::new("/tmp/my folder/a#b?c%20d.png");
+        let uri = file_uri(special);
+        assert_eq!(uri, "file:///tmp/my%20folder/a%23b%3Fc%2520d.png");
+    }
+
+    #[test]
+    fn message_unsent_clears_search_announcements_preview_and_view_state() {
+        let mut state = UiState::default();
+        let img_path = PathBuf::from("/tmp/unsent_img.png");
+        state.messages_by_chat.insert(
+            "room".into(),
+            vec![ChatMessage {
+                id: "m1".into(),
+                chat_mid: "room".into(),
+                sender_mid: "me".into(),
+                sender_name: None,
+                is_outgoing: true,
+                content: MessageContent::Image {
+                    message_id: "m1".into(),
+                    local_path: Some(img_path.clone()),
+                },
+                created_at: 1,
+                is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: vec![],
+            }],
+        );
+        state.preview_image.open(img_path);
+        state.search_results.push(SearchHit {
+            message_id: "m1".into(),
+            chat_mid: "room".into(),
+            chat_name: "Room".into(),
+            snippet: "hit".into(),
+            created_at: 1,
+        });
+        state.announcements_by_chat.insert(
+            "room".into(),
+            vec![ChatAnnouncement {
+                chat_mid: "room".into(),
+                seq: 1,
+                message_id: Some("m1".into()),
+                text: "pinned".into(),
+                creator_mid: Some("me".into()),
+                created_at: 1,
+            }],
+        );
+        state.chat_view_states.insert(
+            "room".into(),
+            ChatViewState {
+                reply_target_id: Some("m1".into()),
+                reaction_picker_msg_id: Some("m1".into()),
+                confirm_unsend_msg_id: Some("m1".into()),
+                jump_to_message_id: Some("m1".into()),
+                ..Default::default()
+            },
+        );
+        state
+            .automation
+            .remind("room".into(), "m1".into(), "preview".into());
+
+        state.apply_event(BackendEvent::MessageUnsent {
+            chat_mid: "room".into(),
+            message_id: "m1".into(),
+        });
+
+        assert!(state.preview_image.path.is_none());
+        assert!(state.search_results.is_empty());
+        assert!(state.announcements_by_chat["room"].is_empty());
+        let vs = &state.chat_view_states["room"];
+        assert!(vs.reply_target_id.is_none());
+        assert!(vs.reaction_picker_msg_id.is_none());
+        assert!(vs.confirm_unsend_msg_id.is_none());
+        assert!(vs.jump_to_message_id.is_none());
+    }
+
+    #[test]
+    fn ctrl_k_closes_settings_and_esc_dismisses_organizer_first() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut settings_modal = SettingsModalState::default();
+        let mut quick_switcher = QuickSwitcherState::default();
+        let mut focus_search = false;
+        let mut cmds = Vec::new();
+        let tmp = tempfile::tempdir().unwrap();
+
+        settings_modal.open_default();
+        let ctrl_k = egui::RawInput {
+            modifiers: Modifiers::COMMAND,
+            events: vec![egui::Event::Key {
+                key: Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(ctrl_k, |ctx| {
+            handle_shortcuts_with(
+                ctx,
+                &mut state,
+                &mut settings_modal,
+                &mut quick_switcher,
+                &mut focus_search,
+                ChatFilterTab::All,
+                false,
+                tmp.path(),
+                &mut cmds,
+            );
+        });
+        assert!(!settings_modal.open);
+        assert!(quick_switcher.open);
+
+        // Esc dismisses Organizer windows before staged attachment / reply target / chat search.
+        quick_switcher.close();
+        state.tab_manager.open_or_focus("room".into());
+        state.organizer.saved_open = true;
+        state.organizer.replies_open = true;
+        state.staged_attachments_by_chat.insert(
+            "room".into(),
+            vec![StagedAttachment::Image(tmp.path().join("keep.png"))],
+        );
+        state.chat_view_states.insert(
+            "room".into(),
+            ChatViewState {
+                reply_target_id: Some("r1".into()),
+                ..Default::default()
+            },
+        );
+        let send_esc = |state: &mut UiState,
+                        settings_modal: &mut SettingsModalState,
+                        quick_switcher: &mut QuickSwitcherState,
+                        focus_search: &mut bool,
+                        cmds: &mut Vec<UiCommand>| {
+            let esc = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(esc, |ctx| {
+                handle_shortcuts_with(
+                    ctx,
+                    state,
+                    settings_modal,
+                    quick_switcher,
+                    focus_search,
+                    ChatFilterTab::All,
+                    false,
+                    tmp.path(),
+                    cmds,
+                );
+            });
+        };
+
+        send_esc(&mut state, &mut settings_modal, &mut quick_switcher, &mut focus_search, &mut cmds);
+        assert!(!state.organizer.replies_open);
+        assert!(state.organizer.saved_open);
+        assert!(state.staged_attachments_by_chat.contains_key("room"));
+
+        send_esc(&mut state, &mut settings_modal, &mut quick_switcher, &mut focus_search, &mut cmds);
+        assert!(!state.organizer.saved_open);
+        assert!(state.staged_attachments_by_chat.contains_key("room"));
+        assert!(state.chat_view_states["room"].reply_target_id.is_some());
     }
 
     #[test]
@@ -1850,6 +2814,135 @@ mod tests {
                 local_path: Some(stk_path),
             }
         );
+    }
+
+    #[test]
+    fn media_cache_cleared_resets_all_cached_paths_and_requested_keys() {
+        let mut state = UiState::default();
+        state.chats.push(ChatSummary {
+            chat_mid: "c1".into(),
+            name: "Alice".into(),
+            chat_type: ChatType::User,
+            avatar_url: Some("https://example.com/a.jpg".into()),
+            avatar_local_path: Some(PathBuf::from("/cache/a.jpg")),
+            last_message_preview: String::new(),
+            last_message_at: 1,
+            unread_count: 0,
+            is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
+        });
+        let img = ChatMessage {
+            id: "i1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::Image {
+                message_id: "i1".into(),
+                local_path: Some(PathBuf::from("/cache/i1.png")),
+            },
+            created_at: 1,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        let vid = ChatMessage {
+            id: "v1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::Video {
+                message_id: "v1".into(),
+                duration_ms: Some(1000),
+                preview_local_path: Some(PathBuf::from("/cache/vprev_v1.jpg")),
+                local_path: Some(PathBuf::from("/cache/v1.mp4")),
+            },
+            created_at: 2,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        let file = ChatMessage {
+            id: "f1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::File {
+                message_id: "f1".into(),
+                file_name: "a.pdf".into(),
+                file_size: 10,
+                local_path: Some(PathBuf::from("/cache/f1_a.pdf")),
+            },
+            created_at: 3,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        state
+            .messages_by_chat
+            .insert("c1".into(), vec![img.clone(), vid, file.clone()]);
+        state.contexts.insert("c1".into(), vec![img]);
+        state.manager.browser.rows.push(file);
+        state.manager.jobs.push((
+            crate::domain::Attachment {
+                id: "stale_dl".into(),
+                kind: crate::domain::MediaKind::File,
+                filename: Some("gone.pdf".into()),
+            },
+            crate::domain::DownloadState::Completed(PathBuf::from("/nonexistent/gone.pdf")),
+        ));
+        state.staged_attachments_by_chat.insert(
+            "c1".into(),
+            vec![StagedAttachment::Image(PathBuf::from("/nonexistent/shot.png"))],
+        );
+        state.preview_image.open(PathBuf::from("/nonexistent/preview.png"));
+        state
+            .sticker_paths
+            .insert("1988".into(), PathBuf::from("/cache/1988.png"));
+        state.prefetched_stickers.insert("1988".into());
+        let mut vs = chat_view::ChatViewState::default();
+        vs.requested_media_keys.insert("img:i1".into());
+        state.chat_view_states.insert("c1".into(), vs);
+
+        state.apply_event(BackendEvent::MediaCacheCleared { freed_bytes: 1234 });
+
+        assert_eq!(state.chats[0].avatar_local_path, None);
+        assert!(state.sticker_paths.is_empty());
+        assert!(state.prefetched_stickers.is_empty());
+        assert!(state.chat_view_states["c1"].requested_media_keys.is_empty());
+        assert!(state.manager.jobs.is_empty());
+        assert!(state.staged_attachments_by_chat.is_empty());
+        assert!(state.preview_image.path.is_none());
+
+        for msg in &state.messages_by_chat["c1"] {
+            match &msg.content {
+                MessageContent::Image { local_path, .. }
+                | MessageContent::File { local_path, .. } => assert_eq!(*local_path, None),
+                MessageContent::Video {
+                    preview_local_path,
+                    local_path,
+                    ..
+                } => {
+                    assert_eq!(*preview_local_path, None);
+                    assert_eq!(*local_path, None);
+                }
+                _ => {}
+            }
+        }
+        match &state.contexts["c1"][0].content {
+            MessageContent::Image { local_path, .. } => assert_eq!(*local_path, None),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match &state.manager.browser.rows[0].content {
+            MessageContent::File { local_path, .. } => assert_eq!(*local_path, None),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]
@@ -2554,5 +3647,54 @@ mod tests {
             egui::Rect::NOTHING,
             LAZY_IMAGE_PRELOAD_MARGIN_PX
         ));
+    }
+
+    #[test]
+    fn message_received_preserves_existing_file_meta_against_empty_echo() {
+        let mut state = UiState::default();
+        let rich = ChatMessage {
+            id: "f1".to_string(),
+            chat_mid: "u_mint".to_string(),
+            sender_mid: "u_mint".to_string(),
+            sender_name: Some("Mint".to_string()),
+            is_outgoing: false,
+            content: MessageContent::File {
+                message_id: "f1".to_string(),
+                file_name: "contract.pdf".to_string(),
+                file_size: 4096,
+                local_path: None,
+            },
+            created_at: 1000,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: Vec::new(),
+        };
+        state.apply_event(BackendEvent::MessageReceived(rich.clone()));
+
+        let echo = ChatMessage {
+            content: MessageContent::File {
+                message_id: "f1".to_string(),
+                file_name: "   ".to_string(),
+                file_size: 0,
+                local_path: Some(PathBuf::from("/cache/f1.bin")),
+            },
+            ..rich
+        };
+        state.apply_event(BackendEvent::MessageReceived(echo));
+
+        match &state.messages_by_chat["u_mint"][0].content {
+            MessageContent::File {
+                file_name,
+                file_size,
+                local_path,
+                ..
+            } => {
+                assert_eq!(file_name, "contract.pdf");
+                assert_eq!(*file_size, 4096);
+                assert_eq!(local_path, &Some(PathBuf::from("/cache/f1.bin")));
+            }
+            other => panic!("unexpected content: {other:?}"),
+        }
     }
 }

@@ -77,8 +77,32 @@ impl AppPaths {
         ] {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create directory {}", dir.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
         }
         Ok(())
+    }
+}
+
+impl AppPaths {
+    /// Session and UI preferences are device-wide. Never use a raw MID as a path component.
+    pub fn for_account(&self, mid: &str) -> Self {
+        use ring::digest::{digest, SHA256};
+        let name: String = digest(&SHA256, mid.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut scoped = Self::from_base_dirs(
+            self.data_dir.join("accounts").join(&name),
+            self.cache_dir.join("accounts").join(name),
+            self.config_dir.clone(),
+        );
+        scoped.session_path = self.session_path.clone();
+        scoped
     }
 }
 

@@ -1,0 +1,561 @@
+- main [ref=e4]:
+  - button "เปิดแถบด้านข้าง" [ref=e7] [cursor=pointer]:
+    - generic [ref=e8]: side_nav_expand
+  - generic [ref=e14]:
+    - region "การนำทางด้านข้าง" [ref=e15]:
+      - generic [ref=e18]:
+        - generic [ref=e19]:
+          - navigation "เมนูการทำงานหลัก" [ref=e20]:
+            - link "แชทใหม่" [ref=e24] [cursor=pointer]:
+              - /url: /app
+              - img [aria-hidden] [ref=e26]: gemini_chat
+          - navigation "เมนูการทำงานเพิ่มเติม" [ref=e28]:
+            - button "ค้นหาแชท" [ref=e32] [cursor=pointer]:
+              - generic [aria-hidden]: search
+            - link "คลัง" [ref=e36] [cursor=pointer]:
+              - /url: library
+              - img [aria-hidden] [ref=e38]: features
+            - generic "กำหนดเวลาแล้ว" [ref=e40]:
+              - link "กำหนดเวลาแล้ว" [ref=e43] [cursor=pointer]:
+                - /url: /scheduled
+                - img [aria-hidden] [ref=e45]: schedule
+            - link "นักเรียนนักศึกษา" [ref=e50] [cursor=pointer]:
+              - /url: /students
+              - img [aria-hidden] [ref=e52]: school
+        - group [ref=e54]:
+          - generic [ref=e56]:
+            - 'link "บัญชี Google: Bunpot Numnak (pksofttech@gmail.com)" [ref=e57] [cursor=pointer]':
+              - /url: https://accounts.google.com/SignOutOptions?continue=https://gemini.google.com
+            - button "การตั้งค่า" [ref=e63] [cursor=pointer]:
+              - img [aria-hidden] [ref=e65]: settings
+    - generic [ref=e72]:
+      - generic [ref=e73]:
+        - heading "การสนทนากับ Gemini" [level=1] [ref=e74]
+        - generic [ref=e76]:
+          - generic [ref=e77]:
+            - generic [ref=e81]:
+              - generic [ref=e86]:
+                - heading "คุณบอกว่า https://pantip.com/forum/new_topic" [level=5]
+                - paragraph [ref=e87]:
+                  - link "https://pantip.com/forum/new_topic" [ref=e88] [cursor=pointer]:
+                    - /url: https://pantip.com/forum/new_topic
+              - generic [ref=e89]:
+                - button "คัดลอกพรอมต์" [ref=e91] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e93]: copy
+                - button "แก้ไข" [ref=e96] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e98]: edit
+            - generic [ref=e103]:
+              - generic [ref=e106]:
+                - generic [ref=e108]:
+                  - button "เปิดหน้าตั้งกระทู้ใหม่ใน Pantip เรียบร้อยแล้ว" [ref=e109] [cursor=pointer]:
+                    - generic [aria-hidden] [ref=e110]: เปิดหน้าตั้งกระทู้ใหม่ใน Pantip เรียบร้อยแล้ว
+                    - img [aria-hidden] [ref=e112]: chevron_right
+                  - generic [ref=e113]:
+                    - generic [ref=e114]: กำลังเปิดหน้าสร้างกระทู้ใหม่บนพันทิป
+                    - generic [ref=e118]: กำลังสอบถามคุณถึงหัวข้อกระทู้พันทิปที่ต้องการให้ช่วยเหลือ
+                    - generic [ref=e122]:
+                      - img [aria-hidden] [ref=e125]: check_circle
+                      - generic [ref=e126]: เสร็จสมบูรณ์
+                - generic:
+                  - heading "Gemini บอกว่า" [level=6]
+                - generic [ref=e132]:
+                  - paragraph [ref=e133]: ลิงก์นี้เป็นหน้า ตั้งกระทู้ใหม่บน Pantip ครับ อยากให้ช่วยทำอะไรกับหน้านี้ดีครับ เช่น
+                  - list [ref=e134]:
+                    - listitem [ref=e135]:
+                      - paragraph [ref=e136]: ร่างเนื้อหากระทู้ พร้อมตั้งหัวข้อและเลือกแท็กที่เหมาะสม
+                    - listitem [ref=e137]:
+                      - paragraph [ref=e138]: เกลาภาษาหรือจัดรูปแบบ ข้อความที่เตรียมไว้แล้ว
+                    - listitem [ref=e139]:
+                      - paragraph [ref=e140]: เปิดหน้าเว็บเพื่อช่วยกรอกข้อมูล ตั้งกระทู้บน Pantip
+                  - paragraph [ref=e141]: พิมพ์เรื่องหรือรายละเอียดที่ต้องการต่อได้เลยครับ
+              - generic [ref=e145]:
+                - button "คำตอบดี" [ref=e148] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e150]: thumb_up
+                - button "คำตอบแย่" [ref=e154] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e156]: thumb_down
+                - button "คัดลอก" [ref=e160] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e162]: copy
+                - button "แสดงตัวเลือกเพิ่มเติม" [ref=e168] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e170]: more_horiz
+          - generic [ref=e172]:
+            - generic [ref=e176]:
+              - generic [ref=e181]:
+                - heading "คุณบอกว่า คุณสามารถช่วยฉันโพสต์กระทู้เกี่ยวกับโปรแกรมได้หรือไม่" [level=5]
+                - paragraph [aria-hidden] [ref=e182]: คุณสามารถช่วยฉันโพสต์กระทู้เกี่ยวกับโปรแกรมได้หรือไม่
+              - generic [ref=e183]:
+                - button "คัดลอกพรอมต์" [ref=e185] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e187]: copy
+                - button "แก้ไข" [ref=e190] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e192]: edit
+            - generic [ref=e197]:
+              - generic [ref=e200]:
+                - generic [ref=e202]:
+                  - button "Gemini สอบถามรายละเอียดเพื่อร่างกระทู้เกี่ยวกับโปรแกรมให้" [ref=e203] [cursor=pointer]:
+                    - generic [aria-hidden] [ref=e204]: Gemini สอบถามรายละเอียดเพื่อร่างกระทู้เกี่ยวกับโปรแกรมให้
+                    - img [aria-hidden] [ref=e206]: chevron_right
+                  - generic [ref=e207]:
+                    - generic [ref=e208]: ค้นหาช่องทางการโพสต์กระทู้สำหรับคุณ
+                    - generic [ref=e212]:
+                      - img [aria-hidden] [ref=e215]: personal_recommendations
+                      - generic [ref=e216]: ฉันได้ตรวจสอบข้อมูล "uPLC Studio" จากความจำเพื่อดูรายละเอียดโปรแกรมที่ผู้ใช้อาจต้องการโพสต์
+                    - generic [ref=e217]: Drafting your response in Thai about posting on Pantip for uPLC Studio
+                    - generic [ref=e221]:
+                      - img [aria-hidden] [ref=e224]: check_circle
+                      - generic [ref=e225]: เสร็จสมบูรณ์
+                - generic:
+                  - heading "Gemini บอกว่า" [level=6]
+                - generic [ref=e231]:
+                  - paragraph [ref=e232]: ช่วยได้ครับ ผมสามารถช่วยทั้ง ร่างหัวข้อ-เนื้อหา-แท็ก และเปิดหน้า Pantip เพื่อกรอกข้อมูลและโพสต์กระทู้ให้ได้เลย (หากยังไม่ได้ล็อกอิน Pantip ระบบจะให้คุณเข้าสู่ระบบก่อนกดโพสต์ครับ)
+                  - paragraph [ref=e233]: "รบกวนขอรายละเอียดเพิ่มเติมเล็กน้อยครับ:"
+                  - list [ref=e234]:
+                    - listitem [ref=e235]:
+                      - paragraph [ref=e236]: "โปรแกรมและเรื่องที่จะโพสต์: หมายถึงโปรแกรม uPLC Studio หรือโปรแกรมอื่นครับ? และอยากเล่าในแนวไหน (เช่น แนะนำผลงาน/ขอฟีดแบ็ก, ถามปัญหาการพัฒนา, หรือแชร์ประสบการณ์)"
+                    - listitem [ref=e237]:
+                      - paragraph [ref=e238]: "ประเภทกระทู้: ต้องการตั้งเป็นกระทู้แบบไหน (เช่น กระทู้สนทนา, กระทู้คำถาม, กระทู้รีวิว)"
+                    - listitem [ref=e239]:
+                      - paragraph [ref=e240]: "รายละเอียดที่อยากใส่: มีข้อความ ลิงก์ หรือแท็กที่เตรียมไว้แล้วไหม หรืออยากให้ผมช่วยร่างให้ดูก่อนค่อยนำไปโพสต์ครับ?"
+              - generic [ref=e244]:
+                - button "คำตอบดี" [ref=e247] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e249]: thumb_up
+                - button "คำตอบแย่" [ref=e253] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e255]: thumb_down
+                - button "คัดลอก" [ref=e259] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e261]: copy
+                - button "แสดงตัวเลือกเพิ่มเติม" [ref=e267] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e269]: more_horiz
+          - generic [ref=e271]:
+            - generic [ref=e275]:
+              - generic [ref=e280]:
+                - heading "คุณบอกว่า https://pksofttech.github.io/LINE_NUX/" [level=5]
+                - paragraph [ref=e281]:
+                  - link "https://pksofttech.github.io/LINE_NUX/" [ref=e282] [cursor=pointer]:
+                    - /url: https://pksofttech.github.io/LINE_NUX/
+              - generic [ref=e283]:
+                - button "คัดลอกพรอมต์" [ref=e285] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e287]: copy
+                - button "แก้ไข" [ref=e290] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e292]: edit
+            - generic [ref=e297]:
+              - generic [ref=e300]:
+                - generic [ref=e302]:
+                  - button "Drafted a Pantip forum post for the LINE NUX project." [ref=e303] [cursor=pointer]:
+                    - generic [aria-hidden] [ref=e304]: Drafted a Pantip forum post for the LINE NUX project.
+                    - img [aria-hidden] [ref=e306]: chevron_right
+                  - generic [ref=e307]:
+                    - generic [ref=e308]: Exploring online to review pksofttech github io LINE NUX
+                    - generic [ref=e312]: Browsing online to read PK Softtech for your line nux details
+                    - generic [ref=e316]: อ่านรายละเอียดโปรแกรม LINE_NUX จากหน้าเว็บไซต์ที่ผู้ใช้ส่งมา
+                    - generic [ref=e321]: Searching online for LINE NUX details from pksofttech
+                    - generic [ref=e325]: Google Search
+                    - generic [ref=e329]: Switching to browser automation online
+                    - generic [ref=e333]: เปิดหน้าเว็บ LINE_NUX เพื่ออ่านรายละเอียดโปรแกรม
+                    - generic [ref=e338]: Opening the GitHub page for pksofttech LINE_N
+                    - generic [ref=e342]: Reading the program details on the pksofttech webpage
+                    - generic [ref=e346]: Extracting the full text content from the loaded page
+                    - generic [ref=e350]: Reading the extracted text and links on the page
+                    - generic [ref=e354]: Scouting Linux desktop clients for Line to build your Rust app
+                    - generic [ref=e358]:
+                      - img [aria-hidden] [ref=e361]: check_circle
+                      - generic [ref=e362]: เสร็จสมบูรณ์
+                - generic:
+                  - heading "Gemini บอกว่า" [level=6]
+                - generic [ref=e368]:
+                  - paragraph [ref=e369]:
+                    - text: ผมดึงข้อมูลจากหน้าเว็บ LINE_NUX มาแล้วครับ ร่างกระทู้สำหรับโพสต์บน Pantip ไว้ให้ด้านล่าง ลองตรวจสอบดูก่อนนะครับว่าอยากปรับแก้ตรงไหนไหม ถ้าเรียบร้อยแล้วแจ้งได้เลย เดี๋ยวผมเปิดหน้า
+                    - code [ref=e370]: "[https://pantip.com/forum/new_topic](https://pantip.com/forum/new_topic)"
+                    - text: เพื่อกรอกข้อมูลและช่วยโพสต์ให้ครับ
+                  - heading "ร่างกระทู้ Pantip" [level=3] [ref=e371]
+                  - paragraph [ref=e372]: "ประเภทกระทู้: กระทู้สนทนา"
+                  - paragraph [ref=e373]: "หัวข้อกระทู้: แชร์โปรเจกต์ LINE_NUX: โปรแกรม LINE Desktop แบบ Native สำหรับ Linux เขียนด้วย Rust + egui เบาไว ไม่ใช้ Electron (~11 MB)"
+                  - paragraph [ref=e374]: "เนื้อหากระทู้: สวัสดีครับชาวซิลิคอนวัลเลย์และสาย Linux ทุกท่าน"
+                  - paragraph [ref=e375]: วันนี้ขออนุญาตมาแชร์และขอฟีดแบ็กโปรเจกต์โอเพ่นซอร์สที่พัฒนาขึ้นเองชื่อ LINE_NUX (เวอร์ชันปัจจุบัน v0.1.1) ซึ่งเป็นโปรแกรม LINE Desktop แบบ Native สำหรับ Linux โดยเฉพาะครับ
+                  - paragraph [ref=e376]: เนื่องจากบน Linux ไม่มีแอป LINE Desktop อย่างเป็นทางการ และหลายคนไม่อยากใช้งานผ่าน Wine หรือ Chrome Extension ที่ค่อนข้างกินแรม เลยลองพัฒนาตัวนี้ขึ้นมาด้วย Rust + egui 0.31 เพื่อให้ได้ไบนารีเนทีฟ 100% ที่เปิดไว กินทรัพยากรน้อย ไม่พึ่งพา Electron หรือ WebView ครับ
+                  - paragraph [ref=e377]: จุดเด่นและฟีเจอร์หลัก
+                  - list [ref=e378]:
+                    - listitem [ref=e379]:
+                      - paragraph [ref=e380]:
+                        - text: "เบาและเร็ว: คอมไพล์เป็นไบนารีเนทีฟโดยตรง ขนาดไฟล์แพ็กเกจ"
+                        - code [ref=e381]: .deb
+                        - text: ประมาณ ~11 MB
+                    - listitem [ref=e382]:
+                      - paragraph [ref=e383]:
+                        - text: "จัดการแชทสะดวก: รองรับ Multi-Tab เปิดหลายห้องแชทพร้อมกันและปักหมุดได้ มี Quick Switcher ("
+                        - code [ref=e384]: Ctrl+K
+                        - text: ) สลับห้องไว และกรองแชทตามหมวดหมู่ (ทั้งหมด / ยังไม่อ่าน / กลุ่ม)
+                    - listitem [ref=e385]:
+                      - paragraph [ref=e386]:
+                        - text: "ความปลอดภัย: ล็อกอินผ่าน QR Code + ยืนยันรหัส PIN บนมือถือ รองรับการเข้ารหัส Letter Sealing (E2EE) และจำกัดสิทธิ์ไฟล์เซสชันในเครื่องเป็น"
+                        - code [ref=e387]: "0o600"
+                    - listitem [ref=e388]:
+                      - paragraph [ref=e389]:
+                        - text: "รองรับภาษาไทยและการใช้งานจริง: ค้นหาข้อความภาษาไทยในเครื่องด้วย SQLite FTS5 ("
+                        - code [ref=e390]: Ctrl+F
+                        - text: ), รองรับการพิมพ์ภาษาไทยบน Wayland (
+                        - code [ref=e391]: zwp_text_input_v3
+                        - text: ) + IBus, แสดงอีโมจิสีจริง (
+                        - code [ref=e392]: NotoColorEmoji.ttf
+                        - text: ), สติกเกอร์, ไฟล์, สื่อต่างๆ และ Flex Message
+                    - listitem [ref=e393]:
+                      - paragraph [ref=e394]:
+                        - text: "แคปหน้าจอและคีย์ลัดครบ: กด"
+                        - code [ref=e395]: Ctrl+Shift+S
+                        - text: ครอปแคปหน้าจอผ่าน XDG Desktop Portal หรือวางรูปจาก Clipboard ด้วย
+                        - code [ref=e396]: Ctrl+V
+                        - text: ได้ทันที พร้อมปรับธีมสว่าง/มืด/ตามระบบได้
+                  - paragraph [ref=e397]:
+                    - text: ระบบที่รองรับ ตอนนี้รองรับเฉพาะ Linux ตระกูล Debian/Ubuntu สถาปัตยกรรม
+                    - code [ref=e398]: amd64 (x86_64)
+                    - text: แบบแพ็กเกจ
+                    - code [ref=e399]: .deb
+                    - text: ครับ เช่น Ubuntu 24.04+, Debian 12/13+, Linux Mint 22+, Zorin OS 18+ และ Pop!_OS 24.04+ (ยังไม่รองรับ Windows, macOS, RPM, Snap หรือ Flatpak)
+                  - paragraph [ref=e400]: วิธีติดตั้งและทดลองใช้งาน
+                  - list [ref=e401]:
+                    - listitem [ref=e402]:
+                      - paragraph [ref=e403]:
+                        - text: ดาวน์โหลดไฟล์
+                        - code [ref=e404]: .deb
+                        - text: "ได้ที่:"
+                        - link "https://github.com/pksofttech/LINE_NUX/releases/latest" [ref=e407] [cursor=pointer]:
+                          - /url: https://github.com/pksofttech/LINE_NUX/releases/latest
+                    - listitem [ref=e408]:
+                      - paragraph [ref=e409]:
+                        - text: "ติดตั้งผ่าน Terminal:"
+                        - code [ref=e410]: sudo apt install ./line-nux_0.1.1_amd64.deb
+                    - listitem [ref=e411]:
+                      - paragraph [ref=e412]:
+                        - text: เรียกใช้งานด้วยคำสั่ง
+                        - code [ref=e413]: line-nux
+                        - text: หรือหากอยากลองดูหน้าตาโปรแกรมก่อนโดยยังไม่ล็อกอิน สามารถรันโหมดออฟไลน์ได้ด้วยคำสั่ง
+                        - code [ref=e414]: line-nux --mock
+                        - text: ครับ
+                  - paragraph [ref=e415]:
+                    - text: "หมายเหตุสำคัญ: โปรแกรมนี้เป็น Unofficial Client ที่เชื่อมต่อผ่านไลบรารี"
+                    - code [ref=e416]: line-rs
+                    - text: และไม่ได้เกี่ยวข้องกับ LINE Corporation แนะนำให้ทดลองใช้งานกับบัญชีทดสอบก่อนเพื่อความปลอดภัยของบัญชีหลักนะครับ
+                  - paragraph [ref=e417]: "ดูรายละเอียดเพิ่มเติม คีย์ลัด และวิธี Build จาก Source ได้ที่:"
+                  - list [ref=e418]:
+                    - listitem [ref=e419]:
+                      - paragraph [ref=e420]:
+                        - text: "หน้าเว็บไซต์โปรเจกต์:"
+                        - link "https://pksofttech.github.io/LINE_NUX/" [ref=e423] [cursor=pointer]:
+                          - /url: https://pksofttech.github.io/LINE_NUX/
+                    - listitem [ref=e424]:
+                      - paragraph [ref=e425]:
+                        - text: "GitHub Repository:"
+                        - link "https://github.com/pksofttech/LINE_NUX" [ref=e428] [cursor=pointer]:
+                          - /url: https://github.com/pksofttech/LINE_NUX
+                  - paragraph [ref=e429]: ใครใช้ Linux อยู่ลองเอาไปทดสอบกันได้นะครับ มีบั๊กตรงไหนหรืออยากให้เพิ่มฟีเจอร์อะไร ยินดีรับฟังทุกคำแนะนำครับ
+                  - paragraph [ref=e430]:
+                    - text: "แท็กแนะนำ (เลือกได้สูงสุด 5 แท็ก):"
+                    - code [ref=e431]: Linux
+                    - text: /
+                    - code [ref=e432]: Ubuntu
+                    - text: /
+                    - code [ref=e433]: Open Source
+                    - text: /
+                    - code [ref=e434]: พัฒนาซอฟต์แวร์
+                    - text: /
+                    - code [ref=e435]: LINE
+                  - paragraph [ref=e436]: ต้องการให้ปรับแก้ข้อความ หัวข้อ หรือแท็กตรงไหนก่อนไหมครับ หรือให้ผมเปิดหน้า Pantip เพื่อกรอกข้อมูลโพสต์ตามนี้เลย?
+              - generic [ref=e440]:
+                - button "คำตอบดี" [ref=e443] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e445]: thumb_up
+                - button "คำตอบแย่" [ref=e449] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e451]: thumb_down
+                - button "คัดลอก" [ref=e455] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e457]: copy
+                - button "แสดงตัวเลือกเพิ่มเติม" [ref=e463] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e465]: more_horiz
+          - generic [ref=e467]:
+            - generic [ref=e471]:
+              - generic [ref=e476]:
+                - heading "คุณบอกว่า ok" [level=5]
+                - paragraph [aria-hidden] [ref=e477]: ok
+              - generic [ref=e478]:
+                - button "คัดลอกพรอมต์" [ref=e480] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e482]: copy
+                - button "แก้ไข" [ref=e485] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e487]: edit
+            - generic [ref=e492]:
+              - generic [ref=e495]:
+                - generic [ref=e497]:
+                  - button "แจ้งข้อผิดพลาดการเชื่อมต่อขณะโพสต์กระทู้ใน Pantip" [ref=e498] [cursor=pointer]:
+                    - generic [aria-hidden] [ref=e499]: แจ้งข้อผิดพลาดการเชื่อมต่อขณะโพสต์กระทู้ใน Pantip
+                    - img [aria-hidden] [ref=e501]: chevron_right
+                  - generic [ref=e502]:
+                    - generic [ref=e503]: เปิดเว็บไซต์ Pantip เพื่อโพสต์เนื้อหาตามที่คุณตกลง
+                    - generic [ref=e507]: เปิดหน้า Pantip เพื่อกรอกข้อมูลและโพสต์กระทู้ LINE_NUX
+                    - generic [ref=e512]: กำลังเปิดเว็บไซต์ Pantip
+                    - generic [ref=e516]: เลือกประเภทกระทู้สนทนาบน Pantip
+                    - generic [ref=e520]: ใส่เนื้อหาและเลือกแท็กบน Pantip
+                    - generic [ref=e524]: คลิกปุ่มส่งกระทู้บน Pantip
+                    - generic [ref=e528]: กำลังเปิดหน้าเข้าสู่ระบบของ Pantip
+                    - generic [ref=e532]: กำลังคลิกปุ่มเข้าสู่ระบบด้วย Google บนหน้า Pantip
+                    - generic [ref=e536]: กำลังเข้าสู่หน้าต่างลงชื่อเข้าใช้ด้วย Google ของ Pantip
+                    - generic [ref=e540]: กำลังยืนยันบัญชีเข้าสู่ระบบบนหน้า Pantip
+                    - generic [ref=e544]: กำลังแก้ไขข้อผิดพลาดในการเชื่อมต่อเว็บไซต์เพื่อดำเนินการสั่งซื้อให้คุณ
+                    - generic [ref=e548]:
+                      - img [aria-hidden] [ref=e551]: check_circle
+                      - generic [ref=e552]: เสร็จสมบูรณ์
+                - generic:
+                  - heading "Gemini บอกว่า" [level=6]
+                - generic [ref=e558]:
+                  - paragraph [ref=e559]: ขออภัยครับ เบราว์เซอร์เกิดข้อผิดพลาดในการเชื่อมต่อขณะพยายามเปิดหน้า Pantip ทำให้ยังไม่ได้กรอกข้อมูลหรือโพสต์กระทู้ให้ครับ
+                  - paragraph [ref=e560]:
+                    - text: คุณสามารถบอกให้ผม ลองใหม่อีกครั้ง ได้เลย หรือหากสะดวกคัดลอกข้อความด้านบนไปวางเอง สามารถเปิดหน้า
+                    - link "ตั้งกระทู้ใหม่บน Pantip" [ref=e563] [cursor=pointer]:
+                      - /url: https://pantip.com/forum/new_topic
+                    - text: แล้วโพสต์ได้ทันทีครับ
+              - generic [ref=e567]:
+                - button "คำตอบดี" [ref=e570] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e572]: thumb_up
+                - button "คำตอบแย่" [ref=e576] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e578]: thumb_down
+                - button "คัดลอก" [ref=e582] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e584]: copy
+                - button "แสดงตัวเลือกเพิ่มเติม" [ref=e590] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e592]: more_horiz
+          - generic [ref=e594]:
+            - generic [ref=e598]:
+              - generic [ref=e603]:
+                - heading "คุณบอกว่า คุณสามารถต่อเบราว์เซอร์ในเครื่องฉันเพื่อทำงานแทนได้หรือไม่" [level=5]
+                - paragraph [aria-hidden] [ref=e604]: คุณสามารถต่อเบราว์เซอร์ในเครื่องฉันเพื่อทำงานแทนได้หรือไม่
+              - generic [ref=e605]:
+                - button "คัดลอกพรอมต์" [ref=e607] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e609]: copy
+                - button "แก้ไข" [ref=e612] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e614]: edit
+            - generic [ref=e619]:
+              - generic [ref=e622]:
+                - generic [ref=e624]:
+                  - button "ประเมินความสามารถในการควบคุมเบราว์เซอร์ส่วนบุคคลเรียบร้อยแล้ว" [ref=e625] [cursor=pointer]:
+                    - generic [aria-hidden] [ref=e626]: ประเมินความสามารถในการควบคุมเบราว์เซอร์ส่วนบุคคลเรียบร้อยแล้ว
+                    - img [aria-hidden] [ref=e628]: chevron_right
+                  - generic [ref=e629]:
+                    - generic [ref=e630]: ชี้แจงความสามารถในการเชื่อมต่อเบราว์เซอร์เพื่อทำงานแทนคุณ
+                    - generic [ref=e634]:
+                      - img [aria-hidden] [ref=e637]: check_circle
+                      - generic [ref=e638]: เสร็จสมบูรณ์
+                - generic:
+                  - heading "Gemini บอกว่า" [level=6]
+                - generic [ref=e644]:
+                  - paragraph [ref=e645]: ไม่สามารถเชื่อมต่อหรือควบคุมเบราว์เซอร์ในเครื่องของคุณได้โดยตรงครับ ระบบการทำงานผ่านเว็บของผมจะรันบนเบราว์เซอร์แยกในคลาวด์เท่านั้น เพื่อความปลอดภัยและความเป็นส่วนตัวของเครื่องคุณ
+                  - paragraph [ref=e646]: "หากต้องการโพสต์กระทู้ ตอนนี้ทำได้ 2 วิธีครับ:"
+                  - list [ref=e647]:
+                    - listitem [ref=e648]:
+                      - paragraph [ref=e649]: ให้ผมลองใหม่อีกครั้ง ผ่านเบราว์เซอร์ของระบบ (หากต้องล็อกอิน Pantip ระบบจะเปิดให้คุณกดเข้าสู่ระบบในหน้าจอนั้น)
+                    - listitem [ref=e650]:
+                      - paragraph [ref=e651]: คัดลอกร่างกระทู้ด้านบนไปวางในเบราว์เซอร์ของคุณเอง ซึ่งมักจะสะดวกกว่าหากคุณล็อกอิน Pantip ค้างไว้ในเครื่องอยู่แล้ว
+                  - paragraph [ref=e652]: อยากให้ผมลองเปิดหน้า Pantip ใหม่อีกครั้ง หรืออยากปรับแก้ข้อความตรงไหนก่อนนำไปโพสต์ไหมครับ?
+              - generic [ref=e656]:
+                - button "คำตอบดี" [ref=e659] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e661]: thumb_up
+                - button "คำตอบแย่" [ref=e665] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e667]: thumb_down
+                - button "คัดลอก" [ref=e671] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e673]: copy
+                - button "แสดงตัวเลือกเพิ่มเติม" [ref=e679] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e681]: more_horiz
+          - generic [ref=e683]:
+            - generic [ref=e687]:
+              - generic [ref=e692]:
+                - heading "คุณบอกว่า ok" [level=5]
+                - paragraph [aria-hidden] [ref=e693]: ok
+              - generic [ref=e694]:
+                - button "คัดลอกพรอมต์" [ref=e696] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e698]: copy
+                - button "แก้ไข" [ref=e701] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e703]: edit
+            - generic [ref=e708]:
+              - generic [ref=e711]:
+                - generic [ref=e713]:
+                  - button "แจ้งข้อผิดพลาดการเชื่อมต่อและแนะนำขั้นตอนโพสต์กระทู้ด้วยตนเอง" [ref=e714] [cursor=pointer]:
+                    - generic [aria-hidden] [ref=e715]: แจ้งข้อผิดพลาดการเชื่อมต่อและแนะนำขั้นตอนโพสต์กระทู้ด้วยตนเอง
+                    - img [aria-hidden] [ref=e717]: chevron_right
+                  - generic [ref=e718]:
+                    - generic [ref=e719]: รับทราบความต้องการของคุณเพื่อดำเนินการต่อ
+                    - generic [ref=e723]: ลองเปิดหน้า Pantip เพื่อกรอกข้อมูลและโพสต์กระทู้ LINE_NUX อีกครั้ง
+                    - generic [ref=e728]: ค้นหาข้อมูลทางเลือกบนเว็บไซต์เพื่อเลี่ยงปัญหาการเชื่อมต่อเบราว์เซอร์ของพันทิป
+                    - generic [ref=e732]:
+                      - img [aria-hidden] [ref=e735]: check_circle
+                      - generic [ref=e736]: เสร็จสมบูรณ์
+                - generic:
+                  - heading "Gemini บอกว่า" [level=6]
+                - generic [ref=e742]:
+                  - paragraph [ref=e743]: ยังพบข้อผิดพลาดในการเชื่อมต่อของเบราว์เซอร์เหมือนเดิมครับ ทำให้ระบบยังไม่สามารถเปิดหน้า Pantip เพื่อกรอกข้อมูลและโพสต์ให้ได้ในตอนนี้
+                  - paragraph [ref=e744]:
+                    - text: แนะนำให้เปิดหน้า
+                    - link "ตั้งกระทู้ใหม่บน Pantip" [ref=e747] [cursor=pointer]:
+                      - /url: https://pantip.com/forum/new_topic
+                    - text: ในเบราว์เซอร์ของคุณเอง แล้วคัดลอกหัวข้อ เนื้อหา และแท็กจากร่างด้านบนไปวางโพสต์แทนได้เลยครับ (เลือกประเภทเป็น กระทู้สนทนา)
+                  - paragraph [ref=e748]: หากต้องการปรับความยาว โทนภาษา หรือเพิ่มรูปภาพ/ลิงก์ส่วนไหนในร่างกระทู้ บอกได้เลยนะครับ
+              - generic [ref=e752]:
+                - button "คำตอบดี" [ref=e755] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e757]: thumb_up
+                - button "คำตอบแย่" [ref=e761] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e763]: thumb_down
+                - button "คัดลอก" [ref=e767] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e769]: copy
+                - button "แสดงตัวเลือกเพิ่มเติม" [ref=e775] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e777]: more_horiz
+          - generic [ref=e779]:
+            - generic [ref=e783]:
+              - generic [ref=e788]:
+                - heading "คุณบอกว่า สร้างเป็นพร้อม AI รัน CLI บนเครื่องเพื่อดำเนินการต่อ" [level=5]
+                - paragraph [aria-hidden] [ref=e789]: สร้างเป็นพร้อม AI รัน CLI บนเครื่องเพื่อดำเนินการต่อ
+              - generic [ref=e790]:
+                - button "คัดลอกพรอมต์" [ref=e792] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e794]: copy
+                - button "แก้ไข" [ref=e797] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e799]: edit
+            - generic [ref=e804]:
+              - generic [ref=e807]:
+                - generic [ref=e809]:
+                  - button "สร้างชุดคำสั่งพร้อมท์สำหรับสั่งงาน CLI บนเครื่องสำเร็จ" [ref=e810] [cursor=pointer]:
+                    - generic [aria-hidden] [ref=e811]: สร้างชุดคำสั่งพร้อมท์สำหรับสั่งงาน CLI บนเครื่องสำเร็จ
+                    - img [aria-hidden] [ref=e813]: chevron_right
+                  - generic [ref=e814]:
+                    - generic [ref=e815]: จัดทำพร้อมท์สำหรับสั่งงานเอไอทาซีแอลไอ
+                    - generic [ref=e819]:
+                      - img [aria-hidden] [ref=e822]: check_circle
+                      - generic [ref=e823]: เสร็จสมบูรณ์
+                - generic:
+                  - heading "Gemini บอกว่า" [level=6]
+                - generic [ref=e829]:
+                  - paragraph [ref=e830]: "คัดลอกพรอมต์ด้านล่างไปวางใน AI CLI บนเครื่องของคุณเพื่อสั่งงานต่อได้เลยครับ:"
+                  - generic [ref=e835]:
+                    - generic [ref=e836]:
+                      - generic [ref=e837]: Plaintext
+                      - generic [ref=e838]:
+                        - button "ดาวน์โหลดโค้ด" [ref=e840] [cursor=pointer]:
+                          - img [aria-hidden] [ref=e842]: arrow_circle_down
+                        - button "คัดลอกโค้ด" [ref=e845] [cursor=pointer]:
+                          - img [aria-hidden] [ref=e847]: copy
+                    - group "ข้อมูลโค้ด" [ref=e850]: "ช่วยใช้เบราว์เซอร์หรือเครื่องมือ browser automation บนเครื่องนี้ เปิดหน้า https://pantip.com/forum/new_topic เพื่อสร้างกระทู้ใหม่บน Pantip ตามรายละเอียดด้านล่าง ขั้นตอนการทำงาน: 1. เปิด URL: https://pantip.com/forum/new_topic 2. ตรวจสอบสถานะการเข้าสู่ระบบ หากยังไม่ได้ล็อกอิน Pantip ให้หยุดรอและแจ้งให้ฉันล็อกอินในเบราว์เซอร์ให้เรียบร้อยก่อน แล้วค่อยดำเนินการต่อ 3. เลือกประเภทกระทู้: \"กระทู้สนทนา\" 4. กรอกหัวข้อกระทู้: แชร์โปรเจกต์ LINE_NUX: โปรแกรม LINE Desktop แบบ Native สำหรับ Linux เขียนด้วย Rust + egui เบาไว ไม่ใช้ Electron (~11 MB) 5. กรอกเนื้อหากระทู้: สวัสดีครับชาวซิลิคอนวัลเลย์และสาย Linux ทุกท่าน วันนี้ขออนุญาตมาแชร์และขอฟีดแบ็กโปรเจกต์โอเพ่นซอร์สที่พัฒนาขึ้นเองชื่อ LINE_NUX (เวอร์ชันปัจจุบัน v0.1.1) ซึ่งเป็นโปรแกรม LINE Desktop แบบ Native สำหรับ Linux โดยเฉพาะครับ เนื่องจากบน Linux ไม่มีแอป LINE Desktop อย่างเป็นทางการ และหลายคนไม่อยากใช้งานผ่าน Wine หรือ Chrome Extension ที่ค่อนข้างกินแรม เลยลองพัฒนาตัวนี้ขึ้นมาด้วย Rust + egui 0.31 เพื่อให้ได้ไบนารีเนทีฟ 100% ที่เปิดไว กินทรัพยากรน้อย ไม่พึ่งพา Electron หรือ WebView ครับ จุดเด่นและฟีเจอร์หลัก - เบาและเร็ว: คอมไพล์เป็นไบนารีเนทีฟโดยตรง ขนาดไฟล์แพ็กเกจ .deb ประมาณ ~11 MB - จัดการแชทสะดวก: รองรับ Multi-Tab เปิดหลายห้องแชทพร้อมกันและปักหมุดได้ มี Quick Switcher (Ctrl+K) สลับห้องไว และกรองแชทตามหมวดหมู่ (ทั้งหมด / ยังไม่อ่าน / กลุ่ม) - ความปลอดภัย: ล็อกอินผ่าน QR Code + ยืนยันรหัส PIN บนมือถือ รองรับการเข้ารหัส Letter Sealing (E2EE) และจำกัดสิทธิ์ไฟล์เซสชันในเครื่องเป็น 0o600 - รองรับภาษาไทยและการใช้งานจริง: ค้นหาข้อความภาษาไทยในเครื่องด้วย SQLite FTS5 (Ctrl+F), รองรับการพิมพ์ภาษาไทยบน Wayland (zwp_text_input_v3) + IBus, แสดงอีโมจิสีจริง (NotoColorEmoji.ttf), สติกเกอร์, ไฟล์, สื่อต่างๆ และ Flex Message - แคปหน้าจอและคีย์ลัดครบ: กด Ctrl+Shift+S ครอปแคปหน้าจอผ่าน XDG Desktop Portal หรือวางรูปจาก Clipboard ด้วย Ctrl+V ได้ทันที พร้อมปรับธีมสว่าง/มืด/ตามระบบได้ ระบบที่รองรับ ตอนนี้รองรับเฉพาะ Linux ตระกูล Debian/Ubuntu สถาปัตยกรรม amd64 (x86_64) แบบแพ็กเกจ .deb ครับ เช่น Ubuntu 24.04+, Debian 12/13+, Linux Mint 22+, Zorin OS 18+ และ Pop!_OS 24.04+ (ยังไม่รองรับ Windows, macOS, RPM, Snap หรือ Flatpak) วิธีติดตั้งและทดลองใช้งาน 1. ดาวน์โหลดไฟล์ .deb ได้ที่: https://github.com/pksofttech/LINE_NUX/releases/latest 2. ติดตั้งผ่าน Terminal: sudo apt install ./line-nux_0.1.1_amd64.deb 3. เรียกใช้งานด้วยคำสั่ง line-nux หรือหากอยากลองดูหน้าตาโปรแกรมก่อนโดยยังไม่ล็อกอิน สามารถรันโหมดออฟไลน์ได้ด้วยคำสั่ง line-nux --mock ครับ หมายเหตุสำคัญ: โปรแกรมนี้เป็น Unofficial Client ที่เชื่อมต่อผ่านไลบรารี line-rs และไม่ได้เกี่ยวข้องกับ LINE Corporation แนะนำให้ทดลองใช้งานกับบัญชีทดสอบก่อนเพื่อความปลอดภัยของบัญชีหลักนะครับ ดูรายละเอียดเพิ่มเติม คีย์ลัด และวิธี Build จาก Source ได้ที่: - หน้าเว็บไซต์โปรเจกต์: https://pksofttech.github.io/LINE_NUX/ - GitHub Repository: https://github.com/pksofttech/LINE_NUX ใครใช้ Linux อยู่ลองเอาไปทดสอบกันได้นะครับ มีบั๊กตรงไหนหรืออยากให้เพิ่มฟีเจอร์อะไร ยินดีรับฟังทุกคำแนะนำครับ 6. เลือกแท็กที่เกี่ยวข้อง (สูงสุด 5 แท็ก): - Linux - Ubuntu - Open Source - พัฒนาซอฟต์แวร์ - LINE (หากชื่อแท็กใดไม่ตรงกับระบบแนะนำของ Pantip ให้เลือกแท็กที่มีอยู่จริงและใกล้เคียงที่สุดแทน เช่น โปรแกรมคอมพิวเตอร์ หรือ ซอฟต์แวร์) 7. เมื่อกรอกข้อมูลครบถ้วนแล้ว ให้หยุดแจ้งฉันเพื่อตรวจสอบความเรียบร้อยก่อนกดปุ่ม \"ส่งกระทู้\" (หรือหากฉันยืนยันแล้วให้กดส่งและแจ้งลิงก์กระทู้ที่โพสต์สำเร็จกลับมา)"
+              - generic [ref=e854]:
+                - button "คำตอบดี" [ref=e857] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e859]: thumb_up
+                - button "คำตอบแย่" [ref=e863] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e865]: thumb_down
+                - button "คัดลอก" [ref=e869] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e871]: copy
+                - button "แสดงตัวเลือกเพิ่มเติม" [ref=e877] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e879]: more_horiz
+          - generic [ref=e881]:
+            - generic [ref=e885]:
+              - generic [ref=e890]:
+                - heading "คุณบอกว่า เปลี่ยนเป็นพร้อมสำหรับโพสต์ Facebook" [level=5]
+                - paragraph [aria-hidden] [ref=e891]: เปลี่ยนเป็นพร้อมสำหรับโพสต์ Facebook
+              - generic [ref=e892]:
+                - button "คัดลอกพรอมต์" [ref=e894] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e896]: copy
+                - button "แก้ไข" [ref=e899] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e901]: edit
+            - generic [ref=e906]:
+              - generic [ref=e909]:
+                - generic [ref=e911]:
+                  - button "เตรียมเนื้อหาแนะนำโปรแกรม LINE_NUX สำหรับโพสต์ Facebook เรียบร้อยแล้ว" [ref=e912] [cursor=pointer]:
+                    - generic [aria-hidden] [ref=e913]: เตรียมเนื้อหาแนะนำโปรแกรม LINE_NUX สำหรับโพสต์ Facebook เรียบร้อยแล้ว
+                    - img [aria-hidden] [ref=e915]: chevron_right
+                  - generic [ref=e916]:
+                    - generic [ref=e917]: ปรับแต่งข้อความของคุณให้พร้อมสำหรับโพสต์บนเฟซบุ๊ก
+                    - generic [ref=e921]:
+                      - img [aria-hidden] [ref=e924]: check_circle
+                      - generic [ref=e925]: เสร็จสมบูรณ์
+                - generic:
+                  - heading "Gemini บอกว่า" [level=6]
+                - generic [ref=e931]:
+                  - paragraph [ref=e932]: "คัดลอกพรอมต์ด้านล่างไปวางใน AI CLI บนเครื่องของคุณเพื่อดำเนินการโพสต์บน Facebook ได้เลยครับ:"
+                  - generic [ref=e937]:
+                    - generic [ref=e938]:
+                      - generic [ref=e939]: Plaintext
+                      - generic [ref=e940]:
+                        - button "ดาวน์โหลดโค้ด" [ref=e942] [cursor=pointer]:
+                          - img [aria-hidden] [ref=e944]: arrow_circle_down
+                        - button "คัดลอกโค้ด" [ref=e947] [cursor=pointer]:
+                          - img [aria-hidden] [ref=e949]: copy
+                    - group "ข้อมูลโค้ด" [ref=e952]: "ช่วยใช้เบราว์เซอร์หรือเครื่องมือ browser automation บนเครื่องนี้ เปิด Facebook เพื่อสร้างโพสต์แนะนำโปรแกรม LINE_NUX ตามรายละเอียดด้านล่าง ขั้นตอนการทำงาน: 1. เปิด URL: https://www.facebook.com/ 2. ตรวจสอบสถานะการเข้าสู่ระบบ หากยังไม่ได้ล็อกอินให้หยุดรอและแจ้งให้ฉันล็อกอินในเบราว์เซอร์ก่อน แล้วค่อยดำเนินการต่อ 3. หากต้องการโพสต์ลงเพจหรือกลุ่มเฉพาะ ให้ถามฉันก่อนว่าจะโพสต์ที่หน้าโปรไฟล์ส่วนตัว เพจ หรือกลุ่มไหน (ค่าเริ่มต้นคือหน้าฟีดหลักของบัญชีที่ล็อกอินอยู่) 4. เปิดกล่องสร้างโพสต์ (\"คุณกำลังคิดอะไรอยู่\" / Create Post) และกรอกข้อความด้านล่างทั้งหมดลงไป: แชร์โปรเจกต์โอเพ่นซอร์สใหม่ครับ! 🚀 LINE_NUX (v0.1.1) — โปรแกรม LINE Desktop แบบ Native สำหรับ Linux โดยเฉพาะ เขียนด้วย Rust + egui 0.31 ไบนารีเนทีฟ 100% ไม่ใช้ Electron / WebView ทำให้เปิดไว เบาเครื่อง กิน RAM น้อยมาก ขนาดไฟล์แพ็กเกจ .deb แค่ ~11 MB เท่านั้น จุดเด่นที่ใส่มาให้ใช้งานจริง: • Multi-Tab Chat & Quick Switcher (Ctrl+K): เปิดหลายห้องแชทพร้อมกัน ปักหมุดได้ สลับห้องทันใจ กรองแชทตามหมวดหมู่ได้ • ความปลอดภัย: ล็อกอินผ่าน QR Code + PIN บนมือถือ รองรับ Letter Sealing (E2EE) และจำกัดสิทธิ์ไฟล์เซสชันเป็น 0o600 • รองรับภาษาไทยเต็มรูปแบบ: ค้นหาข้อความภาษาไทยในเครื่องด้วย SQLite FTS5 (Ctrl+F) และพิมพ์ภาษาไทยบน Wayland (zwp_text_input_v3) + IBus ได้ลื่นไหล • สื่อและอีโมจิครบ: อีโมจิสีจริง (NotoColorEmoji), สติกเกอร์, ไฟล์, วิดีโอ, เสียง, พิกัด และ Flex Message • คีย์ลัดครบมือ: กด Ctrl+Shift+S ครอปแคปหน้าจอส่งได้ทันที หรือกด Ctrl+V วางรูปจาก Clipboard พร้อมธีมสว่าง/มืด/ตามระบบ 💻 ระบบที่รองรับ: Linux ตระกูล Debian/Ubuntu (amd64 / x86_64) แบบแพ็กเกจ .deb เช่น Ubuntu 24.04+, Debian 12/13+, Linux Mint 22+, Zorin OS 18+ และ Pop!_OS 24.04+ ⚡ ติดตั้งง่ายๆ ผ่าน Terminal: sudo apt install ./line-nux_0.1.1_amd64.deb (อยากลองดูหน้าตาก่อนโดยยังไม่ล็อกอิน รันโหมดออฟไลน์ได้ด้วยคำสั่ง line-nux --mock) ⚠️ หมายเหตุ: โปรแกรมนี้เป็น Unofficial Client ที่เชื่อมต่อผ่านไลบรารี line-rs ไม่ได้เกี่ยวข้องกับ LINE Corporation แนะนำให้ทดลองใช้งานกับบัญชีทดสอบก่อนเพื่อความปลอดภัยของบัญชีหลักครับ 🔗 รายละเอียดและดาวน์โหลด: • หน้าเว็บโปรเจกต์: https://pksofttech.github.io/LINE_NUX/ • ดาวน์โหลดไฟล์ .deb: https://github.com/pksofttech/LINE_NUX/releases/latest • GitHub Source Code: https://github.com/pksofttech/LINE_NUX ใครใช้ Linux อยู่ลองโหลดไปเทสต์กันได้นะครับ มีบั๊กหรืออยากให้เพิ่มฟีเจอร์ไหนคอมเมนต์แนะนำได้เลย! #LINENUX #Linux #Ubuntu #Rust #OpenSource #LINEDesktop 5. เมื่อวางข้อความครบแล้ว ให้หยุดแจ้งฉันเพื่อตรวจสอบความเรียบร้อย ระดับความเป็นส่วนตัว (เช่น สาธารณะ/เพื่อน) หรือแนบรูปภาพเพิ่มเติมก่อนกดปุ่ม \"โพสต์\" (Post) และเมื่อฉันยืนยันแล้วให้กดโพสต์พร้อมแจ้งลิงก์โพสต์ที่สำเร็จกลับมา"
+              - generic [ref=e956]:
+                - button "คำตอบดี" [ref=e959] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e961]: thumb_up
+                - button "คำตอบแย่" [ref=e965] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e967]: thumb_down
+                - button "คัดลอก" [ref=e971] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e973]: copy
+                - button "แสดงตัวเลือกเพิ่มเติม" [ref=e979] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e981]: more_horiz
+          - generic [ref=e983]:
+            - generic [ref=e987]:
+              - generic [ref=e992]:
+                - heading "คุณบอกว่า เพิ่มให้แคปรูปมาใส่ประกอบด้วย 2-3 รูป" [level=5]
+                - paragraph [aria-hidden] [ref=e993]: เพิ่มให้แคปรูปมาใส่ประกอบด้วย 2-3 รูป
+              - generic [ref=e994]:
+                - button "คัดลอกพรอมต์" [ref=e996] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e998]: copy
+                - button "แก้ไข" [ref=e1001] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e1003]: edit
+            - generic [ref=e1008]:
+              - generic [ref=e1010]:
+                - generic [ref=e1011]:
+                  - generic [ref=e1013]:
+                    - button "อัปเดตพรอมต์เพิ่มขั้นตอนแคปหน้าจอประกอบการโพสต์เรียบร้อยแล้ว" [ref=e1014] [cursor=pointer]:
+                      - generic [aria-hidden] [ref=e1015]: อัปเดตพรอมต์เพิ่มขั้นตอนแคปหน้าจอประกอบการโพสต์เรียบร้อยแล้ว
+                      - img [aria-hidden] [ref=e1017]: chevron_right
+                    - generic [ref=e1018]:
+                      - generic [ref=e1019]: ปรับปรุงคำสั่งให้แคปรูปใส่ประกอบโพสต์ตามที่คุณต้องการ
+                      - generic [ref=e1023]:
+                        - img [aria-hidden] [ref=e1026]: check_circle
+                        - generic [ref=e1027]: เสร็จสมบูรณ์
+                  - generic:
+                    - heading "Gemini บอกว่า" [level=6]
+                  - generic [ref=e1033]:
+                    - paragraph [ref=e1034]: "อัปเดตพรอมต์ให้เพิ่มขั้นตอนแคปภาพหน้าจอจากหน้าเว็บ LINE_NUX จำนวน 3 รูป และแนบลงในโพสต์ Facebook ให้แล้วครับ:"
+                    - generic [ref=e1039]:
+                      - generic [ref=e1040]:
+                        - generic [ref=e1041]: Plaintext
+                        - generic [ref=e1042]:
+                          - button "ดาวน์โหลดโค้ด" [ref=e1044] [cursor=pointer]:
+                            - img [aria-hidden] [ref=e1046]: arrow_circle_down
+                          - button "คัดลอกโค้ด" [ref=e1049] [cursor=pointer]:
+                            - img [aria-hidden] [ref=e1051]: copy
+                      - group "ข้อมูลโค้ด" [ref=e1054]: "ช่วยใช้เบราว์เซอร์หรือเครื่องมือ browser automation บนเครื่องนี้ แคปภาพหน้าจอประกอบจากหน้าเว็บโปรเจกต์ LINE_NUX จำนวน 2-3 รูป แล้วเปิด Facebook เพื่อสร้างโพสต์พร้อมแนบรูปเหล่านั้นตามขั้นตอนด้านล่าง ขั้นตอนที่ 1: เตรียมรูปภาพประกอบ (แคปหน้าจอ 2-3 รูป) 1. เปิด URL: https://pksofttech.github.io/LINE_NUX/ ด้วยขนาดหน้าจอ Desktop ที่อ่านชัด (เช่น 1280x800 หรือ 1440x900) 2. แคปภาพหน้าจอจำนวน 3 รูป บันทึกไว้ในโฟลเดอร์ชั่วคราว (เช่น /tmp/line_nux_1.png ถึง /tmp/line_nux_3.png) โดยเลือกส่วนที่สื่อถึงโปรแกรมได้ชัดเจน: - รูปที่ 1: ส่วนบนสุดของหน้าเว็บ (Hero / ภาพรวมและตัวอย่างหน้าตาโปรแกรม) - รูปที่ 2: ส่วนฟีเจอร์สำคัญ (https://pksofttech.github.io/LINE_NUX/#features) - รูปที่ 3: ส่วนวิธีติดตั้งหรือคีย์ลัด (https://pksofttech.github.io/LINE_NUX/#install หรือ #shortcuts) (หากหน้าเว็บจัดวางกระชับและ 2 รูปครอบคลุมสวยกว่า ให้ใช้ 2 รูปได้ โดยให้ภาพคมชัด ไม่ตัดข้อความขาดครึ่ง) ขั้นตอนที่ 2: เปิด Facebook และสร้างโพสต์ 1. เปิด URL: https://www.facebook.com/ 2. ตรวจสอบสถานะการเข้าสู่ระบบ หากยังไม่ได้ล็อกอินให้หยุดรอและแจ้งให้ฉันล็อกอินในเบราว์เซอร์ก่อน แล้วค่อยดำเนินการต่อ 3. หากต้องการโพสต์ลงเพจหรือกลุ่มเฉพาะ ให้ถามฉันก่อนว่าจะโพสต์ที่หน้าโปรไฟล์ส่วนตัว เพจ หรือกลุ่มไหน (ค่าเริ่มต้นคือหน้าฟีดหลักของบัญชีที่ล็อกอินอยู่) 4. เปิดกล่องสร้างโพสต์ (\"คุณกำลังคิดอะไรอยู่\" / Create Post) 5. กดปุ่มแนบรูปภาพ/วิดีโอ (Photo/Video) และอัปโหลดรูปที่แคปไว้จากขั้นตอนที่ 1 ทั้งหมด 2-3 รูปเข้าไปในโพสต์ 6. กรอกข้อความด้านล่างทั้งหมดลงในช่องข้อความของโพสต์: แชร์โปรเจกต์โอเพ่นซอร์สใหม่ครับ! 🚀 LINE_NUX (v0.1.1) — โปรแกรม LINE Desktop แบบ Native สำหรับ Linux โดยเฉพาะ เขียนด้วย Rust + egui 0.31 ไบนารีเนทีฟ 100% ไม่ใช้ Electron / WebView ทำให้เปิดไว เบาเครื่อง กิน RAM น้อยมาก ขนาดไฟล์แพ็กเกจ .deb แค่ ~11 MB เท่านั้น จุดเด่นที่ใส่มาให้ใช้งานจริง: • Multi-Tab Chat & Quick Switcher (Ctrl+K): เปิดหลายห้องแชทพร้อมกัน ปักหมุดได้ สลับห้องทันใจ กรองแชทตามหมวดหมู่ได้ • ความปลอดภัย: ล็อกอินผ่าน QR Code + PIN บนมือถือ รองรับ Letter Sealing (E2EE) และจำกัดสิทธิ์ไฟล์เซสชันเป็น 0o600 • รองรับภาษาไทยเต็มรูปแบบ: ค้นหาข้อความภาษาไทยในเครื่องด้วย SQLite FTS5 (Ctrl+F) และพิมพ์ภาษาไทยบน Wayland (zwp_text_input_v3) + IBus ได้ลื่นไหล • สื่อและอีโมจิครบ: อีโมจิสีจริง (NotoColorEmoji), สติกเกอร์, ไฟล์, วิดีโอ, เสียง, พิกัด และ Flex Message • คีย์ลัดครบมือ: กด Ctrl+Shift+S ครอปแคปหน้าจอส่งได้ทันที หรือกด Ctrl+V วางรูปจาก Clipboard พร้อมธีมสว่าง/มืด/ตามระบบ 💻 ระบบที่รองรับ: Linux ตระกูล Debian/Ubuntu (amd64 / x86_64) แบบแพ็กเกจ .deb เช่น Ubuntu 24.04+, Debian 12/13+, Linux Mint 22+, Zorin OS 18+ และ Pop!_OS 24.04+ ⚡ ติดตั้งง่ายๆ ผ่าน Terminal: sudo apt install ./line-nux_0.1.1_amd64.deb (อยากลองดูหน้าตาก่อนโดยยังไม่ล็อกอิน รันโหมดออฟไลน์ได้ด้วยคำสั่ง line-nux --mock) ⚠️ หมายเหตุ: โปรแกรมนี้เป็น Unofficial Client ที่เชื่อมต่อผ่านไลบรารี line-rs ไม่ได้เกี่ยวข้องกับ LINE Corporation แนะนำให้ทดลองใช้งานกับบัญชีทดสอบก่อนเพื่อความปลอดภัยของบัญชีหลักครับ 🔗 รายละเอียดและดาวน์โหลด: • หน้าเว็บโปรเจกต์: https://pksofttech.github.io/LINE_NUX/ • ดาวน์โหลดไฟล์ .deb: https://github.com/pksofttech/LINE_NUX/releases/latest • GitHub Source Code: https://github.com/pksofttech/LINE_NUX ใครใช้ Linux อยู่ลองโหลดไปเทสต์กันได้นะครับ มีบั๊กหรืออยากให้เพิ่มฟีเจอร์ไหนคอมเมนต์แนะนำได้เลย! #LINENUX #Linux #Ubuntu #Rust #OpenSource #LINEDesktop ขั้นตอนที่ 3: ตรวจสอบก่อนโพสต์ เมื่อวางข้อความและอัปโหลดรูปครบทุกไฟล์แล้ว ให้หยุดแจ้งฉันเพื่อตรวจสอบพรีวิวรูปภาพ ข้อความ และระดับความเป็นส่วนตัว (เช่น สาธารณะ/เพื่อน) ก่อนกดปุ่ม \"โพสต์\" (Post) และเมื่อฉันยืนยันแล้วให้กดโพสต์พร้อมแจ้งลิงก์โพสต์ที่สำเร็จกลับมา"
+                - status "เสร็จสมบูรณ์" [ref=e1057]:
+                  - img [aria-hidden] [ref=e1059]: check_circle
+              - generic [ref=e1064]:
+                - button "คำตอบดี" [ref=e1067] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e1069]: thumb_up
+                - button "คำตอบแย่" [ref=e1073] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e1075]: thumb_down
+                - button "คัดลอก" [ref=e1079] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e1081]: copy
+                - button "แสดงตัวเลือกเพิ่มเติม" [ref=e1087] [cursor=pointer]:
+                  - img [aria-hidden] [ref=e1089]: more_horiz
+      - generic:
+        - status [ref=e1091]
+        - generic:
+          - button [aria-hidden]:
+            - generic:
+              - img [aria-hidden]: arrow_downward
+        - generic [ref=e1095]:
+          - button "อัปโหลดและเครื่องมือ" [ref=e1101] [cursor=pointer]:
+            - img [aria-hidden] [ref=e1103]: plus
+          - textbox "ป้อนพรอมต์สำหรับ Gemini" [ref=e1110]:
+            - text: สอบถามการติดตามผล
+            - paragraph [ref=e1111]
+          - generic [ref=e1112]:
+            - group [ref=e1115]:
+              - button "เปิดตัวเลือกโหมด ขณะนี้อยู่ในโหมดNeon" [ref=e1116]:
+                - generic [ref=e1118]:
+                  - generic [ref=e1119]: Neon
+                  - img [aria-hidden] [ref=e1121]: keyboard_arrow_down
+            - button "พิมพ์ตามคำบอก (^⇧D)" [ref=e1129] [cursor=pointer]:
+              - img [aria-hidden] [ref=e1131]: mic
+        - paragraph [ref=e1135]: Gemini เป็น AI และอาจทำผิดพลาดได้
+  - generic [ref=e1139]:
+    - generic: play_arrow
+    - button "เปิดเมนูเบราว์เซอร์ระยะไกลและคอมพิวเตอร์ระยะไกล" [ref=e1142] [cursor=pointer]:
+      - img [aria-hidden] [ref=e1144]: monitor
+      - generic [ref=e1145]: คอมพิวเตอร์
+    - button "เสร็จสมบูรณ์" [ref=e1148] [cursor=pointer]
+    - button "เปิดเมนูสําหรับการดําเนินการที่เกี่ยวกับการสนทนา" [ref=e1152] [cursor=pointer]:
+      - img [aria-hidden] [ref=e1154]: more_vert

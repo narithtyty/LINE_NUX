@@ -655,7 +655,7 @@ pub fn render_avatar(ui: &mut Ui, path: Option<&Path>, mid: &str, name: &str, si
     if !crate::ui::is_rect_near_viewport(rect, ui.clip_rect(), 160.0) {
         return;
     }
-    if let Some(p) = path.filter(|p| p.exists()) {
+    if let Some(p) = path.filter(|p| crate::media::is_non_empty_file(p)) {
         let radius = (size * 0.5).round().clamp(1.0, 255.0) as u8;
         Image::new(file_uri(p))
             .fit_to_exact_size(vec2(size, size))

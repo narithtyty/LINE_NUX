@@ -1,22 +1,39 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
-
-use anyhow::{Context, Result};
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
+
 #[cfg(target_os = "linux")]
 use anyhow::bail;
+use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
 use ashpd::desktop::notification::{Category, Notification, NotificationProxy, Priority};
 #[cfg(target_os = "linux")]
 use ashpd::desktop::Icon;
+#[cfg(target_os = "linux")]
+use futures_util::StreamExt;
+#[cfg(target_os = "linux")]
+use tokio::sync::Semaphore;
 use tracing::debug;
+#[cfg(target_os = "linux")]
+use tracing::warn;
 
 use crate::domain::{ChatMessage, DesktopNotificationConfig};
 
 const MAX_NOTIFICATION_BODY_CHARS: usize = 140;
 #[cfg(target_os = "linux")]
+const NOTIFY_SEND_MAX_CONCURRENT: usize = 2;
+#[cfg(target_os = "linux")]
+const NOTIFY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const PORTAL_RETRY_INITIAL: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const PORTAL_RETRY_MAX: Duration = Duration::from_secs(30);
 static NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 static CLICKED_NOTIFICATION_CHATS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -76,9 +93,7 @@ pub fn init_desktop_notification_listener(rt: &tokio::runtime::Handle) {
         let _ = rt;
         macos_notify::init();
     }
-    #[cfg(target_os = "linux")]
-    linux_portal::init(rt);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     let _ = rt;
 }
 
@@ -237,62 +252,41 @@ mod macos_notify {
 }
 
 #[cfg(target_os = "linux")]
-mod linux_portal {
-    use super::push_clicked_chat;
-    use ashpd::desktop::notification::NotificationProxy;
-    use futures_util::StreamExt;
-    use tracing::debug;
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Duration;
+fn notify_send_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(NOTIFY_SEND_MAX_CONCURRENT))
+}
 
-    static PENDING: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-    fn pending() -> &'static Mutex<HashMap<String, String>> {
-        PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+/// Escape Pango/libnotify markup characters in a notification body passed to `notify-send`.
+pub fn escape_notification_markup(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
     }
+    out
+}
 
-    pub(super) fn register(id: &str, chat_mid: &str) {
-        let mut map = match pending().lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        map.insert(id.to_string(), chat_mid.to_string());
-    }
-
-    fn take(id: &str) -> Option<String> {
-        let mut map = match pending().lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        map.remove(id)
-    }
-
-    pub(super) fn init(rt: &tokio::runtime::Handle) {
-        rt.spawn(async {
-            loop {
-                match NotificationProxy::new().await {
-                    Ok(proxy) => match proxy.receive_action_invoked().await {
-                        Ok(mut stream) => {
-                            while let Some(action) = stream.next().await {
-                                if action.name() == "default" {
-                                    if let Some(chat_mid) = take(action.id()) {
-                                        push_clicked_chat(&chat_mid);
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            debug!("Notification portal action stream failed: {err}");
-                        }
-                    },
-                    Err(err) => {
-                        debug!("Notification portal listener unavailable: {err}");
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        });
+#[cfg(target_os = "linux")]
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().context("failed to poll notify-send")? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("notify-send timed out after {}s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -360,7 +354,10 @@ pub fn format_notification_payload(
         _ => preview,
     };
 
-    (title, truncate_chars(&combined, MAX_NOTIFICATION_BODY_CHARS))
+    (
+        title,
+        truncate_chars(&combined, MAX_NOTIFICATION_BODY_CHARS),
+    )
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -372,19 +369,32 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-/// Send an OS desktop notification.
-///
-/// Linux uses the XDG Desktop Portal (`ashpd`), falling back to `notify-send`.
-/// macOS uses `osascript` / Notification Center.
+fn notification_id() -> String {
+    let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("line-nux-{}-{seq}", std::process::id())
+}
+
+/// Send an OS desktop notification (used by the test-notification button).
 pub async fn send_desktop_notification(
     title: &str,
     body: &str,
     icon_path: Option<&Path>,
     chat_mid: Option<&str>,
 ) -> Result<()> {
+    deliver(title, body, icon_path, None, chat_mid).await
+}
+
+#[allow(unused_variables)]
+async fn deliver(
+    title: &str,
+    body: &str,
+    icon_path: Option<&Path>,
+    target: Option<&str>,
+    chat_mid: Option<&str>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let portal_res = send_via_portal(title, body, icon_path, chat_mid).await;
+        let portal_res = send_via_portal(title, body, icon_path, target).await;
         if portal_res.is_ok() {
             return Ok(());
         }
@@ -392,19 +402,22 @@ pub async fn send_desktop_notification(
             debug!("XDG Notification portal failed, falling back to notify-send: {portal_err}");
         }
 
+        let _permit = notify_send_semaphore()
+            .try_acquire()
+            .context("notify-send concurrency limit reached")?;
+
         let title_owned = title.to_string();
-        let body_owned = body.to_string();
+        let body_owned = escape_notification_markup(body);
         let icon_owned = icon_path.map(Path::to_path_buf);
-        let _ = chat_mid;
 
         tokio::task::spawn_blocking(move || {
             let icon_arg = icon_owned
                 .as_deref()
-                .filter(|p| p.exists())
+                .filter(|p| crate::media::is_non_empty_file(p))
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "line-nux".to_string());
 
-            let status = Command::new("notify-send")
+            let mut child = Command::new("notify-send")
                 .args([
                     "--app-name=LINE_NUX",
                     "--category=im.received",
@@ -413,9 +426,13 @@ pub async fn send_desktop_notification(
                     &title_owned,
                     &body_owned,
                 ])
-                .status()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
                 .context("failed to execute notify-send")?;
 
+            let status = wait_child_with_timeout(&mut child, NOTIFY_SEND_TIMEOUT)?;
             if !status.success() {
                 bail!("notify-send exited with status {status}");
             }
@@ -427,13 +444,10 @@ pub async fn send_desktop_notification(
 
     #[cfg(target_os = "macos")]
     {
-        let _ = icon_path;
-        // Prefer the bundled UserNotifications bridge so clicking the banner activates
-        // LINE_NUX and reports the chat back to the app.
+        let _ = (icon_path, target);
         if macos_notify::post(title, body, chat_mid) {
             return Ok(());
         }
-
         let title_owned = title.to_string();
         let body_owned = body.to_string();
         tokio::task::spawn_blocking(move || {
@@ -456,7 +470,6 @@ pub async fn send_desktop_notification(
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (title, body, icon_path, chat_mid);
         anyhow::bail!("desktop notifications are not supported on this platform")
     }
 }
@@ -466,24 +479,21 @@ async fn send_via_portal(
     title: &str,
     body: &str,
     icon_path: Option<&Path>,
-    chat_mid: Option<&str>,
+    target: Option<&str>,
 ) -> Result<()> {
     let proxy = NotificationProxy::new()
         .await
         .context("failed to connect to XDG Notification portal")?;
-    let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
-    let id = format!("line-nux-{seq}");
+    let id = target.map(str::to_owned).unwrap_or_else(notification_id);
 
     let mut notification = Notification::new(title)
         .body(body)
         .category(Category::ImMessage)
         .priority(Priority::Normal);
 
-    if let Some(chat_mid) = chat_mid.filter(|s| !s.trim().is_empty()) {
-        linux_portal::register(&id, chat_mid);
-        notification = notification.default_action("default");
+    if target.is_some() {
+        notification = notification.default_action("open-chat");
     }
-
     let icon = icon_path
         .and_then(|p| std::fs::read(p).ok())
         .filter(|bytes| !bytes.is_empty())
@@ -498,13 +508,86 @@ async fn send_via_portal(
     Ok(())
 }
 
-/// Non-blocking Linux OS desktop notification dispatcher.
+/// Non-blocking OS desktop notification dispatcher.
 #[derive(Debug, Default)]
-pub struct DesktopNotifier;
+pub struct DesktopNotifier {
+    targets: Mutex<VecDeque<(String, String)>>,
+}
 
 impl DesktopNotifier {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    fn register(&self, mid: &str) -> String {
+        let id = notification_id();
+        let mut queue = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= 128 {
+            queue.pop_front();
+        }
+        queue.push_back((id.clone(), mid.to_owned()));
+        id
+    }
+
+    fn take_target(&self, id: &str) -> Option<String> {
+        let mut queue = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        let index = queue.iter().position(|(key, _)| key == id)?;
+        queue.remove(index).map(|(_, mid)| mid)
+    }
+
+    pub fn clear(&self) {
+        self.targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn listen(&self, open: impl Fn(String) + Send + 'static) -> Result<()> {
+        let mut backoff = PORTAL_RETRY_INITIAL;
+        loop {
+            match NotificationProxy::new().await {
+                Ok(proxy) => match proxy.receive_action_invoked().await {
+                    Ok(mut actions) => {
+                        backoff = PORTAL_RETRY_INITIAL;
+                        while let Some(action) = actions.next().await {
+                            if action.name() == "open-chat" {
+                                if let Some(mid) = self.take_target(action.id()) {
+                                    open(mid);
+                                }
+                            }
+                        }
+                        debug!("Notification portal action stream ended; reconnecting");
+                    }
+                    Err(err) => {
+                        warn!("Failed to subscribe to notification actions: {err}; retrying");
+                    }
+                },
+                Err(err) => {
+                    debug!("Notification portal unavailable: {err}; retrying");
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(PORTAL_RETRY_MAX);
+        }
+    }
+
+    pub fn notify_reminder(&self, mid: &str, count: usize) {
+        let id = self.register(mid);
+        let mid_owned = mid.to_string();
+        tokio::spawn(async move {
+            if let Err(err) = deliver(
+                "LINE_NUX",
+                &format!("ถึงเวลาเตือน {count} รายการ"),
+                None,
+                Some(&id),
+                Some(&mid_owned),
+            )
+            .await
+            {
+                debug!("Reminder notification failed: {err:#}");
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -528,12 +611,12 @@ impl DesktopNotifier {
         ) {
             return;
         }
-        let (title, body) = format_notification_payload(chat_name.as_deref(), msg, cfg.hide_preview);
+        let (title, body) =
+            format_notification_payload(chat_name.as_deref(), msg, cfg.hide_preview);
+        let id = self.register(&msg.chat_mid);
         let chat_mid = msg.chat_mid.clone();
         tokio::spawn(async move {
-            if let Err(err) =
-                send_desktop_notification(&title, &body, None, Some(chat_mid.as_str())).await
-            {
+            if let Err(err) = deliver(&title, &body, None, Some(&id), Some(&chat_mid)).await {
                 debug!("Desktop notification dispatch failed: {err:#}");
             }
         });
@@ -544,6 +627,35 @@ impl DesktopNotifier {
 mod tests {
     use super::*;
     use crate::domain::MessageContent;
+
+    #[test]
+    fn clicked_notification_chats_are_queued_and_drained() {
+        let _ = drain_clicked_notification_chats();
+        push_clicked_chat("chat_1");
+        push_clicked_chat("   ");
+        push_clicked_chat(" chat_2 ");
+        assert_eq!(
+            drain_clicked_notification_chats(),
+            vec!["chat_1".to_string(), "chat_2".to_string()]
+        );
+        assert!(drain_clicked_notification_chats().is_empty());
+    }
+
+    #[test]
+    fn notification_targets_are_bounded_single_use_and_cleared_on_logout() {
+        let notifier = DesktopNotifier::new();
+        let first = notifier.register("first");
+        for _ in 0..128 {
+            notifier.register("other");
+        }
+        assert_eq!(notifier.take_target(&first), None);
+        let id = notifier.register("room");
+        assert_eq!(notifier.take_target(&id).as_deref(), Some("room"));
+        assert_eq!(notifier.take_target(&id), None);
+        let id = notifier.register("room");
+        notifier.clear();
+        assert_eq!(notifier.take_target(&id), None);
+    }
 
     fn sample_msg(chat_mid: &str, sender: Option<&str>, text: &str) -> ChatMessage {
         ChatMessage {
@@ -562,19 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn clicked_notification_chats_are_queued_and_drained() {
-        let _ = drain_clicked_notification_chats();
-        push_clicked_chat("chat_1");
-        push_clicked_chat("   ");
-        push_clicked_chat(" chat_2 ");
-        assert_eq!(
-            drain_clicked_notification_chats(),
-            vec!["chat_1".to_string(), "chat_2".to_string()]
-        );
-        assert!(drain_clicked_notification_chats().is_empty());
-    }
-
-    #[test]
     fn should_send_desktop_notification_covers_all_guard_conditions() {
         let cfg = DesktopNotificationConfig::default();
         let msg = sample_msg("u_mint", Some("น้องมิ้นท์"), "สวัสดีครับ");
@@ -585,12 +684,7 @@ mod tests {
             ..cfg
         };
         assert!(!should_send_desktop_notification(
-            disabled,
-            &msg,
-            None,
-            false,
-            false,
-            false
+            disabled, &msg, None, false, false, false
         ));
 
         // Outgoing -> false
@@ -700,5 +794,14 @@ mod tests {
         let (_, body) = format_notification_payload(Some("น้องมิ้นท์"), &long_msg, false);
         assert_eq!(body.chars().count(), MAX_NOTIFICATION_BODY_CHARS);
         assert!(body.ends_with('…'));
+    }
+
+    #[test]
+    fn escape_notification_markup_escapes_xml_special_chars() {
+        assert_eq!(
+            escape_notification_markup("a & b <script>alert(\"x\")</script> > c"),
+            "a &amp; b &lt;script&gt;alert(\"x\")&lt;/script&gt; &gt; c"
+        );
+        assert_eq!(escape_notification_markup("สวัสดี ครับ"), "สวัสดี ครับ");
     }
 }

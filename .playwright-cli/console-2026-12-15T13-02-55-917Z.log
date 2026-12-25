@@ -1,0 +1,95 @@
+[    3113ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[    3113ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[    3113ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'browsing-topics'. @ :0
+[    3113ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[    3113ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[    3113ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[    3938ms] [ERROR] Applying inline speculation rules violates the following Content Security Policy directive 'script-src *.facebook.com *.fbcdn.net *.facebook.net 127.0.0.1:* blob: 'self' 'inline-speculation-rules' 'nonce-vUFBogDQ' 'wasm-unsafe-eval' https://*.google-analytics.com *.google.com'. Either the 'unsafe-inline' keyword, a hash ('sha256-+M2DBUri8hlcMc3solHXznSHtc0Sz93MmxPj++j41pM='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked. @ https://static.xx.fbcdn.net/rsrc.php/v4/yF/r/aK7HZRQtVuY.js:291
+[    6569ms] [LOG] 
+%cหยุด! font-family:helvetica; font-size:20px; font-size:50px; font-weight:bold; color:red; -webkit-text-stroke:1px black; @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/y8/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[    6569ms] [LOG] 
+%cฟีเจอร์นี้เป็นฟีเจอร์ของเบราว์เซอร์ที่มีจุดมุ่งหมายให้ใช้สำหรับผู้พัฒนา หากผู้ใดบอกให้คุณคัดลอกแล้ววางข้อความบางอย่างที่นี่เพื่อเปิดใช้งานฟีเจอร์บน Facebook หรือเพื่อ "แฮ็ก" บัญชีของผู้อื่น คำบอกกล่าวเช่นนี้เป็นการหลอกลวงและจะทำให้ผู้นั้นมีสิทธิ์เข้าถึงบัญชี Facebook ของคุณ font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/y8/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[    6569ms] [LOG] 
+%cดูข้อมูลเพิ่มเติมได้ที่ https://www.facebook.com/selfxss font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/y8/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[    6569ms] [LOG] 
+%c  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/y8/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[   97356ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[   97356ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[   97356ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'browsing-topics'. @ :0
+[   97356ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[   97356ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[   97356ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[   98422ms] [ERROR] Applying inline speculation rules violates the following Content Security Policy directive 'script-src *.facebook.com *.fbcdn.net *.facebook.net 127.0.0.1:* blob: 'self' 'inline-speculation-rules' 'nonce-TcnYw7lC' 'wasm-unsafe-eval' https://*.google-analytics.com *.google.com'. Either the 'unsafe-inline' keyword, a hash ('sha256-+M2DBUri8hlcMc3solHXznSHtc0Sz93MmxPj++j41pM='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked. @ https://static.xx.fbcdn.net/rsrc.php/v4/yF/r/aK7HZRQtVuY.js:291
+[   98566ms] [LOG] 
+%cหยุด! font-family:helvetica; font-size:20px; font-size:50px; font-weight:bold; color:red; -webkit-text-stroke:1px black; @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[   98566ms] [LOG] 
+%cฟีเจอร์นี้เป็นฟีเจอร์ของเบราว์เซอร์ที่มีจุดมุ่งหมายให้ใช้สำหรับผู้พัฒนา หากผู้ใดบอกให้คุณคัดลอกแล้ววางข้อความบางอย่างที่นี่เพื่อเปิดใช้งานฟีเจอร์บน Facebook หรือเพื่อ "แฮ็ก" บัญชีของผู้อื่น คำบอกกล่าวเช่นนี้เป็นการหลอกลวงและจะทำให้ผู้นั้นมีสิทธิ์เข้าถึงบัญชี Facebook ของคุณ font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[   98566ms] [LOG] 
+%cดูข้อมูลเพิ่มเติมได้ที่ https://www.facebook.com/selfxss font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[   98566ms] [LOG] 
+%c  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[  105873ms] [WARNING] Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently @ https://static.xx.fbcdn.net/rsrc.php/v4/yh/r/ehq8U5ZcPo8.js:14
+[  110071ms] [ERROR] Failed to load resource: net::ERR_FAILED @ chrome-extension://invalid/:0
+[  110072ms] [ERROR] Failed to load resource: net::ERR_FAILED @ chrome-extension://invalid/:0
+[  110072ms] [ERROR] Failed to load resource: net::ERR_FAILED @ chrome-extension://invalid/:0
+[  110073ms] [ERROR] Failed to load resource: net::ERR_FAILED @ chrome-extension://invalid/:0
+[  139932ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[  139932ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[  139932ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'browsing-topics'. @ :0
+[  139932ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[  139932ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[  139932ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[  140801ms] [ERROR] Applying inline speculation rules violates the following Content Security Policy directive 'script-src *.facebook.com *.fbcdn.net *.facebook.net 127.0.0.1:* blob: 'self' 'inline-speculation-rules' 'nonce-xZa6bRVa' 'wasm-unsafe-eval' https://*.google-analytics.com *.google.com'. Either the 'unsafe-inline' keyword, a hash ('sha256-0liJ+FBddm/wuhpU+M/wmmqLIiAboJFHimIW0YvQydI='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked. @ https://static.xx.fbcdn.net/rsrc.php/v4/yF/r/aK7HZRQtVuY.js:291
+[  142413ms] [LOG] 
+%cหยุด! font-family:helvetica; font-size:20px; font-size:50px; font-weight:bold; color:red; -webkit-text-stroke:1px black; @ https://static.xx.fbcdn.net/rsrc.php/v4iOv84/yW/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4uR55fX91jW-.js:1163
+[  142414ms] [LOG] 
+%cฟีเจอร์นี้เป็นฟีเจอร์ของเบราว์เซอร์ที่มีจุดมุ่งหมายให้ใช้สำหรับผู้พัฒนา หากผู้ใดบอกให้คุณคัดลอกแล้ววางข้อความบางอย่างที่นี่เพื่อเปิดใช้งานฟีเจอร์บน Facebook หรือเพื่อ "แฮ็ก" บัญชีของผู้อื่น คำบอกกล่าวเช่นนี้เป็นการหลอกลวงและจะทำให้ผู้นั้นมีสิทธิ์เข้าถึงบัญชี Facebook ของคุณ font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4iOv84/yW/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4uR55fX91jW-.js:1163
+[  142414ms] [LOG] 
+%cดูข้อมูลเพิ่มเติมได้ที่ https://www.facebook.com/selfxss font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4iOv84/yW/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4uR55fX91jW-.js:1163
+[  142414ms] [LOG] 
+%c  @ https://static.xx.fbcdn.net/rsrc.php/v4iOv84/yW/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4uR55fX91jW-.js:1163
+[  157766ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[  157766ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[  157766ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'browsing-topics'. @ :0
+[  157766ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[  157766ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[  157766ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[  158861ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[  158861ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[  158861ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[  158861ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[  158861ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[  158905ms] [ERROR] Permissions policy violation: unload is not allowed in this document. @ https://static.xx.fbcdn.net/rsrc.php/v4/yx/r/uCUPskHvV6l.js:321
+[  160417ms] [LOG] 
+%cหยุด! font-family:helvetica; font-size:20px; font-size:50px; font-weight:bold; color:red; -webkit-text-stroke:1px black; @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/y8/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[  160417ms] [LOG] 
+%cฟีเจอร์นี้เป็นฟีเจอร์ของเบราว์เซอร์ที่มีจุดมุ่งหมายให้ใช้สำหรับผู้พัฒนา หากผู้ใดบอกให้คุณคัดลอกแล้ววางข้อความบางอย่างที่นี่เพื่อเปิดใช้งานฟีเจอร์บน Facebook หรือเพื่อ "แฮ็ก" บัญชีของผู้อื่น คำบอกกล่าวเช่นนี้เป็นการหลอกลวงและจะทำให้ผู้นั้นมีสิทธิ์เข้าถึงบัญชี Facebook ของคุณ font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/y8/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[  160417ms] [LOG] 
+%cดูข้อมูลเพิ่มเติมได้ที่ https://www.facebook.com/selfxss font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/y8/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[  160417ms] [LOG] 
+%c  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/y8/l/th_TH-j/ZTKVTyrSSps-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[  165486ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[  165486ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[  165486ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'browsing-topics'. @ :0
+[  165486ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[  165486ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[  165486ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[  166270ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'attribution-reporting'. @ :0
+[  166270ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'bluetooth'. @ :0
+[  166270ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'interest-cohort'. @ :0
+[  166270ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage'. @ :0
+[  166270ms] [WARNING] Error with Permissions-Policy header: Unrecognized feature: 'shared-storage-select-url'. @ :0
+[  166311ms] [ERROR] Permissions policy violation: unload is not allowed in this document. @ https://static.xx.fbcdn.net/rsrc.php/v4/yx/r/uCUPskHvV6l.js:321
+[  167135ms] [LOG] 
+%cหยุด! font-family:helvetica; font-size:20px; font-size:50px; font-weight:bold; color:red; -webkit-text-stroke:1px black; @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[  167135ms] [LOG] 
+%cฟีเจอร์นี้เป็นฟีเจอร์ของเบราว์เซอร์ที่มีจุดมุ่งหมายให้ใช้สำหรับผู้พัฒนา หากผู้ใดบอกให้คุณคัดลอกแล้ววางข้อความบางอย่างที่นี่เพื่อเปิดใช้งานฟีเจอร์บน Facebook หรือเพื่อ "แฮ็ก" บัญชีของผู้อื่น คำบอกกล่าวเช่นนี้เป็นการหลอกลวงและจะทำให้ผู้นั้นมีสิทธิ์เข้าถึงบัญชี Facebook ของคุณ font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[  167135ms] [LOG] 
+%cดูข้อมูลเพิ่มเติมได้ที่ https://www.facebook.com/selfxss font-family:helvetica; font-size:20px;  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[  167135ms] [LOG] 
+%c  @ https://static.xx.fbcdn.net/rsrc.php/v4ieUN4/yc/l/th_TH-j/mU26z9jWDkh-Z6TLaoyQG0Bqt4Y5hVvV7wKL3sBdJz_wdbtaqjz6kUbniPZQrtriG4.js:1163
+[  172764ms] [WARNING] Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently @ https://static.xx.fbcdn.net/rsrc.php/v4/yh/r/ehq8U5ZcPo8.js:14
+[  174403ms] [WARNING] Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently @ https://static.xx.fbcdn.net/rsrc.php/v4/yh/r/ehq8U5ZcPo8.js:14
+[  174825ms] [WARNING] Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently @ https://static.xx.fbcdn.net/rsrc.php/v4/yh/r/ehq8U5ZcPo8.js:14
+[  194113ms] [WARNING] Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently @ https://static.xx.fbcdn.net/rsrc.php/v4/yh/r/ehq8U5ZcPo8.js:14
+[  210510ms] [WARNING] Canvas2D: Multiple readback operations using getImageData are faster with the willReadFrequently attribute set to true. See: https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently @ https://static.xx.fbcdn.net/rsrc.php/v4/yh/r/ehq8U5ZcPo8.js:14

@@ -1,0 +1,482 @@
+- generic [ref=f3e1]:
+  - generic [ref=f3e5]:
+    - banner:
+      - generic [ref=f3e6]:
+        - button "ปิด" [ref=f3e1109] [cursor=pointer]
+        - link "Facebook" [ref=f3e7] [cursor=pointer]:
+          - /url: /
+      - navigation [ref=f3e1112]:
+        - list [ref=f3e25]:
+          - listitem [ref=f3e26]:
+            - link [ref=f3e1113] [cursor=pointer]:
+              - /url: /
+          - listitem [ref=f3e34]:
+            - link [ref=f3e1114] [cursor=pointer]:
+              - /url: /reel/?s=tab
+          - listitem [ref=f3e42]:
+            - link [ref=f3e1115] [cursor=pointer]:
+              - /url: /pages/?category=your_pages&ref=bookmarks
+          - listitem [ref=f3e49]:
+            - link [ref=f3e1116] [cursor=pointer]:
+              - /url: /professional_dashboard/?ref=tab_bar
+          - listitem [ref=f3e57]:
+            - link [ref=f3e1117] [cursor=pointer]:
+              - /url: /61551897294718/ad_center/
+      - navigation "การควบคุมและการตั้งค่าบัญชี" [ref=f3e65]:
+        - button "เมนู Facebook" [ref=f3e70] [cursor=pointer]
+        - link "Messenger" [ref=f3e74] [cursor=pointer]:
+          - /url: https://business.facebook.com/latest/inbox/all/?nav_ref=manage_page_ap_plus_inbox_message_button&asset_id=127338617132004
+          - link "Messenger" [ref=f3e76]:
+            - /url: https://business.facebook.com/latest/inbox/all/?nav_ref=manage_page_ap_plus_inbox_message_button&asset_id=127338617132004
+        - button "การแจ้งเตือน" [ref=f3e83] [cursor=pointer]
+        - button "บัญชี โปรไฟล์ของคุณ" [ref=f3e88] [cursor=pointer]:
+          - img "โปรไฟล์ของคุณ" [ref=f3e90]
+    - generic [ref=f3e105]:
+      - navigation [ref=f3e1118]:
+        - generic [ref=f3e109]:
+          - heading [active] [level=2] [ref=f3e1119]: เมนู Facebook
+          - generic [ref=f3e112]:
+            - generic [ref=f3e113]:
+              - generic [ref=f3e114]:
+                - list [ref=f3e115]:
+                  - listitem [ref=f3e116]:
+                    - link [ref=f3e1120] [cursor=pointer]:
+                      - /url: https://www.facebook.com/PKSOFTTECH.ORG
+                      - generic [ref=f3e121]: Pksofttech
+                  - listitem [ref=f3e135]:
+                    - link [ref=f3e1121] [cursor=pointer]:
+                      - /url: https://www.facebook.com/professional_dashboard/?ref=bookmark
+                      - generic [ref=f3e140]: แดชบอร์ดธุรกิจ
+                  - listitem [ref=f3e151]:
+                    - link [ref=f3e1122] [cursor=pointer]:
+                      - /url: https://www.facebook.com/ad_campaign/landing.php?placement=bkmk_admgr&campaign_id=415838275119884&nav_source=comet&nav_entry_point=comet_bookmark&extra_1=campaign&act=344372778980675
+                      - generic [ref=f3e156]: ตัวจัดการโฆษณา
+                  - listitem [ref=f3e167]:
+                    - link [ref=f3e1123] [cursor=pointer]:
+                      - /url: https://www.facebook.com/127338617132004/ad_center/?ref_source=www_comet_ads_bookmark
+                      - generic [ref=f3e172]: ศูนย์โฆษณา
+                  - listitem [ref=f3e183]:
+                    - link [ref=f3e1124] [cursor=pointer]:
+                      - /url: "#"
+                      - generic [ref=f3e188]: Meta Business Suite
+                - button [ref=f3e1125] [cursor=pointer]:
+                  - generic [ref=f3e206]: ดูเพิ่มเติม
+                - separator [ref=f3e218]
+              - generic [ref=f3e219]:
+                - heading [level=3] [ref=f3e1126]:
+                  - generic [ref=f3e230]: แนะนำ
+                - list [ref=f3e232]:
+                  - listitem [ref=f3e233]:
+                    - link [ref=f3e1127] [cursor=pointer]:
+                      - /url: https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.meta.ai%2F%3Futm_source%3Dfacebook_bookmarks%26fbclid%3DIwZXh0bgNhZW0CMTAAcGRvZgFicmlkETFQMUxQeEFpMWFlajV3OXhic3J0YwZhcHBfaWQQMjIyMDM5MTc4ODIwMDg5MgABH5TOVNAn5JwiRYMJFcSvw5kDyWzzR46VtxSDxknwYOgA6Mdv6Q0HeTiQbz0C_aem_qjnauTSx3LKzqm17NN7mBw&h=AUD1RVwyII_y7ApstT68bfQgtMt258vl6b4emRzn8bvqSyIegTDWUpqVF_hcf_ul9ghZ9bXMxr-yzQGK6QfuP6DaKyU2ed-US-gFeORoMlRYW8rw0Ctm4sxIHmPF4uEuUDyOTG8556VJDg
+                      - generic [ref=f3e238]: Meta AI
+                  - listitem [ref=f3e249]:
+                    - link [ref=f3e1128] [cursor=pointer]:
+                      - /url: https://www.facebook.com/?filter=all&sk=h_chr
+                      - generic [ref=f3e254]: ฟีด
+                  - listitem [ref=f3e264]:
+                    - link [ref=f3e1129] [cursor=pointer]:
+                      - /url: https://www.facebook.com/groups/?ref=bookmarks
+                      - generic [ref=f3e269]: กลุ่ม
+                  - listitem [ref=f3e280]:
+                    - link [ref=f3e1130] [cursor=pointer]:
+                      - /url: https://www.facebook.com/reel/?s=tab
+                      - generic [ref=f3e285]: Reels
+                - button [ref=f3e1131] [cursor=pointer]:
+                  - generic [ref=f3e300]: ดูเพิ่มเติม
+                - separator [ref=f3e312]
+              - generic [ref=f3e313]:
+                - heading [level=3] [ref=f3e1132]:
+                  - generic [ref=f3e324]: ทางลัดของคุณ
+                - list [ref=f3e326]:
+                  - listitem [ref=f3e327]:
+                    - link [ref=f3e1133] [cursor=pointer]:
+                      - /url: https://www.facebook.com/groups/573288183938004/
+                      - generic [ref=f3e332]: ซื้อขาย Arduino ไมโครคอนโทรลเลอร์ โปรเจคไฟฟ้า
+                  - listitem [ref=f3e346]:
+                    - link [ref=f3e1134] [cursor=pointer]:
+                      - /url: https://www.facebook.com/Pksofttech.Limited.Partnership/
+                      - generic [ref=f3e351]: Micro PLC DIY
+                  - listitem [ref=f3e365]:
+                    - link [ref=f3e1135] [cursor=pointer]:
+                      - /url: https://www.facebook.com/100066280863131/
+                      - generic [ref=f3e370]: PK Softtech.Control System
+                  - listitem [ref=f3e384]:
+                    - link [ref=f3e1136] [cursor=pointer]:
+                      - /url: https://www.facebook.com/PKSOFTTECH.ORG/
+                      - generic [ref=f3e389]: Pksofttech
+            - contentinfo [ref=f3e1137]:
+              - list [ref=f3e406]:
+                - listitem [ref=f3e407]:
+                  - link [ref=f3e1138] [cursor=pointer]:
+                    - /url: /privacy/policy/?entry_point=comet_dropdown
+                    - text: ความเป็นส่วนตัว
+                  - generic [ref=f3e409]: ·
+                - listitem [ref=f3e411]:
+                  - link [ref=f3e1139] [cursor=pointer]:
+                    - /url: /policies?ref=pf
+                    - text: ข้อกำหนด
+                  - generic [ref=f3e413]: ·
+                - listitem [ref=f3e415]:
+                  - link [ref=f3e1140] [cursor=pointer]:
+                    - /url: /business/
+                    - text: ลงโฆษณา
+                  - generic [ref=f3e417]: ·
+                - listitem [ref=f3e419]:
+                  - link [ref=f3e1141] [cursor=pointer]:
+                    - /url: /help/568137493302217
+                    - generic [ref=f3e421]: ตัวเลือกโฆษณา
+                  - generic [ref=f3e426]: ·
+                - listitem [ref=f3e428]:
+                  - link [ref=f3e1142] [cursor=pointer]:
+                    - /url: /policies/cookies/
+                    - text: คุกกี้
+                  - generic [ref=f3e430]: ·
+                - listitem [ref=f3e432]:
+                  - button [ref=f3e1143] [cursor=pointer]: เพิ่มเติม
+      - heading [level=1] [ref=f3e1144]: หน้าหลัก
+      - main [ref=f3e435]:
+        - generic [ref=f3e438]:
+          - link:
+            - /url: /?should_open_composer=false
+          - generic [ref=f3e440]:
+            - region [ref=f3e1145]:
+              - generic [ref=f3e445]:
+                - heading [level=3] [ref=f3e1146]: สร้างโพสต์
+                - link [ref=f3e1147] [cursor=pointer]:
+                  - /url: https://www.facebook.com/PKSOFTTECH.ORG
+                - button [ref=f3e1148] [cursor=pointer]:
+                  - generic [ref=f3e455]: คุณคิดอะไรอยู่ Pksofttech
+                - generic [ref=f3e457]:
+                  - button [ref=f3e1149] [cursor=pointer]
+                  - button [ref=f3e1150] [cursor=pointer]
+                  - button [ref=f3e1151] [cursor=pointer]
+            - generic [ref=f3e475]:
+              - generic [aria-hidden]:
+                - button [disabled]
+              - region [ref=f3e1152]:
+                - generic [ref=f3e478]:
+                  - generic [ref=f3e482]:
+                    - generic [ref=f3e483]: เคล็ดลับสำหรับเพจของคุณ
+                    - generic [ref=f3e492]:
+                      - generic [ref=f3e493]: โพสต์ที่แนะนำ
+                      - generic [ref=f3e497]: คุณสามารถเข้าถึงบัญชีในศูนย์บัญชีได้มากขึ้นสูงสุด 6 บัญชีต่อวันเมื่อคุณใช้จ่าย US$42 เพื่อโปรโมทโพสต์นี้
+                    - link [ref=f3e1153] [cursor=pointer]:
+                      - /url: https://www.facebook.com/PKSOFTTECH.ORG/posts/pfbid02Mankvh6Sufp98oQTUKwSx3cHzvYiXQ3AKQvBphYnYWaaXEXm5GH7FLzE26J7Qt1Ul
+                      - generic [ref=f3e503]:
+                        - group [ref=f3e510]
+                        - generic [ref=f3e516]:
+                          - generic [ref=f3e517]: "🏭 เชื่อมต่อ PLC Ladder เข้ากับ PKS Factory Simulator, SCADA และ HMI ผ่าน Modbus TCP — พร้อม Custom Register Mapping! อยากฝึกเขียนโปรแกรมควบคุมสายพาน ลำเลียงชิ้นงาน หรือทดสอบระบบกับ HMI / SCADA แบบเหมือนโรงงานจริง แต่ไม่อยากลง Driver เสริมให้วุ่นวายใช่ไหม? FXLadder Studio มาพร้อม Dual-Role Modbus TCP Bridge ที่เขียนด้วย Rust Standard Library ล้วน (Zero external dependencies) รองรับทั้งโหมด Client และ Server ในตัว! 🔗 ไฮไลต์การเชื่อมต่อโรงงานจำลองและระบบภายนอก: ✅ เชื่อมต่อ PKS Factory Simulator ได้ลื่นไหล พร้อมตัวอย่างและการแมปสัญญาณมาตรฐาน (X0..X27, Y0..Y17, Analog D100.., D200..) ✅ Custom Modbus TCP Register Mapping & Presets — กำหนดแอดเดรส Coil, Discrete Input, Input Register และ Holding Register เองได้อย่างอิสระ บันทึกเป็น Preset ไว้สลับใช้งานระหว่าง PKS Factory Simulator, Factory I/O, SCADA หรือ HMI ได้ทันที ✅ รันคู่กับ Real-Time Simulator ได้เลย ไม่ต้องมีบอร์ด PLC จริง ก็ฝึกคุมเครื่องจักร 3D หรือเทสต์หน้าจอ HMI ได้ทุกที่ ✅ รองรับทั้ง Modbus TCP (Ethernet/Localhost) และคำสั่ง Modbus RTU ผ่าน RS-485 บนบอร์ด FX3U (ADPRW, RS, IVCK/IVDR/IVRD/IVWR) สาย Automation, สายสอน PLC และสายทำโปรเจกต์จบ ห้ามพลาดเด็ดขาดครับ! 🚀 👇 ลิงก์โหลดฟรีและคู่มือการเชื่อมต่ออยู่ในคอมเมนต์แรกครับ"
+                          - generic [ref=f3e521]:
+                            - text: 6 ธันวาคม เวลา 19:30 น.
+                            - generic [ref=f3e522]: ·
+                    - generic [ref=f3e528]:
+                      - link [ref=f3e1154] [cursor=pointer]:
+                        - /url: /ad_center/create/boostpost/?ad_account_id=344372778980675&entry_point=profile_plus_comet_top_post_top_of_home&page_id=127338617132004&target_id=122263813898063243
+                        - generic [ref=f3e532]: โปรโมทโพสต์
+                      - button [ref=f3e1155] [cursor=pointer]:
+                        - generic [ref=f3e538]: ดูข้อมูลเชิงลึก
+                  - link [ref=f3e1156] [cursor=pointer]:
+                    - /url: /stories/
+                    - generic [ref=f3e545]:
+                      - link [ref=f3e1157]:
+                        - /url: /stories/create/
+                      - generic [ref=f3e555]:
+                        - generic [ref=f3e556]: สตอรี่
+                        - generic [ref=f3e558]: รูปภาพและวิดีโอ
+                  - link [ref=f3e1158] [cursor=pointer]:
+                    - /url: /reel/
+                    - generic [ref=f3e564]:
+                      - link [ref=f3e1159]:
+                        - /url: /reels/create/?surface=ADDL_PROFILE_PLUS
+                      - generic [ref=f3e573]:
+                        - generic [ref=f3e574]: Reels
+                        - generic [ref=f3e576]: วิดีโอสั้น
+              - button [ref=f3e1160] [cursor=pointer]
+            - feed [ref=f3e583]:
+              - heading [level=3] [ref=f3e1161]: โพสต์บนฟีด
+              - generic [ref=f3e585]:
+                - article [ref=f3e1162]:
+                  - generic [ref=f3e602]:
+                    - generic [ref=f3e604]:
+                      - generic [aria-hidden] [ref=f3e605]:
+                        - link [ref=f3e608] [cursor=pointer]:
+                          - /url: /groups/472407705196054/?__cft__[0]=AZiJVIS_xxByJ6lwMlLXeKoQ_V8i7qv8QKNirM_HyzBgV-f2kupMK_V-cApqFe_hpgzre4Ipnu82ElxwDyAhuXog5q0xPqb1HSVrmc1wEq7pZ2C43pcNLDHbbIPr_bpLecIjzka8KtFUIcT24hZDQT6CAV_WC93PV1ed24ia7NHn17zGLuxIWUvQGP3bOo5P0i8P&__tn__=%3C%3C%2CP-R
+                        - link [aria-hidden] [ref=f3e620] [cursor=pointer]:
+                          - /url: /groups/472407705196054/user/100006904057394/?__cft__[0]=AZiJVIS_xxByJ6lwMlLXeKoQ_V8i7qv8QKNirM_HyzBgV-f2kupMK_V-cApqFe_hpgzre4Ipnu82ElxwDyAhuXog5q0xPqb1HSVrmc1wEq7pZ2C43pcNLDHbbIPr_bpLecIjzka8KtFUIcT24hZDQT6CAV_WC93PV1ed24ia7NHn17zGLuxIWUvQGP3bOo5P0i8P&__tn__=%3C%2CP-R
+                      - generic [ref=f3e629]:
+                        - heading [level=4] [ref=f3e1163]:
+                          - link [ref=f3e1164] [cursor=pointer]:
+                            - /url: /groups/472407705196054/?__cft__[0]=AZiJVIS_xxByJ6lwMlLXeKoQ_V8i7qv8QKNirM_HyzBgV-f2kupMK_V-cApqFe_hpgzre4Ipnu82ElxwDyAhuXog5q0xPqb1HSVrmc1wEq7pZ2C43pcNLDHbbIPr_bpLecIjzka8KtFUIcT24hZDQT6CAV_WC93PV1ed24ia7NHn17zGLuxIWUvQGP3bOo5P0i8P&__tn__=-UC%2CP-R
+                            - text: คลินิก PLC
+                        - generic [ref=f3e640]:
+                          - link [ref=f3e1165] [cursor=pointer]:
+                            - /url: /groups/472407705196054/user/100006904057394/?__cft__[0]=AZiJVIS_xxByJ6lwMlLXeKoQ_V8i7qv8QKNirM_HyzBgV-f2kupMK_V-cApqFe_hpgzre4Ipnu82ElxwDyAhuXog5q0xPqb1HSVrmc1wEq7pZ2C43pcNLDHbbIPr_bpLecIjzka8KtFUIcT24hZDQT6CAV_WC93PV1ed24ia7NHn17zGLuxIWUvQGP3bOo5P0i8P&__tn__=%2CP-R
+                            - text: Dom Chaiwat
+                          - generic [ref=f3e646]: ·
+                          - generic [ref=f3e652]:
+                            - generic [aria-hidden] [ref=f3e653]: 13 ชั่วโมง, 13 ชั่วโมงที่แล้ว
+                            - generic [aria-hidden] [ref=f3e654]: วันอังคารที่ 15 ธันวาคม 2026 เวลา 06:17 น.
+                            - link [ref=f3e1166] [cursor=pointer]:
+                              - /url: https://www.facebook.com/groups/472407705196054/?multi_permalinks=1165190502584434&hoisted_section_header_type=recently_seen&__cft__[0]=AZiJVIS_xxByJ6lwMlLXeKoQ_V8i7qv8QKNirM_HyzBgV-f2kupMK_V-cApqFe_hpgzre4Ipnu82ElxwDyAhuXog5q0xPqb1HSVrmc1wEq7pZ2C43pcNLDHbbIPr_bpLecIjzka8KtFUIcT24hZDQT6CAV_WC93PV1ed24ia7NHn17zGLuxIWUvQGP3bOo5P0i8P&__tn__=%2CO%2CP-R
+                              - text: 13 ชั่วโมง
+                          - generic [ref=f3e656]: ·
+                      - button [ref=f3e1168] [cursor=pointer]
+                      - link [ref=f3e1169] [cursor=pointer]:
+                        - /url: "#"
+                    - generic [ref=f3e680]:
+                      - generic [ref=f3e688]:
+                        - generic [ref=f3e689]: PLC Keyence KV 7500 จะ backup โปรแกรม PLC แต่ติดรหัส คนทำออกไปนานแล้วมีคำแนะนำอะไรบ้างครับ
+                        - generic [ref=f3e690]: รบกวนทุกท่านแนะนำด้วยครับ
+                      - generic [ref=f3e693]:
+                        - generic [ref=f3e694]: อาจเป็นรูปภาพของ ข้อความ. อาจเป็นรูปภาพของ ข้อความ
+                        - generic [ref=f3e696]:
+                          - link [ref=f3e1170] [cursor=pointer]:
+                            - /url: https://www.facebook.com/photo/?fbid=4594150200825070&set=pcb.1165190502584434&__cft__[0]=AZiJVIS_xxByJ6lwMlLXeKoQ_V8i7qv8QKNirM_HyzBgV-f2kupMK_V-cApqFe_hpgzre4Ipnu82ElxwDyAhuXog5q0xPqb1HSVrmc1wEq7pZ2C43pcNLDHbbIPr_bpLecIjzka8KtFUIcT24hZDQT6CAV_WC93PV1ed24ia7NHn17zGLuxIWUvQGP3bOo5P0i8P&__tn__=*b0H-R
+                          - link [ref=f3e1171] [cursor=pointer]:
+                            - /url: https://www.facebook.com/photo/?fbid=4594150284158395&set=pcb.1165190502584434&__cft__[0]=AZiJVIS_xxByJ6lwMlLXeKoQ_V8i7qv8QKNirM_HyzBgV-f2kupMK_V-cApqFe_hpgzre4Ipnu82ElxwDyAhuXog5q0xPqb1HSVrmc1wEq7pZ2C43pcNLDHbbIPr_bpLecIjzka8KtFUIcT24hZDQT6CAV_WC93PV1ed24ia7NHn17zGLuxIWUvQGP3bOo5P0i8P&__tn__=*b1H-R
+                      - generic [ref=f3e707]: โพสต์ที่แชร์
+                    - generic [ref=f3e714]:
+                      - generic [ref=f3e715]:
+                        - button [ref=f3e1172] [cursor=pointer]:
+                          - generic [ref=f3e717]: "32"
+                        - button [ref=f3e1173] [cursor=pointer]
+                      - button [ref=f3e1174] [cursor=pointer]:
+                        - generic [ref=f3e728]: "3"
+                      - button [ref=f3e1175] [cursor=pointer]:
+                        - generic [ref=f3e735]: "1"
+                      - toolbar [ref=f3e1176]:
+                        - button [ref=f3e1177] [cursor=pointer]
+                - article [ref=f3e755]:
+                  - generic [ref=f3e763]:
+                    - generic [ref=f3e766]:
+                      - generic [ref=f3e767]: Reels
+                      - heading [level=3] [ref=f3e1178]: Reels
+                      - button [ref=f3e1179] [cursor=pointer]
+                    - generic [ref=f3e781]:
+                      - generic [aria-hidden]:
+                        - button [disabled]
+                      - grid [ref=f3e1180]:
+                        - row [ref=f3e1181]:
+                          - generic [ref=f3e786]:
+                            - gridcell [ref=f3e1182]:
+                              - link [ref=f3e1183] [cursor=pointer]:
+                                - /url: /reel/2096080644603180/?s=ifu&__cft__[0]=AZiKxUJ75hB38GHmtp0yifNKEFkMVsaGbR5GcoB4WQ4WjQPRKsB9kHNXg540zQQJQhD_1iQ3GQSCCuegXjVU7gmwsIzO1s3Zxm7Htj4rY4oG3jzQHbqe5KN2hp6CC-fLd4xA8nkdCr94z0W1i6Z2Le8YmmoLJ6WshSu2hKFmyqTT-ZPt1uSQvhbx6xie8smVkA
+                                - button [ref=f3e1184]
+                            - gridcell [ref=f3e1185]:
+                              - link [ref=f3e1186] [cursor=pointer]:
+                                - /url: /reel/2524247728109407/?s=ifu&__cft__[0]=AZiqIMOR-eGP6skbfaEE0Eus8s-RnOJ-qwHzr3E5gEoVdq6JdjXQzNjlX4FZwdexJwP_c3nE9AAoVzfngdoBhCluyFTV5Fmfwlq7fM3EvrM1-Apn2e-2HVt3sOsRQOmU_0OHF9n7V2-DNm6hXsuCC-xM8exl-TEvtt2urfRvxrv-lr5ngf7V7NFngr01NjuWhdMpqg
+                                - button [ref=f3e1187]
+                            - gridcell [ref=f3e1188]:
+                              - link [ref=f3e1189] [cursor=pointer]:
+                                - /url: /reel/2187064891883438/?s=ifu&__cft__[0]=AZgwV6yAWgjU4lqBxsqzhKp3aTl8NGcD0p0kWOrgpfh8fgjXJNi4wlHoXepdhHKUiK9evbLAr4DbkqiRmTkztECymwKrUwwwAH_gKdp6q7lvA2X9w43SsZ7j5uMlnUEPXjRvba1Wd2WEwqCz52pYel1Efe1GCh5dbDEaSVBl1JLIfr1BHNcyrhEcWuL3YNVTyrQYz1Q3MQ
+                                - button [ref=f3e1190]
+                            - gridcell [aria-hidden] [ref=f3e833]:
+                              - link [ref=f3e834] [cursor=pointer]:
+                                - /url: /reel/1440472974862502/?s=ifu&__cft__[0]=AZhRdYYmARB_nLOLoB3qL5IhlsJJ8x96yzQWzLlTvuMTIL8XaSm95JpcJHEewCezdMzvxz5yj5x9TcTjSprf7B0Pit5-hp96uJniREQrLxARP9CjRQnS2qb1_GTyUj98JZU-kSzHRYBHX35EPrvhv3dwx0mDSOik9WsHhjFZKdJY2qwBaX6elYPxUgliHXKvuxTmPw
+                                - button [ref=f3e843]
+                            - gridcell [aria-hidden] [ref=f3e848]:
+                              - link [ref=f3e849] [cursor=pointer]:
+                                - /url: /reel/1158275139997154/?s=ifu&__cft__[0]=AZjwApyaVLNuCXbU80_3ZiObHp7NwQJ2gB1yFm8-SX90XDS4eyA-bTCvBntL2E9jm76XmhvJ_eh87tDfCXnXTsLdlCeUXVL5Ikyjz0AFhi2sRFL5W1tF7L-1QnEowzsBsgARi2yBAjQ8LX3K78sHPDOgcxT1051iQYUsWxUHLBH1tnDH9alOBLdmZrXs4-CqDZ0lxQ
+                                - button [ref=f3e858]
+                            - gridcell [aria-hidden] [ref=f3e863]:
+                              - link [ref=f3e864] [cursor=pointer]:
+                                - /url: /reel/1117422040641019/?s=ifu&__cft__[0]=AZg59Z3cfuqJLH-nq8UFuaOx25wYShiC6Vm14tpW7cAVtMdxdbvYargyfpykaXJvFKvt0PH-S4t9bWSFl_d6_sznFT1JUpfWG7z38nC3w2-RWE1DJzrkb_2T7oHoNH5--SA2GNdlVf4qc4rmmX28NQ3mBxSODnrrbk52ISwM-iSSXjtz5MSn8nrVzdPZiN31ihf5JQ
+                                - button [ref=f3e873]
+                      - button [ref=f3e1191] [cursor=pointer]
+                - article [ref=f3e1192]:
+                  - generic [ref=f3e899]:
+                    - generic [ref=f3e901]:
+                      - generic [aria-hidden] [ref=f3e902]:
+                        - link [ref=f3e905] [cursor=pointer]:
+                          - /url: /groups/566411393761860/?__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=%3C%3C%2CP-R
+                        - link [aria-hidden] [ref=f3e917] [cursor=pointer]:
+                          - /url: /groups/566411393761860/user/61577559547132/?__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=%3C%2CP-R
+                      - generic [ref=f3e927]:
+                        - heading [level=4] [ref=f3e1193]:
+                          - link [ref=f3e1194] [cursor=pointer]:
+                            - /url: /groups/566411393761860/?__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=-UC%2CP-R
+                            - text: กลุ่มผู้ใช้ตู้น้ำมันหยอดเหรียญและตู้หยอดเหรียญทุกชนิด
+                        - generic [ref=f3e938]:
+                          - link [ref=f3e1195] [cursor=pointer]:
+                            - /url: /groups/566411393761860/user/61577559547132/?__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=%2CP-R
+                            - text: Thong Kaew
+                          - generic [ref=f3e944]: ·
+                          - generic [ref=f3e950]:
+                            - generic [aria-hidden] [ref=f3e951]: 3 ชั่วโมง, 3 ชั่วโมงที่แล้ว
+                            - generic [aria-hidden] [ref=f3e952]: วันอังคารที่ 15 ธันวาคม 2026 เวลา 16:09 น.
+                            - link [ref=f3e1196] [cursor=pointer]:
+                              - /url: https://www.facebook.com/groups/566411393761860/?multi_permalinks=2812366209166356&hoisted_section_header_type=recently_seen&__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=%2CO%2CP-R
+                              - text: 3 ชั่วโมง
+                          - generic [ref=f3e954]: ·
+                      - button [ref=f3e1198] [cursor=pointer]
+                      - link [ref=f3e1199] [cursor=pointer]:
+                        - /url: "#"
+                    - generic [ref=f3e978]:
+                      - generic [ref=f3e982]:
+                        - heading [level=5] [ref=f3e1200]:
+                          - strong [ref=f3e987]: "#ขาย บอรด์ใหม่ #พร้อมส่ง #ราคา1,xxx"
+                        - generic [ref=f3e990]:
+                          - link [ref=f3e1201] [cursor=pointer]:
+                            - /url: https://www.facebook.com/hashtag/%E0%B8%8B%E0%B8%B7%E0%B9%89%E0%B8%AD%E0%B9%83%E0%B8%AB%E0%B8%A1%E0%B9%88%E0%B8%96%E0%B8%B9%E0%B8%81%E0%B8%81%E0%B8%A7%E0%B9%88%E0%B8%B2%E0%B8%8B%E0%B9%88%E0%B8%AD%E0%B8%A1?__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=*NK-R
+                            - text: "#ซื้อใหม่ถูกกว่าซ่อม"
+                          - link [ref=f3e1202] [cursor=pointer]:
+                            - /url: https://www.facebook.com/hashtag/%E0%B8%82%E0%B8%AD%E0%B8%87%E0%B9%83%E0%B8%AB%E0%B8%A1%E0%B9%88?__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=*NK-R
+                            - text: "#ของใหม่"
+                          - link [ref=f3e1203] [cursor=pointer]:
+                            - /url: https://www.facebook.com/hashtag/%E0%B8%A3%E0%B8%B2%E0%B8%84%E0%B8%B2%E0%B8%AA%E0%B9%88%E0%B8%87%E0%B8%AB%E0%B8%A3%E0%B8%B7%E0%B8%AD%E0%B9%80%E0%B8%AB%E0%B8%A1%E0%B8%B2?__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=*NK-R
+                            - text: "#ราคาส่งหรือเหมา"
+                        - generic [ref=f3e999]:
+                          - text: สนใจ ทักแชทหรือโทรได้เลยครับ
+                          - link [ref=f3e1205] [cursor=pointer]:
+                            - /url: https://www.facebook.com/hashtag/%E0%B8%AD%E0%B8%B0%E0%B9%84%E0%B8%AB%E0%B8%A5%E0%B9%88%E0%B8%95%E0%B8%B9%E0%B9%89%E0%B8%84%E0%B8%B5%E0%B8%9A?__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=*NK-R
+                            - text: "#อะไหล่ตู้คีบ"
+                      - generic [ref=f3e1006]:
+                        - generic [ref=f3e1007]: อาจเป็นรูปภาพของ ข้อความ. อาจเป็นรูปภาพของ ข้อความ. อาจเป็นรูปภาพของ ข้อความ. อาจเป็นรูปภาพของ ช็อกโกแลตแท่ง และ ข้อความ. อาจเป็นรูปภาพของ ข้อความ
+                        - generic [ref=f3e1009]:
+                          - link [ref=f3e1206] [cursor=pointer]:
+                            - /url: https://www.facebook.com/photo/?fbid=122137533260918651&set=pcb.2812366209166356&__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=*b0H-R
+                          - link [ref=f3e1207] [cursor=pointer]:
+                            - /url: https://www.facebook.com/photo/?fbid=122137533266918651&set=pcb.2812366209166356&__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=*b1H-R
+                          - link [ref=f3e1208] [cursor=pointer]:
+                            - /url: https://www.facebook.com/photo/?fbid=122137533272918651&set=pcb.2812366209166356&__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=*b2H-R
+                          - link [ref=f3e1209] [cursor=pointer]:
+                            - /url: https://www.facebook.com/photo/?fbid=122137533278918651&set=pcb.2812366209166356&__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=*b3H-R
+                          - link [ref=f3e1210] [cursor=pointer]:
+                            - /url: https://www.facebook.com/photo/?fbid=122137533242918651&set=pcb.2812366209166356&__cft__[0]=AZioCXHcSbytWmHdhtGnPLF4kcK5emH0Cz3xoQ7KhXTNoh4J52b_MkSWV-txbUhoYylO2mgeTWr9mWU-Q3B2r1YSmi4Sh93vURoT7HwzYmh2lnB5JQ040eFV5Egj_oQefQz9BI5-M91-B6ANAVBtkmuIPv_42-jal3hqqvB0adV_xiabHAApY4GFVb-ZkfAwDDIIBOLh&__tn__=*b4H-R
+                            - generic: "+5"
+                      - generic [ref=f3e1035]: โพสต์ที่แชร์
+                    - generic [ref=f3e1042]:
+                      - generic [ref=f3e1043]:
+                        - button [ref=f3e1211] [cursor=pointer]:
+                          - generic [ref=f3e1045]: "1"
+                        - button [ref=f3e1212] [cursor=pointer]
+                      - button [ref=f3e1213] [cursor=pointer]
+                      - button [ref=f3e1214] [cursor=pointer]
+                      - toolbar [ref=f3e1215]:
+                        - button [ref=f3e1216] [cursor=pointer]
+                - generic [ref=f3e1072]:
+                  - article [ref=f3e1073]:
+                    - status [ref=f3e1217]
+                  - article [ref=f3e1087]:
+                    - status [ref=f3e1218]
+      - complementary [ref=f3e1101]
+    - dialog "สร้างโพสต์" [ref=f3e1223]:
+      - generic [ref=f3e1228]:
+        - main [ref=f3e1229]:
+          - generic [ref=f3e1230]:
+            - generic [ref=f3e1236]:
+              - img "รูปโปรไฟล์" [ref=f3e1237]
+              - generic [ref=f3e1238]: สร้างโพสต์
+            - form "โพสต์" [ref=f3e1243]:
+              - generic [ref=f3e1247]:
+                - generic [ref=f3e1248]:
+                  - button "ผู้คน" [ref=f3e1250] [cursor=pointer]
+                  - button "ตำแหน่ง" [ref=f3e1256] [cursor=pointer]
+                  - button "ความรู้สึก/กิจกรรม" [ref=f3e1262] [cursor=pointer]
+                - generic [ref=f3e1269]:
+                  - textbox "คุณคิดอะไรอยู่ Pksofttech" [ref=f3e1270]:
+                    - paragraph [ref=f3e1271]
+                  - generic: คุณคิดอะไรอยู่ Pksofttech
+                - button "อีโมจิ" [ref=f3e1276] [cursor=pointer]:
+                  - img "อีโมจิ" [ref=f3e1282]
+                - generic [ref=f3e1283]:
+                  - generic [ref=f3e1284]:
+                    - generic [ref=f3e1285]: สื่อที่อัพโหลด
+                    - button "เพิ่มรายการอีก" [ref=f3e1288] [cursor=pointer]
+                  - list [ref=f3e1291]:
+                    - listitem [ref=f3e1292]:
+                      - generic [ref=f3e1294]:
+                        - img "line_nux_1.png" [ref=f3e1296]
+                        - button "แก้ไขรูปภาพ" [ref=f3e1298] [cursor=pointer]:
+                          - generic [ref=f3e1299]: แก้ไข
+                        - button "ลบรูปภาพออก" [ref=f3e1301] [cursor=pointer]
+                    - listitem [ref=f3e1304]:
+                      - generic [ref=f3e1306]:
+                        - img "line_nux_2.png" [ref=f3e1308]
+                        - button "แก้ไขรูปภาพ" [ref=f3e1310] [cursor=pointer]:
+                          - generic [ref=f3e1311]: แก้ไข
+                        - button "ลบรูปภาพออก" [ref=f3e1313] [cursor=pointer]
+                    - listitem [ref=f3e1316]:
+                      - generic [ref=f3e1318]:
+                        - img "line_nux_3.png" [ref=f3e1320]
+                        - button "แก้ไขรูปภาพ" [ref=f3e1322] [cursor=pointer]:
+                          - generic [ref=f3e1323]: แก้ไข
+                        - button "ลบรูปภาพออก" [ref=f3e1325] [cursor=pointer]
+                - generic [ref=f3e1329]:
+                  - generic [ref=f3e1330]:
+                    - button "รับข้อความบน Messenger" [ref=f3e1334] [cursor=pointer]:
+                      - generic [ref=f3e1335]: รับข้อความ
+                    - button "รับข้อความ WhatsApp" [ref=f3e1343] [cursor=pointer]
+                    - button "รับสายโทรเข้า" [ref=f3e1353] [cursor=pointer]
+                    - button "GIF" [disabled] [ref=f3e1363]
+                  - button [ref=f3e1371] [cursor=pointer]:
+                    - img "ถัดไป" [ref=f3e1373]
+                - generic [ref=f3e1374]:
+                  - generic [ref=f3e1375]: แชร์
+                  - generic [ref=f3e1379]:
+                    - button "กลุ่มเป้าหมายของโพสต์ สาธารณะ" [ref=f3e1385] [cursor=pointer]:
+                      - generic [ref=f3e1391]:
+                        - generic [ref=f3e1392]: กลุ่มเป้าหมายของโพสต์
+                        - generic [ref=f3e1394]: สาธารณะ
+                    - switch "เพิ่มป้าย AI" [ref=f3e1402] [cursor=pointer]:
+                      - generic [ref=f3e1404]:
+                        - generic [ref=f3e1409]:
+                          - generic [ref=f3e1410]: เพิ่มป้าย AI
+                          - generic [ref=f3e1414]:
+                            - text: เรากำหนดให้คุณติดป้ายกำกับเนื้อหาแบบสมจริงบางรายการที่สร้างด้วย AI
+                            - link "เรียนรู้เพิ่มเติมเกี่ยวกับการติดป้ายเนื้อหา AI" [ref=f3e1415]:
+                              - /url: https://www.facebook.com/help/7434563519957988/
+                              - text: เรียนรู้เพิ่มเติม
+                        - switch [aria-hidden] [ref=f3e1420]
+                    - button "แชร์ไปยังกลุ่ม เข้าถึงผู้คนได้มากขึ้นเมื่อคุณแชร์โพสต์ของคุณในกลุ่มที่เกี่ยวข้อง" [ref=f3e1424] [cursor=pointer]:
+                      - generic [ref=f3e1432]:
+                        - generic [ref=f3e1433]: แชร์ไปยังกลุ่ม
+                        - generic [ref=f3e1435]: เข้าถึงผู้คนได้มากขึ้นเมื่อคุณแชร์โพสต์ของคุณในกลุ่มที่เกี่ยวข้อง
+                    - button "การสร้างรายได้ สร้างรายได้จากเนื้อหาของคุณ" [ref=f3e1442] [cursor=pointer]:
+                      - generic [ref=f3e1449]:
+                        - generic [ref=f3e1450]: การสร้างรายได้
+                        - generic [ref=f3e1452]: สร้างรายได้จากเนื้อหาของคุณ
+                    - button "แชร์ไปยังสตอรี่ ปิด" [ref=f3e1460] [cursor=pointer]:
+                      - generic [ref=f3e1467]:
+                        - generic [ref=f3e1468]: แชร์ไปยังสตอรี่
+                        - generic [ref=f3e1470]: ปิด
+                    - switch "โปรโมทโพสต์" [ref=f3e1479] [cursor=pointer]:
+                      - generic [ref=f3e1481]:
+                        - generic [ref=f3e1487]:
+                          - generic [ref=f3e1488]: โปรโมทโพสต์
+                          - generic [ref=f3e1490]: คุณจะเลือกการตั้งค่าหลังจากคุณคลิก "โพสต์"
+                        - switch [aria-hidden] [ref=f3e1497]
+            - generic [ref=f3e1501]:
+              - button "บันทึกเป็นฉบับร่าง" [ref=f3e1504] [cursor=pointer]
+              - button "กำหนดเวลา" [ref=f3e1508] [cursor=pointer]
+              - button "โพสต์" [ref=f3e1513] [cursor=pointer]
+        - complementary "ตัวอย่างโพสต์" [ref=f3e1517]:
+          - generic [ref=f3e1524]:
+            - generic [ref=f3e1525]: ดูตัวอย่าง
+            - generic [ref=f3e1529]:
+              - generic:
+                - generic:
+                  - generic:
+                    - generic:
+                      - generic:
+                        - generic: Pksofttech
+                        - generic [ref=f3e1531]:
+                          - generic [ref=f3e1532]: เมื่อสักครู่
+                          - generic [ref=f3e1534]: ·
+                          - img "แชร์กับสาธารณะ" [ref=f3e1541]
+              - generic [ref=f3e1550]:
+                - group "สื่อที่แนบมา" [ref=f3e1551]:
+                  - generic [ref=f3e1552]:
+                    - img "line_nux_1.png" [ref=f3e1555]
+                    - img "line_nux_2.png" [ref=f3e1558]
+                    - img "line_nux_3.png" [ref=f3e1561]
+                - generic:
+                  - button "ลบไฟล์แนบโพสต์"
+              - generic [ref=f3e1563]:
+                - button "ถูกใจ" [disabled] [ref=f3e1565]
+                - button "ความคิดเห็น" [disabled] [ref=f3e1570]
+                - button "แชร์" [disabled] [ref=f3e1575]
+  - button "Choose File" [ref=f3e1106]
+  - generic:
+    - list

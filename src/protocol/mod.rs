@@ -20,6 +20,16 @@ pub struct LoginProfile {
     pub display_name: String,
 }
 
+/// Result of a chat list synchronization including per-source success flags so the bridge
+/// avoids overwriting local metadata when a partial upstream RPC fails.
+#[derive(Debug, Clone)]
+pub struct ChatSyncReport {
+    pub chats: Vec<ChatSummary>,
+    pub friends_ok: bool,
+    pub groups_ok: bool,
+    pub boxes_ok: bool,
+}
+
 /// Real-time protocol event pushed from the backend listener stream to the bridge worker.
 #[derive(Debug, Clone)]
 pub enum ProtocolEvent {
@@ -40,6 +50,7 @@ pub enum ProtocolEvent {
         reaction: Option<ReactionKind>,
     },
     ConnectionState(ConnectionState),
+    SyncRequired,
 }
 
 /// Abstract protocol backend decoupling the UI/bridge from the concrete LINE SDK.
@@ -54,6 +65,15 @@ pub trait LineBackend: Send + Sync {
     ) -> Result<LoginProfile>;
 
     async fn fetch_chats(&self) -> Result<Vec<ChatSummary>>;
+
+    async fn fetch_chats_with_status(&self) -> Result<ChatSyncReport> {
+        Ok(ChatSyncReport {
+            chats: self.fetch_chats().await?,
+            friends_ok: true,
+            groups_ok: true,
+            boxes_ok: true,
+        })
+    }
 
     async fn fetch_recent_messages(&self, chat_mid: &str, limit: usize)
         -> Result<Vec<ChatMessage>>;
@@ -99,6 +119,21 @@ pub trait LineBackend: Send + Sync {
 
     async fn download_image(&self, message_id: &str) -> Result<Vec<u8>> {
         self.download_media(message_id, false).await
+    }
+
+    async fn export_raw_media_meta(&self, _message_id: &str) -> Option<String> {
+        None
+    }
+
+    async fn import_raw_media_meta(&self, _message_id: &str, _raw_json: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn evict_raw_media_meta(&self, _message_id: &str) {}
+
+    /// Whether this backend requires persisted raw Thrift metadata to decrypt E2EE media.
+    fn requires_raw_media_meta_for_e2ee(&self) -> bool {
+        true
     }
 
     async fn mark_chat_read(&self, _chat_mid: &str, _last_message_id: &str) -> Result<()> {

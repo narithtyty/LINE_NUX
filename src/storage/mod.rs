@@ -1,3 +1,5 @@
+mod automation;
+mod management;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -5,10 +7,24 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::domain::{
     extract_flex_plain_text, format_call_label, ChatMessage, ChatSummary, ChatType, MessageContent,
-    MessageReaction, ReactionKind, ReadReceipt, SearchHit,
+    MessageReaction, PendingText, ReactionKind, ReadReceipt, SearchHit,
 };
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
+const FTS5_REBUILT_META_KEY: &str = "fts5_rebuilt_v1";
+const POST_MIGRATION_TRIGGERS_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS clear_unsent_bookmarks AFTER UPDATE OF is_unsent ON messages
+WHEN new.is_unsent = 1
+BEGIN
+    DELETE FROM saved_messages WHERE message_id = new.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS clear_unsent_reminders AFTER UPDATE OF is_unsent ON messages
+WHEN new.is_unsent = 1
+BEGIN
+    DELETE FROM automation_jobs WHERE kind = 'reminder' AND reference_id = new.id;
+END;
+"#;
 
 /// Local SQLite persistence layer for chats, messages, contacts, metadata, and FTS5 search.
 pub struct SqliteStore {
@@ -25,6 +41,8 @@ impl SqliteStore {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .context("failed to configure SQLite busy_timeout")?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .context("failed to enable WAL journal mode")?;
         conn.pragma_update(None, "synchronous", "NORMAL")
@@ -125,6 +143,26 @@ impl SqliteStore {
                     [],
                 )
                 .context("failed to migrate messages table with is_unsent column")?;
+        }
+
+        // Create triggers referencing migrated columns (`is_unsent`) only after ALTER TABLE migrations succeed.
+        self.conn
+            .execute_batch(POST_MIGRATION_TRIGGERS_SQL)
+            .context("failed to initialize post-migration SQLite triggers")?;
+
+        // One-time FTS5 rebuild for databases upgraded from schemas without trigram FTS5 rows.
+        if self.get_meta(FTS5_REBUILT_META_KEY)?.is_none() {
+            let has_messages: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages)",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_messages {
+                self.conn
+                    .execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')", [])
+                    .context("failed to rebuild FTS5 index during schema migration")?;
+            }
+            self.set_meta(FTS5_REBUILT_META_KEY, "1")?;
         }
 
         Ok(())
@@ -295,9 +333,12 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Insert or update a single message (idempotent on `id`).
-    pub fn upsert_message(&self, msg: &ChatMessage) -> Result<()> {
-        upsert_message_with_conn(&self.conn, msg)
+    /// Insert or update a single message atomically (idempotent on `id`).
+    pub fn upsert_message(&mut self, msg: &ChatMessage) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        upsert_message_with_conn(&tx, msg)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Insert or update a batch of messages atomically (idempotent on `id`).
@@ -343,28 +384,63 @@ impl SqliteStore {
             .map_err(Into::into)
     }
 
-    /// Mark a message as unsent, stripping its searchable text/extra payload and reactions,
-    /// and updating the parent chat's preview if it was the latest message in that chat.
+    /// Atomically mark a message as unsent inside a single SQLite transaction,
+    /// stripping its searchable text/extra payload, local media path, reactions,
+    /// and raw media cache, and updating the parent chat's preview if it was the
+    /// latest message in that chat.
     ///
-    /// Returns the parent `chat_mid` if the message existed locally.
-    pub fn mark_message_unsent(&self, message_id: &str) -> Result<Option<String>> {
-        let Some(chat_mid) = self.get_message_chat_mid(message_id)? else {
-            return Ok(None);
+    /// Returns `(Some(chat_mid), removed_media_paths)` if the message existed locally,
+    /// where `removed_media_paths` contains any previously stored `media_local_path`
+    /// and `extra_json["preview_local_path"]` for asynchronous disk cleanup.
+    pub fn mark_message_unsent_returning_media_paths(
+        &mut self,
+        message_id: &str,
+    ) -> Result<(Option<String>, Vec<PathBuf>)> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT chat_mid, media_local_path, extra_json FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((chat_mid, media_local_path, extra_json)) = row else {
+            return Ok((None, Vec::new()));
         };
 
-        self.conn.execute(
+        let mut media_paths = Vec::new();
+        if let Some(p) = media_local_path.filter(|s| !s.trim().is_empty()) {
+            media_paths.push(PathBuf::from(p));
+        }
+        if let Some(preview_p) = extra_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| {
+                v.get("preview_local_path")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+        {
+            media_paths.push(preview_p);
+        }
+
+        tx.execute(
             "UPDATE messages
-             SET is_unsent = 1, text_body = '', extra_json = NULL
+             SET is_unsent = 1, text_body = '', extra_json = NULL, media_local_path = NULL
              WHERE id = ?1",
             params![message_id],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM message_reactions WHERE message_id = ?1",
             params![message_id],
         )?;
+        tx.execute(
+            "DELETE FROM media_raw_cache WHERE message_id = ?1",
+            params![message_id],
+        )?;
 
-        let latest_id: Option<String> = self
-            .conn
+        let latest_id: Option<String> = tx
             .query_row(
                 "SELECT id FROM messages
                  WHERE chat_mid = ?1
@@ -376,7 +452,7 @@ impl SqliteStore {
             .optional()?;
 
         if latest_id.as_deref() == Some(message_id) {
-            self.conn.execute(
+            tx.execute(
                 "UPDATE chats
                  SET last_message_preview = 'ยกเลิกข้อความแล้ว'
                  WHERE chat_mid = ?1",
@@ -384,7 +460,16 @@ impl SqliteStore {
             )?;
         }
 
-        Ok(Some(chat_mid))
+        tx.commit()?;
+        Ok((Some(chat_mid), media_paths))
+    }
+
+    /// Mark a message as unsent, stripping its searchable text/extra payload and reactions,
+    /// and updating the parent chat's preview if it was the latest message in that chat.
+    ///
+    /// Returns the parent `chat_mid` if the message existed locally.
+    pub fn mark_message_unsent(&mut self, message_id: &str) -> Result<Option<String>> {
+        Ok(self.mark_message_unsent_returning_media_paths(message_id)?.0)
     }
 
     /// Insert or update a user's reaction on `message_id`.
@@ -504,22 +589,22 @@ impl SqliteStore {
         Ok(messages)
     }
 
-    /// Record the cached local file path for a downloaded media message.
+    /// Record the cached local file path for a downloaded media message (ignored if unsent).
     pub fn update_media_local_path(&self, message_id: &str, path: &Path) -> Result<()> {
         let path_str = path.to_string_lossy();
         self.conn.execute(
-            "UPDATE messages SET media_local_path = ?1 WHERE id = ?2",
+            "UPDATE messages SET media_local_path = ?1 WHERE id = ?2 AND is_unsent = 0",
             params![path_str.as_ref(), message_id],
         )?;
         Ok(())
     }
 
-    /// Record the cached video thumbnail preview path inside `extra_json` for `message_id`.
+    /// Record the cached video thumbnail preview path inside `extra_json` for `message_id` (ignored if unsent).
     pub fn update_video_preview_path(&self, message_id: &str, preview_path: &Path) -> Result<()> {
         let existing_raw: Option<String> = self
             .conn
             .query_row(
-                "SELECT extra_json FROM messages WHERE id = ?1",
+                "SELECT extra_json FROM messages WHERE id = ?1 AND is_unsent = 0",
                 params![message_id],
                 |row| row.get(0),
             )
@@ -539,7 +624,7 @@ impl SqliteStore {
         let serialized = serde_json::Value::Object(obj).to_string();
 
         self.conn.execute(
-            "UPDATE messages SET extra_json = ?1 WHERE id = ?2",
+            "UPDATE messages SET extra_json = ?1 WHERE id = ?2 AND is_unsent = 0",
             params![serialized, message_id],
         )?;
         Ok(())
@@ -552,6 +637,85 @@ impl SqliteStore {
             "UPDATE chats SET avatar_local_path = ?1 WHERE chat_mid = ?2",
             params![path_str.as_ref(), chat_mid],
         )?;
+        Ok(())
+    }
+
+    /// Persist serialized raw Thrift metadata for a media message (used for E2EE downloads across restarts).
+    /// Silently ignores messages that are already marked as unsent.
+    pub fn upsert_raw_media_meta(&self, message_id: &str, raw_json: &str) -> Result<()> {
+        if message_id.trim().is_empty() || raw_json.trim().is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO media_raw_cache (message_id, raw_json)
+             SELECT ?1, ?2
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM messages WHERE id = ?1 AND is_unsent = 1
+             )
+             ON CONFLICT(message_id) DO UPDATE SET raw_json = excluded.raw_json",
+            params![message_id, raw_json],
+        )?;
+        Ok(())
+    }
+
+    /// Retrieve persisted raw Thrift metadata for a media message if available.
+    pub fn get_raw_media_meta(&self, message_id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT raw_json FROM media_raw_cache WHERE message_id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Clear all persisted local cache paths (media files, avatars, and video previews)
+    /// while preserving unrelated metadata in `extra_json` (e.g. `duration_ms`, `file_name`, `file_size`).
+    pub fn clear_all_media_paths(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE messages SET media_local_path = NULL WHERE media_local_path IS NOT NULL",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE chats SET avatar_local_path = NULL WHERE avatar_local_path IS NOT NULL",
+            [],
+        )?;
+
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, extra_json FROM messages
+                 WHERE extra_json IS NOT NULL AND extra_json LIKE '%preview_local_path%'",
+            )?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut out = Vec::new();
+            for item in mapped {
+                out.push(item?);
+            }
+            out
+        };
+
+        for (id, raw) in rows {
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if let Some(obj) = val.as_object_mut() {
+                if obj.remove("preview_local_path").is_some() {
+                    let next: Option<String> = if obj.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::Value::Object(obj.clone()).to_string())
+                    };
+                    tx.execute(
+                        "UPDATE messages SET extra_json = ?1 WHERE id = ?2",
+                        params![next, id],
+                    )?;
+                }
+            }
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -674,17 +838,249 @@ impl SqliteStore {
             .map_err(Into::into)
     }
 
-    /// Delete all persisted application data (used on logout).
+    pub fn chat_tools(&self, account: &str) -> Result<crate::domain::ChatTools> {
+        match self.get_meta(&format!("chat_tools_v1:{account}"))? {
+            Some(data) => Ok(serde_json::from_str(&data)?),
+            None => Ok(Default::default()),
+        }
+    }
+
+    pub fn save_chat_tools(&self, account: &str, tools: &crate::domain::ChatTools) -> Result<()> {
+        self.set_meta(
+            &format!("chat_tools_v1:{account}"),
+            &serde_json::to_string(tools)?,
+        )
+    }
+
+    pub fn set_saved_message(&self, account: &str, id: &str, saved: bool) -> Result<()> {
+        if saved {
+            let changed = self.conn.execute(
+                "INSERT INTO saved_messages(account,message_id)
+                 SELECT ?1,id FROM messages WHERE id=?2 AND is_unsent=0
+                 ON CONFLICT(account,message_id) DO UPDATE SET message_id=excluded.message_id",
+                params![account, id],
+            )?;
+            anyhow::ensure!(changed > 0, "ไม่พบข้อความต้นฉบับ");
+        } else {
+            self.conn.execute(
+                "DELETE FROM saved_messages WHERE account=?1 AND message_id=?2",
+                params![account, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn saved_messages(&self, account: &str) -> Result<Vec<SearchHit>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.chat_mid, COALESCE(NULLIF(c.name, ''), m.chat_mid),
+                    m.text_body, m.created_at, m.content_type
+             FROM saved_messages s JOIN messages m ON s.message_id=m.id
+             LEFT JOIN chats c ON m.chat_mid=c.chat_mid
+             WHERE s.account=?1 AND m.is_unsent=0 ORDER BY s.rowid DESC",
+        )?;
+        let hits = stmt.query_map([account], |row| {
+            let text: String = row.get(3)?;
+            Ok(SearchHit {
+                message_id: row.get(0)?,
+                chat_mid: row.get(1)?,
+                chat_name: row.get(2)?,
+                snippet: if text.is_empty() {
+                    format!("[{}]", row.get::<_, String>(5)?)
+                } else {
+                    text.chars().take(160).collect()
+                },
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(hits.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_draft(&self, account: &str, mid: &str, text: &str) -> Result<()> {
+        if text.is_empty() {
+            self.conn.execute(
+                "DELETE FROM chat_drafts WHERE account=?1 AND chat_mid=?2",
+                params![account, mid],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO chat_drafts VALUES (?1,?2,?3)",
+                params![account, mid, text],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn drafts(&self, account: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT chat_mid, body FROM chat_drafts WHERE account=?1")?;
+        let rows = stmt.query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn enqueue_text(
+        &mut self,
+        account: &str,
+        mid: &str,
+        text: &str,
+        reply: Option<&str>,
+    ) -> Result<PendingText> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO text_outbox(account,chat_mid,body,reply_id) VALUES (?1,?2,?3,?4)",
+            params![account, mid, text, reply],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "DELETE FROM chat_drafts WHERE account=?1 AND chat_mid=?2",
+            params![account, mid],
+        )?;
+        tx.commit()?;
+        Ok(PendingText {
+            id,
+            chat_mid: mid.into(),
+            text: text.into(),
+            reply_to_message_id: reply.map(str::to_owned),
+            sending: true,
+        })
+    }
+
+    pub fn recover_outbox(&self, account: &str) -> Result<Vec<PendingText>> {
+        // An interrupted RPC has an unknown outcome. Never resend it automatically.
+        self.conn.execute(
+            "UPDATE text_outbox SET sending=0 WHERE account=?1",
+            [account],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id,chat_mid,body,reply_id FROM text_outbox WHERE account=?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([account], |r| {
+            Ok(PendingText {
+                id: r.get(0)?,
+                chat_mid: r.get(1)?,
+                text: r.get(2)?,
+                reply_to_message_id: r.get(3)?,
+                sending: false,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn claim_retry(&self, account: &str, id: i64) -> Result<Option<PendingText>> {
+        Ok(self.conn.query_row("UPDATE text_outbox SET sending=1 WHERE account=?1 AND id=?2 AND sending=0 RETURNING chat_mid,body,reply_id",
+            params![account,id], |r| Ok(PendingText {id, chat_mid:r.get(0)?, text:r.get(1)?, reply_to_message_id:r.get(2)?, sending:true})).optional()?)
+    }
+
+    pub fn release_text(&self, account: &str, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE text_outbox SET sending=0 WHERE account=?1 AND id=?2",
+            params![account, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_text(&self, account: &str, id: i64, confirmed: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM text_outbox WHERE account=?1 AND id=?2 AND (sending=0 OR ?3)",
+            params![account, id, confirmed],
+        )? > 0)
+    }
+
+    pub fn message_context(&self, mid: &str, id: &str) -> Result<Vec<ChatMessage>> {
+        let Some(target) = self
+            .get_message_by_id(id)?
+            .filter(|m| m.chat_mid == mid && !m.is_unsent)
+        else {
+            return Ok(Vec::new());
+        };
+        // Use the ID to disambiguate messages sharing a timestamp.
+        let mut stmt = self.conn.prepare(
+            "WITH nearby AS (
+                SELECT id FROM (SELECT id FROM messages WHERE chat_mid=?1 AND (created_at,id)<(?2,?3)
+                    ORDER BY created_at DESC,id DESC LIMIT 20)
+                UNION ALL
+                SELECT id FROM (SELECT id FROM messages WHERE chat_mid=?1 AND (created_at,id)>=(?2,?3)
+                    ORDER BY created_at,id LIMIT 21)
+            )
+            SELECT id,chat_mid,sender_mid,sender_name,is_outgoing,content_type,text_body,media_local_path,
+                   sticker_package_id,sticker_id,created_at,is_e2ee,extra_json,reply_to_message_id,is_unsent
+            FROM messages WHERE id IN nearby ORDER BY created_at,id")?;
+        let rows = stmt.query_map(params![mid, target.created_at, id], map_message_row)?;
+        let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for msg in &mut messages {
+            msg.reactions = self.list_message_reactions(&msg.id)?;
+        }
+        Ok(messages)
+    }
+
+    /// Only reuse a legacy database when its account evidence is unambiguous.
+    pub(crate) fn bind_legacy_owner(&mut self, mid: &str) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("CREATE TABLE IF NOT EXISTS legacy_owner (id INTEGER PRIMARY KEY CHECK(id=1), mid TEXT NOT NULL)", [])?;
+        let owner: Option<String> = tx
+            .query_row("SELECT mid FROM legacy_owner WHERE id=1", [], |r| r.get(0))
+            .optional()?;
+        if let Some(owner) = owner {
+            return Ok(owner == mid);
+        }
+        let (owners, matched): (i64,bool) = tx.query_row(
+            "SELECT count(*), coalesce(max(account=?1),0) FROM (
+                SELECT account FROM chat_drafts UNION SELECT account FROM text_outbox
+                UNION SELECT account FROM saved_messages UNION SELECT account FROM automation_jobs
+                UNION SELECT account FROM reply_cooldowns UNION SELECT sender_mid FROM messages WHERE is_outgoing=1
+                UNION SELECT substr(key,instr(key,':')+1) FROM app_meta
+                    WHERE key GLOB 'chat_tools_v1:*' OR key GLOB 'automation_v1:*'
+            )", [mid], |row| Ok((row.get(0)?,row.get(1)?)))?;
+        if owners != 1 || !matched {
+            return Ok(false);
+        }
+        tx.execute("INSERT INTO legacy_owner VALUES(1,?1)", [mid])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Clear account content on logout while preserving any legacy owner binding.
     pub fn clear_all(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM automation_jobs", [])?;
+        tx.execute("DELETE FROM reply_cooldowns", [])?;
+        tx.execute("DELETE FROM chat_drafts", [])?;
+        tx.execute("DELETE FROM text_outbox", [])?;
         tx.execute("DELETE FROM message_reactions", [])?;
         tx.execute("DELETE FROM read_receipts", [])?;
+        tx.execute("DELETE FROM media_raw_cache", [])?;
         tx.execute("DELETE FROM messages", [])?;
         tx.execute("DELETE FROM chats", [])?;
         tx.execute("DELETE FROM contacts", [])?;
         tx.execute("DELETE FROM app_meta", [])?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+fn infer_chat_type_str(chat_mid: &str) -> &'static str {
+    if chat_mid.starts_with('c') {
+        "group"
+    } else if chat_mid.starts_with('r') {
+        "room"
+    } else {
+        "user"
+    }
+}
+
+fn is_newer_read_receipt(
+    new_id: &str,
+    new_read_at: i64,
+    old_id: &str,
+    old_read_at: i64,
+) -> bool {
+    match (new_id.parse::<i64>(), old_id.parse::<i64>()) {
+        (Ok(new_num), Ok(old_num)) => {
+            new_num > old_num || (new_num == old_num && new_read_at > old_read_at)
+        }
+        _ => new_read_at >= old_read_at,
     }
 }
 
@@ -695,13 +1091,33 @@ fn upsert_read_receipt_with_conn(conn: &Connection, receipt: &ReadReceipt) -> Re
     {
         return Ok(());
     }
+    let existing: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT last_read_message_id, read_at
+             FROM read_receipts
+             WHERE chat_mid = ?1 AND reader_mid = ?2",
+            params![receipt.chat_mid, receipt.reader_mid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((old_id, old_read_at)) = existing {
+        if !is_newer_read_receipt(
+            &receipt.last_read_message_id,
+            receipt.read_at,
+            &old_id,
+            old_read_at,
+        ) {
+            return Ok(());
+        }
+    }
+    let inferred_type = infer_chat_type_str(&receipt.chat_mid);
     conn.execute(
         "INSERT OR IGNORE INTO chats (
              chat_mid, name, chat_type, last_message_preview, last_message_at,
              unread_count, is_e2ee_enabled
          )
-         VALUES (?1, ?1, 'user', '', 0, 0, 0)",
-        params![receipt.chat_mid],
+         VALUES (?1, ?1, ?2, '', 0, 0, 0)",
+        params![receipt.chat_mid, inferred_type],
     )?;
     conn.execute(
         "INSERT INTO read_receipts (chat_mid, reader_mid, last_read_message_id, read_at)
@@ -764,13 +1180,22 @@ fn upsert_chat_with_conn(conn: &Connection, chat: &ChatSummary) -> Result<()> {
              avatar_url = COALESCE(excluded.avatar_url, chats.avatar_url),
              avatar_local_path = COALESCE(excluded.avatar_local_path, chats.avatar_local_path),
              last_message_preview = CASE
-                 WHEN excluded.last_message_at >= chats.last_message_at
+                 WHEN excluded.last_message_at > chats.last_message_at
+                 THEN excluded.last_message_preview
+                 WHEN excluded.last_message_at = chats.last_message_at
+                      AND chats.last_message_preview = 'ยกเลิกข้อความแล้ว'
+                 THEN chats.last_message_preview
+                 WHEN excluded.last_message_at = chats.last_message_at
+                      AND excluded.last_message_preview = '[ไฟล์]'
+                      AND chats.last_message_preview LIKE '[ไฟล์] %'
+                 THEN chats.last_message_preview
+                 WHEN excluded.last_message_at = chats.last_message_at
                  THEN excluded.last_message_preview
                  ELSE chats.last_message_preview
              END,
              last_message_at = MAX(chats.last_message_at, excluded.last_message_at),
              unread_count = excluded.unread_count,
-             is_e2ee_enabled = excluded.is_e2ee_enabled,
+             is_e2ee_enabled = MAX(chats.is_e2ee_enabled, excluded.is_e2ee_enabled),
              is_muted = excluded.is_muted,
              is_favorite = excluded.is_favorite",
         params![
@@ -793,16 +1218,26 @@ fn upsert_chat_with_conn(conn: &Connection, chat: &ChatSummary) -> Result<()> {
 fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> {
     // Ensure a parent chat row exists to satisfy foreign key integrity even if
     // a real-time message arrives before the chat list finishes syncing.
-    let preview = msg.content.preview_text();
+    let mut preview = msg.content.preview_text();
+    let initial_chat_type = infer_chat_type_str(&msg.chat_mid);
+    let initial_chat_name = if initial_chat_type == "user" {
+        msg.sender_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&msg.chat_mid)
+    } else {
+        &msg.chat_mid
+    };
     conn.execute(
         "INSERT OR IGNORE INTO chats (
              chat_mid, name, chat_type, last_message_preview, last_message_at,
              unread_count, is_e2ee_enabled
          )
-         VALUES (?1, ?2, 'user', ?3, ?4, 0, ?5)",
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
         params![
             msg.chat_mid,
-            msg.sender_name.as_deref().unwrap_or(&msg.chat_mid),
+            initial_chat_name,
+            initial_chat_type,
             preview,
             msg.created_at,
             i64::from(msg.is_e2ee),
@@ -882,13 +1317,40 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
             local_path,
             ..
         } => {
+            let (effective_file_name, effective_file_size) =
+                if file_name.trim().is_empty() || *file_size == 0 {
+                    if let Some((old_name, old_size)) = existing_file_meta(conn, &msg.id) {
+                        let name = if file_name.trim().is_empty() && !old_name.trim().is_empty() {
+                            old_name
+                        } else {
+                            file_name.clone()
+                        };
+                        let size = if *file_size == 0 && old_size > 0 {
+                            old_size
+                        } else {
+                            *file_size
+                        };
+                        (name, size)
+                    } else {
+                        (file_name.clone(), *file_size)
+                    }
+                } else {
+                    (file_name.clone(), *file_size)
+                };
+            preview = MessageContent::File {
+                message_id: msg.id.clone(),
+                file_name: effective_file_name.clone(),
+                file_size: effective_file_size,
+                local_path: None,
+            }
+            .preview_text();
             let extra = serde_json::json!({
-                "file_name": file_name,
-                "file_size": file_size,
+                "file_name": effective_file_name,
+                "file_size": effective_file_size,
             })
             .to_string();
             (
-                file_name.clone(),
+                effective_file_name,
                 local_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 None,
                 None,
@@ -951,13 +1413,25 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
         MessageContent::Unsupported(desc) => (desc.clone(), None, None, None, None),
     };
 
-    let effective_text_body = if msg.is_unsent {
+    let already_unsent = existing_is_unsent(conn, &msg.id);
+    let effectively_unsent = msg.is_unsent || already_unsent;
+
+    let effective_text_body = if effectively_unsent {
         String::new()
     } else {
         text_body
     };
-    let effective_extra_json = if msg.is_unsent { None } else { extra_json };
-    let effective_preview = if msg.is_unsent {
+    let effective_media_local_path = if effectively_unsent {
+        None
+    } else {
+        media_local_path
+    };
+    let effective_extra_json = if effectively_unsent {
+        None
+    } else {
+        extra_json
+    };
+    let effective_preview = if effectively_unsent {
         "ยกเลิกข้อความแล้ว".to_string()
     } else {
         preview
@@ -987,7 +1461,10 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
                  THEN messages.text_body
                  ELSE excluded.text_body
              END,
-             media_local_path = COALESCE(excluded.media_local_path, messages.media_local_path),
+             media_local_path = CASE
+                 WHEN messages.is_unsent != 0 OR excluded.is_unsent != 0 THEN NULL
+                 ELSE COALESCE(excluded.media_local_path, messages.media_local_path)
+             END,
              sticker_package_id = CASE
                  WHEN excluded.content_type = 'unsupported' AND messages.content_type != 'unsupported'
                  THEN messages.sticker_package_id
@@ -1016,7 +1493,7 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
             i64::from(msg.is_outgoing),
             content_type,
             effective_text_body,
-            media_local_path,
+            effective_media_local_path,
             sticker_package_id,
             sticker_id,
             effective_extra_json,
@@ -1027,7 +1504,7 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
         ],
     )?;
 
-    if !msg.is_unsent && !msg.reactions.is_empty() {
+    if !effectively_unsent && !msg.reactions.is_empty() {
         for reaction in &msg.reactions {
             if !reaction.reactor_mid.trim().is_empty() {
                 conn.execute(
@@ -1067,6 +1544,46 @@ fn upsert_message_with_conn(conn: &Connection, msg: &ChatMessage) -> Result<()> 
     )?;
 
     Ok(())
+}
+
+fn existing_is_unsent(conn: &Connection, message_id: &str) -> bool {
+    conn.query_row(
+        "SELECT is_unsent FROM messages WHERE id = ?1",
+        params![message_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|v| v != 0)
+}
+
+fn existing_file_meta(conn: &Connection, message_id: &str) -> Option<(String, u64)> {
+    let (extra_raw, text_body): (Option<String>, String) = conn
+        .query_row(
+            "SELECT extra_json, text_body FROM messages WHERE id = ?1 AND content_type = 'file'",
+            params![message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    let extra_val = extra_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let file_name = extra_val
+        .as_ref()
+        .and_then(|v| v.get("file_name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(text_body);
+    let file_size = extra_val
+        .as_ref()
+        .and_then(|v| v.get("file_size"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Some((file_name, file_size))
 }
 
 fn existing_video_preview_path(conn: &Connection, message_id: &str) -> Option<String> {
@@ -1471,7 +1988,7 @@ mod tests {
 
     #[test]
     fn update_media_local_path_persists_path() -> Result<()> {
-        let store = SqliteStore::open_in_memory()?;
+        let mut store = SqliteStore::open_in_memory()?;
         store.upsert_chat(&sample_chat("c1", "Alice", 100))?;
         store.upsert_message(&ChatMessage {
             id: "img_1".to_string(),
@@ -1532,7 +2049,7 @@ mod tests {
     #[test]
     fn message_upsert_updates_chat_preview_only_when_newer_and_avatar_path_persists() -> Result<()>
     {
-        let store = SqliteStore::open_in_memory()?;
+        let mut store = SqliteStore::open_in_memory()?;
         let mut chat = sample_chat("c1", "น้องมิ้นท์", 200);
         chat.is_e2ee_enabled = false;
         store.upsert_chat(&chat)?;
@@ -1562,7 +2079,7 @@ mod tests {
 
     #[test]
     fn upsert_chat_upgrades_uid_placeholder_and_never_downgrades_resolved_name() -> Result<()> {
-        let store = SqliteStore::open_in_memory()?;
+        let mut store = SqliteStore::open_in_memory()?;
 
         // Start with UID placeholder name
         store.upsert_chat(&sample_chat("u12345", "u12345", 100))?;
@@ -1804,7 +2321,7 @@ mod tests {
         }
 
         // Opening via SqliteStore::open must run init_schema() and add `extra_json` safely.
-        let store = SqliteStore::open(&db_path)?;
+        let mut store = SqliteStore::open(&db_path)?;
         let existing = store.list_messages_paged("c1", None, 10)?;
         assert_eq!(existing.len(), 1);
         assert_eq!(
@@ -1937,7 +2454,7 @@ mod tests {
 
     #[test]
     fn upsert_message_never_overwrites_real_message_with_undecrypted_unsupported_echo() -> Result<()> {
-        let store = SqliteStore::open_in_memory()?;
+        let mut store = SqliteStore::open_in_memory()?;
         store.upsert_chat(&sample_chat("c_e2ee", "น้องมิ้นท์", 100))?;
 
         let real_text = ChatMessage {
@@ -2258,6 +2775,921 @@ mod tests {
 
         let single = store.get_chat("c_new")?.context("c_new should exist")?;
         assert!(single.is_muted);
+
+        Ok(())
+    }
+
+    #[test]
+    fn drafts_and_interrupted_text_survive_restart_without_automatic_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("draft.db");
+        let mut s = SqliteStore::open(&db)?;
+        s.save_draft("me", "a", "ร่าง")?;
+        s.save_draft("me", "b", " ข้อความ\n 2 ")?;
+        s.save_draft("other", "b", "private")?;
+        let item = s.enqueue_text("me", "a", "ร่าง", Some("original"))?;
+        drop(s);
+        let mut s = SqliteStore::open(&db)?;
+        assert_eq!(s.drafts("me")?, vec![("b".into(), " ข้อความ\n 2 ".into())]);
+        assert!(s.recover_outbox("other")?.is_empty());
+        let recovered = s.recover_outbox("me")?;
+        assert_eq!(recovered.len(), 1);
+        assert!(!recovered[0].sending);
+        assert!(s.claim_retry("other", item.id)?.is_none());
+        assert_eq!(s.claim_retry("me", item.id)?, Some(item.clone()));
+        assert!(s.claim_retry("me", item.id)?.is_none());
+        assert!(!s.remove_text("me", item.id, false)?);
+        s.release_text("me", item.id)?;
+        assert!(s.remove_text("me", item.id, false)?);
+        s.save_draft("me", "b", "")?;
+        assert!(s.drafts("me")?.is_empty());
+        s.enqueue_text("me", "c", "pending", None)?;
+        s.clear_all()?;
+        assert!(s.drafts("other")?.is_empty());
+        assert!(s.recover_outbox("me")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn search_context_reaches_beyond_latest_page_and_breaks_timestamp_ties() -> Result<()> {
+        let mut s = SqliteStore::open_in_memory()?;
+        let messages: Vec<_> = (0..120)
+            .map(|i| {
+                sample_text_msg(
+                    &format!("m{i:03}"),
+                    "a",
+                    if i == 25 { "ค้นหา" } else { "hello" },
+                    100,
+                )
+            })
+            .collect();
+        s.upsert_messages(&messages)?;
+        let hit = s.search_messages("ค้นหา", 1)?.remove(0);
+        assert!(!s
+            .list_messages_paged("a", None, 50)?
+            .iter()
+            .any(|m| m.id == hit.message_id));
+        let context = s.message_context("a", &hit.message_id)?;
+        assert_eq!(context.len(), 41);
+        assert_eq!(context[20].id, "m025");
+        assert_eq!(context[0].id, "m005");
+        assert!(s.message_context("b", &hit.message_id)?.is_empty());
+        s.mark_message_unsent(&hit.message_id)?;
+        assert!(s.message_context("a", &hit.message_id)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_messages_are_references_and_respect_unsend() -> Result<()> {
+        let mut store = SqliteStore::open_in_memory()?;
+        store.upsert_message(&sample_text_msg("id", "chat", "สวัสดี", 100))?;
+        for _ in 0..2 {
+            store.set_saved_message("me", "id", true)?;
+        }
+        assert_eq!(store.saved_messages("me")?.len(), 1);
+        assert_eq!(store.saved_messages("me")?[0].snippet, "สวัสดี");
+        assert!(store.saved_messages("other")?.is_empty());
+        store.set_saved_message("me", "id", false)?;
+        assert!(store.saved_messages("me")?.is_empty());
+        assert!(store.get_message_by_id("id")?.is_some());
+        store.set_saved_message("me", "id", true)?;
+        store.mark_message_unsent("id")?;
+        assert!(store.saved_messages("me")?.is_empty());
+        assert!(store.set_saved_message("me", "id", true).is_err());
+        store.clear_all()?;
+        Ok(())
+    }
+
+    #[test]
+    fn chat_tools_survive_restart_and_clear_on_logout() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("tools.db");
+        let mut data = crate::domain::ChatTools::default();
+        data.folders
+            .entry("ลูกค้า".into())
+            .or_default()
+            .insert("a".into());
+        data.folders
+            .entry("งาน".into())
+            .or_default()
+            .insert("a".into());
+        data.replies.insert("ตอบ".into(), "รับทราบครับ".into());
+        SqliteStore::open(&path)?.save_chat_tools("me", &data)?;
+        let mut store = SqliteStore::open(&path)?;
+        assert_eq!(store.chat_tools("me")?, data);
+        assert_eq!(store.chat_tools("other")?, Default::default());
+        store.clear_all()?;
+        assert_eq!(store.chat_tools("me")?, Default::default());
+        Ok(())
+    }
+
+    #[test]
+    fn management_filter_combines_sender_date_type_and_keyset() -> Result<()> {
+        use crate::domain::{MessageFilter, PAGE};
+        let mut store = SqliteStore::open_in_memory()?;
+        let messages: Vec<_> = (0..60)
+            .map(|i| sample_text_msg(&format!("id{i:02}"), "a", "ราคา 100%", 10))
+            .collect();
+        store.upsert_messages(&messages)?;
+        store.upsert_message(&sample_text_msg("other", "b", "ราคา", 10))?;
+        store.upsert_message(&sample_text_msg("later", "a", "ราคา", 11))?;
+        store.mark_message_unsent("id00")?;
+        let mut f = MessageFilter {
+            query: "ราคา".into(),
+            room: Some("a".into()),
+            sender: "som".into(),
+            kind: "text".into(),
+            from: Some(10),
+            until: Some(11),
+            ..Default::default()
+        };
+        let first = store.browse_messages(&f)?;
+        assert_eq!(first.len(), PAGE + 1);
+        assert_eq!(first[0].id, "id59");
+        f.before = Some((10, first[PAGE - 1].id.clone()));
+        let next = store.browse_messages(&f)?;
+        assert_eq!(next.len(), 59 - PAGE);
+        assert_eq!(next[0].id, first[PAGE].id);
+        f.before = None;
+        f.sender = "missing".into();
+        assert!(store.browse_messages(&f)?.is_empty());
+        f.sender.clear();
+        f.query = "%".into();
+        f.room = None;
+        f.until = None;
+        assert!(store
+            .browse_messages(&f)?
+            .iter()
+            .all(|m| m.chat_mid == "a" && m.created_at == 10));
+        f.gallery = true;
+        f.kind.clear();
+        f.query.clear();
+        assert!(store.browse_messages(&f)?.is_empty());
+        let mut file = sample_text_msg("bill", "a", "", 10);
+        file.content = MessageContent::File {
+            message_id: "bill".into(),
+            file_name: "ใบเสร็จ.pdf".into(),
+            file_size: 123,
+            local_path: None,
+        };
+        store.upsert_message(&file)?;
+        f.query = "ใบเสร็จ".into();
+        assert_eq!(store.browse_messages(&f)?[0].id, "bill");
+        Ok(())
+    }
+
+    #[test]
+    fn export_escapes_markup_omits_unsent_and_never_overwrites() -> Result<()> {
+        use crate::domain::ExportFormat;
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("db");
+        let mut store = SqliteStore::open(&db)?;
+        store.upsert_chat(&sample_chat("a", "<ลูกค้า>", 10))?;
+        store.upsert_message(&sample_text_msg("2", "a", "<script>alert(1)</script>", 12))?;
+        store.upsert_message(&sample_text_msg("1", "a", "สวัสดี", 11))?;
+        store.upsert_message(&sample_text_msg("3", "a", "secret", 13))?;
+        store.mark_message_unsent("3")?;
+        store.upsert_message(&sample_text_msg("4", "b", "other-room", 14))?;
+        let reader = SqliteStore::open_read_only(&db)?;
+        for fmt in [ExportFormat::Text, ExportFormat::Json, ExportFormat::Html] {
+            let file = tmp.path().join(fmt.extension());
+            assert_eq!(reader.export_chat("a", fmt, &file)?, 2);
+            let text = std::fs::read_to_string(&file)?;
+            assert!(!text.contains("secret") && !text.contains("other-room"));
+            assert!(text.find("สวัสดี").unwrap() < text.find("alert").unwrap());
+            if fmt == ExportFormat::Html {
+                assert!(!text.contains("<script>") && text.contains("&lt;script&gt;"));
+            }
+            if fmt == ExportFormat::Json {
+                let data: serde_json::Value = serde_json::from_str(&text)?;
+                assert_eq!(data["messages"][0]["text"], "สวัสดี");
+            }
+            assert!(reader.export_chat("a", fmt, &file).is_err());
+            assert_eq!(text, std::fs::read_to_string(file)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automation_restarts_ordered_preserving_drafts_and_uncertain_sends() -> Result<()> {
+        use crate::domain::automation::*;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("automation.db");
+        let mut s = SqliteStore::open(&path)?;
+        s.upsert_chat(&sample_chat("a", "A", 1))?;
+        let schedule = |due| Change::Schedule {
+            chat_mid: "a".into(),
+            body: "later".into(),
+            due,
+        };
+        assert!(s.change_automation("me", schedule(1), 1).is_err());
+        s.change_automation("me", schedule(30), 1)?;
+        s.queue_offline("me", "a", "first", Some("original"), 10)?;
+        s.save_draft("me", "a", "new")?;
+        assert!(s.automation("other")?.jobs.is_empty());
+        assert!(s.take_due("me", 40, false, true)?.is_none());
+        drop(s);
+        let mut s = SqliteStore::open(&path)?;
+        let first = s.take_due("me", 20, true, true)?.unwrap().pending.unwrap();
+        assert_eq!(first.reply_to_message_id.as_deref(), Some("original"));
+        assert!(s.take_due("me", 40, true, true)?.is_none());
+        s.remove_text("me", first.id, true)?;
+        assert!(s.take_due("me", 29, true, true)?.is_none());
+        let item = s.take_due("me", 30, true, true)?.unwrap().pending.unwrap();
+        assert_eq!(item.text, "later");
+        assert_eq!(s.drafts("me")?[0].1, "new");
+        drop(s);
+        let mut s = SqliteStore::open(&path)?;
+        assert!(!s.recover_outbox("me")?[0].sending);
+        assert!(s.take_due("me", 50, true, true)?.is_none());
+        s.change_automation("me", schedule(80), 50)?;
+        let id = s.automation("me")?.jobs[0].id;
+        assert!(s
+            .change_automation("other", Change::Remove(id), 60)
+            .is_err());
+        s.change_automation("me", Change::Remove(id), 60)?;
+        assert!(s.take_due("me", 100, true, true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn automation_reminder_fires_once_offline_and_unsend_removes_it() -> Result<()> {
+        use crate::domain::automation::*;
+        let mut s = SqliteStore::open_in_memory()?;
+        s.upsert_chat(&sample_chat("a", "A", 1))?;
+        s.upsert_message(&sample_text_msg("id", "a", "hello", 1))?;
+        let change = Change::Remind {
+            chat_mid: "a".into(),
+            message_id: "id".into(),
+            due: 10,
+        };
+        s.change_automation("me", change.clone(), 2)?;
+        // When deliver_reminders is false (quiet/concealed), reminder stays pending and unfired.
+        assert!(s.take_due("me", 10, false, false)?.is_none());
+        assert!(!s.automation("me")?.jobs[0].fired);
+        // Once deliver_reminders is true, it fires once.
+        assert_eq!(s.take_due("me", 10, false, true)?.unwrap().reminders, vec!["a"]);
+        assert!(s.take_due("me", 11, true, true)?.is_none());
+        assert!(s.automation("me")?.jobs[0].fired);
+        s.mark_message_unsent("id")?;
+        assert!(s.automation("me")?.jobs.is_empty());
+        assert!(s.change_automation("me", change, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn automation_reply_filters_and_cooldown_survive_restart() -> Result<()> {
+        use crate::domain::automation::*;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("reply.db");
+        let mut s = SqliteStore::open(&path)?;
+        let mut group = sample_chat("group", "G", 1);
+        group.chat_type = ChatType::Group;
+        s.upsert_chat(&group)?;
+        s.upsert_chat(&sample_chat("u_sender", "A", 1))?;
+        let rule = |mid: &str| Change::Reply {
+            chat_mid: mid.into(),
+            rule: Some(ReplyRule {
+                keyword: "Hello".into(),
+                text: "away".into(),
+            }),
+        };
+        assert!(s.change_automation("me", rule("group"), 1).is_err());
+        s.change_automation("me", rule("u_sender"), 1)?;
+        let prefs = s.preferences("me")?;
+        let mut msg = sample_text_msg("id", "u_sender", "HELLO!", 3);
+        assert!(s.auto_reply("me", &prefs, &msg, 500_000)?.is_none());
+        msg.is_outgoing = true;
+        assert!(s.auto_reply("me", &prefs, &msg, 3)?.is_none());
+        msg.is_outgoing = false;
+        assert_eq!(s.auto_reply("me", &prefs, &msg, 3)?.unwrap().text, "away");
+        drop(s);
+        let mut s = SqliteStore::open(&path)?;
+        msg.created_at = 1_800_002;
+        msg.id = "next".into();
+        assert!(s.auto_reply("me", &prefs, &msg, 1_800_002)?.is_none());
+        assert!(s.auto_reply("me", &prefs, &msg, 1_800_003)?.is_some());
+        s.queue_offline("me", "u_sender", "test", None, 10)?;
+        s.clear_all()?;
+        assert!(s.automation("me")?.jobs.is_empty());
+        assert!(s.preferences("me")?.rules.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clear_all_media_paths_preserves_extra_metadata() -> Result<()> {
+        let mut s = SqliteStore::open_in_memory()?;
+        let mut chat = sample_chat("c1", "Alice", 10);
+        chat.avatar_local_path = Some(PathBuf::from("/cache/avatars/c1.jpg"));
+        s.upsert_chat(&chat)?;
+
+        let file_msg = ChatMessage {
+            id: "f1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::File {
+                message_id: "f1".into(),
+                file_name: "report.pdf".into(),
+                file_size: 4096,
+                local_path: Some(PathBuf::from("/cache/files/f1_report.pdf")),
+            },
+            created_at: 100,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        let video_msg = ChatMessage {
+            id: "v1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::Video {
+                message_id: "v1".into(),
+                duration_ms: Some(15_000),
+                preview_local_path: Some(PathBuf::from("/cache/images/vprev_v1.jpg")),
+                local_path: Some(PathBuf::from("/cache/files/v1.mp4")),
+            },
+            created_at: 200,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        let img_msg = ChatMessage {
+            id: "i1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::Image {
+                message_id: "i1".into(),
+                local_path: Some(PathBuf::from("/cache/images/i1.png")),
+            },
+            created_at: 300,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        s.upsert_messages(&[file_msg, video_msg, img_msg])?;
+
+        s.clear_all_media_paths()?;
+
+        let loaded_chat = s.get_chat("c1")?.unwrap();
+        assert_eq!(loaded_chat.avatar_local_path, None);
+
+        match s.get_message_by_id("f1")?.unwrap().content {
+            MessageContent::File {
+                file_name,
+                file_size,
+                local_path,
+                ..
+            } => {
+                assert_eq!(file_name, "report.pdf");
+                assert_eq!(file_size, 4096);
+                assert_eq!(local_path, None);
+            }
+            other => panic!("unexpected file content: {other:?}"),
+        }
+
+        match s.get_message_by_id("v1")?.unwrap().content {
+            MessageContent::Video {
+                duration_ms,
+                preview_local_path,
+                local_path,
+                ..
+            } => {
+                assert_eq!(duration_ms, Some(15_000));
+                assert_eq!(preview_local_path, None);
+                assert_eq!(local_path, None);
+            }
+            other => panic!("unexpected video content: {other:?}"),
+        }
+
+        match s.get_message_by_id("i1")?.unwrap().content {
+            MessageContent::Image { local_path, .. } => {
+                assert_eq!(local_path, None);
+            }
+            other => panic!("unexpected image content: {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_media_meta_roundtrips_and_clears_on_unsend_and_clear_all() -> Result<()> {
+        let mut s = SqliteStore::open_in_memory()?;
+        s.upsert_chat(&sample_chat("c1", "Alice", 10))?;
+        let file_msg = ChatMessage {
+            id: "e2ee_1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "c1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::File {
+                message_id: "e2ee_1".into(),
+                file_name: "secret.pdf".into(),
+                file_size: 999,
+                local_path: Some(PathBuf::from("/cache/files/e2ee_1_secret.pdf")),
+            },
+            created_at: 100,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        s.upsert_message(&file_msg)?;
+
+        // Empty inputs are ignored.
+        s.upsert_raw_media_meta("", "{\"t\":\"null\"}")?;
+        s.upsert_raw_media_meta("e2ee_1", "   ")?;
+        assert_eq!(s.get_raw_media_meta("e2ee_1")?, None);
+
+        s.upsert_raw_media_meta("e2ee_1", "{\"t\":\"struct\",\"v\":{}}")?;
+        assert_eq!(
+            s.get_raw_media_meta("e2ee_1")?.as_deref(),
+            Some("{\"t\":\"struct\",\"v\":{}}")
+        );
+
+        // Overwrite works.
+        s.upsert_raw_media_meta("e2ee_1", "{\"t\":\"int\",\"v\":42}")?;
+        assert_eq!(
+            s.get_raw_media_meta("e2ee_1")?.as_deref(),
+            Some("{\"t\":\"int\",\"v\":42}")
+        );
+
+        // Unsend removes both raw cache and media_local_path, and prevents re-insert.
+        s.mark_message_unsent("e2ee_1")?;
+        assert_eq!(s.get_raw_media_meta("e2ee_1")?, None);
+        s.upsert_raw_media_meta("e2ee_1", "{\"t\":\"int\",\"v\":99}")?;
+        assert_eq!(s.get_raw_media_meta("e2ee_1")?, None);
+        match s.get_message_by_id("e2ee_1")?.unwrap().content {
+            MessageContent::File { local_path, .. } => assert_eq!(local_path, None),
+            other => panic!("unexpected content: {other:?}"),
+        }
+
+        // clear_all wipes media_raw_cache completely.
+        s.upsert_raw_media_meta("other_1", "{\"t\":\"bool\",\"v\":true}")?;
+        s.clear_all()?;
+        assert_eq!(s.get_raw_media_meta("other_1")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_file_message_preserves_and_upgrades_file_meta_and_chat_preview() -> Result<()> {
+        let mut s = SqliteStore::open_in_memory()?;
+        s.upsert_chat(&sample_chat("c1", "Alice", 100))?;
+
+        // (a) Empty echo must NOT overwrite existing file_name, file_size, or chat preview.
+        let rich = ChatMessage {
+            id: "f_keep".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "u1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::File {
+                message_id: "f_keep".into(),
+                file_name: "proposal.pdf".into(),
+                file_size: 8192,
+                local_path: None,
+            },
+            created_at: 200,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        s.upsert_message(&rich)?;
+
+        let empty_echo = ChatMessage {
+            content: MessageContent::File {
+                message_id: "f_keep".into(),
+                file_name: "   ".into(),
+                file_size: 0,
+                local_path: Some(PathBuf::from("/cache/files/f_keep.bin")),
+            },
+            ..rich.clone()
+        };
+        s.upsert_message(&empty_echo)?;
+
+        match s.get_message_by_id("f_keep")?.unwrap().content {
+            MessageContent::File {
+                file_name,
+                file_size,
+                local_path,
+                ..
+            } => {
+                assert_eq!(file_name, "proposal.pdf");
+                assert_eq!(file_size, 8192);
+                assert_eq!(local_path, Some(PathBuf::from("/cache/files/f_keep.bin")));
+            }
+            other => panic!("unexpected content: {other:?}"),
+        }
+        assert_eq!(
+            s.get_chat("c1")?.unwrap().last_message_preview,
+            "[ไฟล์] proposal.pdf"
+        );
+
+        // upsert_chat with generic "[ไฟล์]" at the same timestamp must not clobber richer preview.
+        let mut stale_chat = sample_chat("c1", "Alice", 200);
+        stale_chat.last_message_preview = "[ไฟล์]".into();
+        s.upsert_chat(&stale_chat)?;
+        assert_eq!(
+            s.get_chat("c1")?.unwrap().last_message_preview,
+            "[ไฟล์] proposal.pdf"
+        );
+
+        // (b) Real file_name arriving later upgrades an earlier empty File message & preview.
+        let initial_empty = ChatMessage {
+            id: "f_upgrade".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "u1".into(),
+            sender_name: None,
+            is_outgoing: false,
+            content: MessageContent::File {
+                message_id: "f_upgrade".into(),
+                file_name: String::new(),
+                file_size: 0,
+                local_path: None,
+            },
+            created_at: 300,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        };
+        s.upsert_message(&initial_empty)?;
+        assert_eq!(s.get_chat("c1")?.unwrap().last_message_preview, "[ไฟล์]");
+
+        let upgraded = ChatMessage {
+            content: MessageContent::File {
+                message_id: "f_upgrade".into(),
+                file_name: "รายงาน.xlsx".into(),
+                file_size: 2048,
+                local_path: None,
+            },
+            ..initial_empty
+        };
+        s.upsert_message(&upgraded)?;
+
+        match s.get_message_by_id("f_upgrade")?.unwrap().content {
+            MessageContent::File {
+                file_name,
+                file_size,
+                ..
+            } => {
+                assert_eq!(file_name, "รายงาน.xlsx");
+                assert_eq!(file_size, 2048);
+            }
+            other => panic!("unexpected content: {other:?}"),
+        }
+        assert_eq!(
+            s.get_chat("c1")?.unwrap().last_message_preview,
+            "[ไฟล์] รายงาน.xlsx"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mark_message_unsent_is_atomic_returns_media_paths_and_blocks_resurrection() -> Result<()> {
+        let mut s = SqliteStore::open_in_memory()?;
+        s.upsert_chat(&sample_chat("c1", "Alice", 10))?;
+
+        let vid_path = PathBuf::from("/cache/files/v1.mp4");
+        let prev_path = PathBuf::from("/cache/images/vprev_v1.jpg");
+        let vid_msg = ChatMessage {
+            id: "v1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "u1".into(),
+            sender_name: Some("Alice".into()),
+            is_outgoing: false,
+            content: MessageContent::Video {
+                message_id: "v1".into(),
+                duration_ms: Some(15_000),
+                preview_local_path: Some(prev_path.clone()),
+                local_path: Some(vid_path.clone()),
+            },
+            created_at: 500,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![MessageReaction {
+                reactor_mid: "u2".into(),
+                kind: ReactionKind::Love,
+            }],
+        };
+        s.upsert_message(&vid_msg)?;
+        s.upsert_raw_media_meta("v1", r#"{"t":"null"}"#)?;
+
+        let (chat_mid, paths) = s.mark_message_unsent_returning_media_paths("v1")?;
+        assert_eq!(chat_mid.as_deref(), Some("c1"));
+        assert!(paths.contains(&vid_path));
+        assert!(paths.contains(&prev_path));
+        assert!(s.list_message_reactions("v1")?.is_empty());
+        assert!(s.get_raw_media_meta("v1")?.is_none());
+        assert_eq!(
+            s.get_chat("c1")?.unwrap().last_message_preview,
+            "ยกเลิกข้อความแล้ว"
+        );
+
+        // Stale resync with is_unsent = false, reactions, local_path, and preview MUST NOT resurrect anything.
+        let stale_resync = ChatMessage {
+            id: "v1".into(),
+            chat_mid: "c1".into(),
+            sender_mid: "u1".into(),
+            sender_name: Some("Alice".into()),
+            is_outgoing: false,
+            content: MessageContent::Text("ความลับที่ถูกยกเลิกไปแล้ว".into()),
+            created_at: 500,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![MessageReaction {
+                reactor_mid: "u3".into(),
+                kind: ReactionKind::Nice,
+            }],
+        };
+        s.upsert_message(&stale_resync)?;
+        // Also attempt stale video resync with media_local_path.
+        s.upsert_message(&vid_msg)?;
+        s.update_media_local_path("v1", &vid_path)?;
+        s.update_video_preview_path("v1", &prev_path)?;
+
+        let loaded = s.get_message_by_id("v1")?.unwrap();
+        assert!(loaded.is_unsent);
+        assert!(loaded.reactions.is_empty());
+        match loaded.content {
+            MessageContent::Video {
+                local_path,
+                preview_local_path,
+                ..
+            } => {
+                assert_eq!(local_path, None);
+                assert_eq!(preview_local_path, None);
+            }
+            MessageContent::Text(ref t) => assert!(t.is_empty()),
+            other => panic!("unexpected content: {other:?}"),
+        }
+        assert!(s.search_messages("ความลับที่ถูกยกเลิก", 10)?.is_empty());
+        assert_eq!(
+            s.get_chat("c1")?.unwrap().last_message_preview,
+            "ยกเลิกข้อความแล้ว"
+        );
+
+        // upsert_chat at equal timestamp must preserve 'ยกเลิกข้อความแล้ว'.
+        let mut stale_chat = sample_chat("c1", "Alice", 500);
+        stale_chat.last_message_preview = "ความลับเก่า".into();
+        s.upsert_chat(&stale_chat)?;
+        assert_eq!(
+            s.get_chat("c1")?.unwrap().last_message_preview,
+            "ยกเลิกข้อความแล้ว"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_db_migration_without_is_unsent_and_fts_rebuilds_search_index() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("legacy_v0.db");
+
+        // Simulate a legacy DB missing `is_muted`, `is_favorite`, `extra_json`,
+        // `reply_to_message_id`, `is_unsent`, and FTS5 tables/triggers.
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE chats (
+                    chat_mid TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    chat_type TEXT NOT NULL DEFAULT 'user',
+                    avatar_url TEXT,
+                    avatar_local_path TEXT,
+                    last_message_preview TEXT NOT NULL DEFAULT '',
+                    last_message_at INTEGER NOT NULL DEFAULT 0,
+                    unread_count INTEGER NOT NULL DEFAULT 0,
+                    is_e2ee_enabled INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    chat_mid TEXT NOT NULL,
+                    sender_mid TEXT NOT NULL,
+                    sender_name TEXT,
+                    is_outgoing INTEGER NOT NULL DEFAULT 0,
+                    content_type TEXT NOT NULL,
+                    text_body TEXT NOT NULL DEFAULT '',
+                    media_local_path TEXT,
+                    sticker_package_id TEXT,
+                    sticker_id TEXT,
+                    created_at INTEGER NOT NULL,
+                    is_e2ee INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO chats (chat_mid, name, last_message_preview, last_message_at)
+                VALUES ('u_legacy', 'เพื่อนเก่า', 'ข้อความดั้งเดิมก่อนอัปเกรด', 100);
+                INSERT INTO messages (id, chat_mid, sender_mid, sender_name, content_type, text_body, created_at)
+                VALUES ('m_legacy_1', 'u_legacy', 'u_legacy', 'เพื่อนเก่า', 'text', 'ข้อความดั้งเดิมก่อนอัปเกรดระบบค้นหา', 100);",
+            )?;
+        }
+
+        // Opening must migrate columns BEFORE creating is_unsent triggers AND rebuild FTS5.
+        let mut store = SqliteStore::open(&db_path)?;
+        assert_eq!(
+            store.get_meta(FTS5_REBUILT_META_KEY)?.as_deref(),
+            Some("1")
+        );
+
+        // Pre-existing Thai message must be immediately searchable via FTS5 trigram.
+        let hits = store.search_messages("ดั้งเดิมก่อนอัปเกรด", 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, "m_legacy_1");
+
+        // Post-migration triggers (`clear_unsent_bookmarks`) must work on migrated messages.
+        store.set_saved_message("me", "m_legacy_1", true)?;
+        assert_eq!(store.saved_messages("me")?.len(), 1);
+        store.mark_message_unsent("m_legacy_1")?;
+        assert!(store.saved_messages("me")?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_message_infers_group_and_room_chat_type_without_sender_name_collision() -> Result<()>
+    {
+        let mut store = SqliteStore::open_in_memory()?;
+
+        store.upsert_message(&ChatMessage {
+            id: "m_grp".into(),
+            chat_mid: "c_rust_group".into(),
+            sender_mid: "u_somchai".into(),
+            sender_name: Some("สมชาย".into()),
+            is_outgoing: false,
+            content: MessageContent::Text("สวัสดีกลุ่ม".into()),
+            created_at: 100,
+            is_e2ee: true,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        })?;
+        store.upsert_message(&ChatMessage {
+            id: "m_room".into(),
+            chat_mid: "r_multi_room".into(),
+            sender_mid: "u_mint".into(),
+            sender_name: Some("น้องมิ้นท์".into()),
+            is_outgoing: false,
+            content: MessageContent::Text("สวัสดีห้อง".into()),
+            created_at: 101,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        })?;
+        store.upsert_message(&ChatMessage {
+            id: "m_user".into(),
+            chat_mid: "u_alice".into(),
+            sender_mid: "u_alice".into(),
+            sender_name: Some("Alice".into()),
+            is_outgoing: false,
+            content: MessageContent::Text("hi".into()),
+            created_at: 102,
+            is_e2ee: false,
+            reply_to_message_id: None,
+            is_unsent: false,
+            reactions: vec![],
+        })?;
+
+        let grp = store.get_chat("c_rust_group")?.unwrap();
+        assert_eq!(grp.chat_type, ChatType::Group);
+        assert_eq!(grp.name, "c_rust_group");
+
+        let room = store.get_chat("r_multi_room")?.unwrap();
+        assert_eq!(room.chat_type, ChatType::Room);
+        assert_eq!(room.name, "r_multi_room");
+
+        let user = store.get_chat("u_alice")?.unwrap();
+        assert_eq!(user.chat_type, ChatType::User);
+        assert_eq!(user.name, "Alice");
+
+        // Monotonic is_e2ee_enabled on upsert_chat: never downgrades from true to false.
+        let mut stale_grp = grp.clone();
+        stale_grp.is_e2ee_enabled = false;
+        store.upsert_chat(&stale_grp)?;
+        assert!(store.get_chat("c_rust_group")?.unwrap().is_e2ee_enabled);
+
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_read_receipt_never_moves_watermark_backward() -> Result<()> {
+        let store = SqliteStore::open_in_memory()?;
+        store.upsert_chat(&sample_chat("u_alice", "Alice", 100))?;
+
+        store.upsert_read_receipt(&ReadReceipt {
+            chat_mid: "u_alice".into(),
+            reader_mid: "u_alice".into(),
+            last_read_message_id: "200".into(),
+            read_at: 5000,
+        })?;
+        // Older numeric message ID must NOT regress watermark even with newer timestamp.
+        store.upsert_read_receipt(&ReadReceipt {
+            chat_mid: "u_alice".into(),
+            reader_mid: "u_alice".into(),
+            last_read_message_id: "150".into(),
+            read_at: 9999,
+        })?;
+        let receipts = store.list_read_receipts("u_alice")?;
+        assert_eq!(receipts[0].last_read_message_id, "200");
+        assert_eq!(receipts[0].read_at, 5000);
+
+        // Same numeric ID with older timestamp must NOT regress.
+        store.upsert_read_receipt(&ReadReceipt {
+            chat_mid: "u_alice".into(),
+            reader_mid: "u_alice".into(),
+            last_read_message_id: "200".into(),
+            read_at: 4000,
+        })?;
+        let receipts = store.list_read_receipts("u_alice")?;
+        assert_eq!(receipts[0].read_at, 5000);
+
+        // Newer numeric ID advances watermark.
+        store.upsert_read_receipt(&ReadReceipt {
+            chat_mid: "u_alice".into(),
+            reader_mid: "u_alice".into(),
+            last_read_message_id: "250".into(),
+            read_at: 4500,
+        })?;
+        let receipts = store.list_read_receipts("u_alice")?;
+        assert_eq!(receipts[0].last_read_message_id, "250");
+        assert_eq!(receipts[0].read_at, 4500);
+
+        // Non-numeric IDs compare by timestamp.
+        store.upsert_read_receipt(&ReadReceipt {
+            chat_mid: "u_alice".into(),
+            reader_mid: "u_bob".into(),
+            last_read_message_id: "msg_b".into(),
+            read_at: 2000,
+        })?;
+        store.upsert_read_receipt(&ReadReceipt {
+            chat_mid: "u_alice".into(),
+            reader_mid: "u_bob".into(),
+            last_read_message_id: "msg_a".into(),
+            read_at: 1000,
+        })?;
+        let bob = store
+            .list_read_receipts("u_alice")?
+            .into_iter()
+            .find(|r| r.reader_mid == "u_bob")
+            .unwrap();
+        assert_eq!(bob.last_read_message_id, "msg_b");
+        assert_eq!(bob.read_at, 2000);
+
+        Ok(())
+    }
+
+    #[test]
+    fn export_chat_handles_bare_relative_filename_and_empty_chat_name_and_saved_messages() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("export.db");
+        let mut store = SqliteStore::open(&db_path)?;
+        store.upsert_chat(&sample_chat("u_unnamed", "", 100))?;
+        store.upsert_message(&sample_text_msg("m1", "u_unnamed", "สวัสดีโลก", 100))?;
+        store.set_saved_message("me", "m1", true)?;
+
+        // saved_messages must fall back to chat_mid when chat name is empty.
+        let saved = store.saved_messages("me")?;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].chat_name, "u_unnamed");
+
+        // export_chat with empty chat name + bare relative path (parent == "") must succeed.
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let orig_cwd = std::env::current_dir()?;
+        std::env::set_current_dir(tmp.path())?;
+        let _restore = CwdGuard(orig_cwd);
+
+        let count = store.export_chat(
+            "u_unnamed",
+            crate::domain::ExportFormat::Text,
+            Path::new("bare_export.txt"),
+        )?;
+        assert_eq!(count, 1);
+        let content = std::fs::read_to_string(tmp.path().join("bare_export.txt"))?;
+        assert!(content.contains("LINE_NUX · u_unnamed"));
+        assert!(content.contains("สวัสดีโลก"));
+
+        // Non-existent chat still returns error.
+        assert!(store
+            .export_chat(
+                "u_missing",
+                crate::domain::ExportFormat::Text,
+                Path::new("missing.txt")
+            )
+            .is_err());
 
         Ok(())
     }

@@ -171,11 +171,12 @@ pub(super) fn render_info_panel(
                     let shared_images: Vec<&PathBuf> = messages
                         .iter()
                         .rev()
+                        .filter(|m| !m.is_unsent)
                         .filter_map(|m| match &m.content {
                             MessageContent::Image {
                                 local_path: Some(p),
                                 ..
-                            } => Some(p),
+                            } if crate::media::is_non_empty_file(p) => Some(p),
                             _ => None,
                         })
                         .take(12)

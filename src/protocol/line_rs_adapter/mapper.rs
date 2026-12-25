@@ -8,7 +8,7 @@ use crate::domain::{
     ChatAnnouncement, ChatMessage, ChatType, MessageContent, ReactionKind, ReadReceipt,
 };
 
-use super::now_ms;
+use super::cache_raw_message_locked;
 
 pub(super) async fn map_talk_message_with_caches(
     msg: &TalkMessage,
@@ -31,7 +31,7 @@ pub(super) async fn map_talk_message_with_caches(
         .as_i64()
         .filter(|t| *t > 0)
         .or_else(|| msg.raw["deliveredTime"].as_i64().filter(|t| *t > 0))
-        .unwrap_or_else(now_ms);
+        .unwrap_or(0);
 
     let is_e2ee = msg.raw["chunks"].as_list().is_some_and(|c| !c.is_empty())
         || msg.raw["contentMetadata"].get("e2eeVersion").is_some();
@@ -47,7 +47,7 @@ pub(super) async fn map_talk_message_with_caches(
         }
         "IMAGE" => {
             if !id.is_empty() {
-                raw_messages.write().await.insert(id.clone(), msg.raw.clone());
+                cache_raw_message_locked(&mut *raw_messages.write().await, id.clone(), msg.raw.clone());
             }
             MessageContent::Image {
                 message_id: id.clone(),
@@ -64,7 +64,7 @@ pub(super) async fn map_talk_message_with_caches(
         }
         "VIDEO" => {
             if !id.is_empty() {
-                raw_messages.write().await.insert(id.clone(), msg.raw.clone());
+                cache_raw_message_locked(&mut *raw_messages.write().await, id.clone(), msg.raw.clone());
             }
             let meta = msg.content_metadata();
             let duration_ms = meta
@@ -80,7 +80,7 @@ pub(super) async fn map_talk_message_with_caches(
         }
         "AUDIO" => {
             if !id.is_empty() {
-                raw_messages.write().await.insert(id.clone(), msg.raw.clone());
+                cache_raw_message_locked(&mut *raw_messages.write().await, id.clone(), msg.raw.clone());
             }
             let meta = msg.content_metadata();
             let duration_ms = meta
@@ -94,9 +94,9 @@ pub(super) async fn map_talk_message_with_caches(
         }
         "FILE" => {
             if !id.is_empty() {
-                raw_messages.write().await.insert(id.clone(), msg.raw.clone());
+                cache_raw_message_locked(&mut *raw_messages.write().await, id.clone(), msg.raw.clone());
             }
-            let (file_name, file_size) = match msg.file_info() {
+            let (mut file_name, mut file_size) = match msg.file_info() {
                 Ok(info) => (
                     info.name,
                     u64::try_from(info.size.max(0)).unwrap_or(0),
@@ -111,6 +111,30 @@ pub(super) async fn map_talk_message_with_caches(
                     (name, size)
                 }
             };
+            if (file_name.trim().is_empty() || file_size == 0)
+                && msg.raw["chunks"].as_list().is_some_and(|c| !c.is_empty())
+            {
+                match msg.client().base.decrypt_e2ee_data_message(&msg.raw).await {
+                    Ok(payload) => {
+                        let (e2ee_name, e2ee_size) = extract_file_meta_from_e2ee_payload(&payload);
+                        if file_name.trim().is_empty() {
+                            if let Some(name) = e2ee_name {
+                                file_name = name;
+                            }
+                        }
+                        if file_size == 0 {
+                            if let Some(size) = e2ee_size {
+                                file_size = size;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            "Failed to decrypt E2EE FILE payload metadata for message {id}: {err}"
+                        );
+                    }
+                }
+            }
             MessageContent::File {
                 message_id: id.clone(),
                 file_name,
@@ -119,16 +143,20 @@ pub(super) async fn map_talk_message_with_caches(
             }
         }
         "LOCATION" => {
-            let loc = &msg.raw["location"];
-            let title = loc["title"].as_str().unwrap_or_default().to_string();
-            let address = loc["address"].as_str().unwrap_or_default().to_string();
-            let latitude = loc["latitude"].as_f64().unwrap_or(0.0);
-            let longitude = loc["longitude"].as_f64().unwrap_or(0.0);
-            MessageContent::Location {
-                title,
-                address,
-                latitude,
-                longitude,
+            if line_rs::e2ee::is_undecrypted(&msg.raw) {
+                MessageContent::Unsupported("Encrypted message".to_string())
+            } else {
+                let loc = &msg.raw["location"];
+                let title = loc["title"].as_str().unwrap_or_default().to_string();
+                let address = loc["address"].as_str().unwrap_or_default().to_string();
+                let latitude = loc["latitude"].as_f64().unwrap_or(0.0);
+                let longitude = loc["longitude"].as_f64().unwrap_or(0.0);
+                MessageContent::Location {
+                    title,
+                    address,
+                    latitude,
+                    longitude,
+                }
             }
         }
         "FLEX" => {
@@ -148,9 +176,13 @@ pub(super) async fn map_talk_message_with_caches(
                     )
                 }
             };
-            MessageContent::Flex {
-                alt_text,
-                flex_json,
+            if is_e2ee && alt_text.trim().is_empty() && flex_json.trim().is_empty() {
+                MessageContent::Unsupported("Encrypted message".to_string())
+            } else {
+                MessageContent::Flex {
+                    alt_text,
+                    flex_json,
+                }
             }
         }
         "CALL" => match msg.call() {
@@ -183,12 +215,18 @@ pub(super) async fn map_talk_message_with_caches(
                     duration_ms,
                 }
             }
-            Err(_) => MessageContent::Call {
-                is_video: false,
-                is_group: false,
-                status: "NORMAL".to_string(),
-                duration_ms: None,
-            },
+            Err(_) => {
+                if is_e2ee {
+                    MessageContent::Unsupported("Encrypted message".to_string())
+                } else {
+                    MessageContent::Call {
+                        is_video: false,
+                        is_group: false,
+                        status: "NORMAL".to_string(),
+                        duration_ms: None,
+                    }
+                }
+            }
         },
         "CONTACT" => {
             let (mid, mut display_name) = match msg.shared_contact() {
@@ -206,7 +244,11 @@ pub(super) async fn map_talk_message_with_caches(
                     display_name = cached.clone();
                 }
             }
-            MessageContent::Contact { mid, display_name }
+            if is_e2ee && mid.trim().is_empty() && display_name.trim().is_empty() {
+                MessageContent::Unsupported("Encrypted message".to_string())
+            } else {
+                MessageContent::Contact { mid, display_name }
+            }
         }
         "CHATEVENT" => {
             let names_snapshot = contact_names.read().await.clone();
@@ -770,8 +812,77 @@ pub(super) fn parse_announcements_response(chat_mid: &str, raw: &Value) -> Vec<C
     announcements
 }
 
+pub(super) fn extract_file_meta_from_e2ee_payload(
+    payload: &serde_json::Value,
+) -> (Option<String>, Option<u64>) {
+    let file_name = ["fileName", "FILE_NAME", "file_name", "name"]
+        .iter()
+        .find_map(|key| {
+            payload
+                .get(*key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let file_size = ["fileSize", "FILE_SIZE", "file_size", "size"]
+        .iter()
+        .find_map(|key| {
+            let val = payload.get(*key)?;
+            val.as_u64()
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    val.as_str()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|&n| n > 0)
+                })
+        });
+    (file_name, file_size)
+}
+
 /// Compute exponential auto-reconnect backoff in seconds (`2, 4, 8, 16, 30, 30, ...`).
 pub fn reconnect_backoff_secs(attempt: u32) -> u64 {
     let shift = attempt.saturating_sub(1).min(4);
     (2u64 << shift).min(30)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_file_meta_from_e2ee_payload;
+
+    #[test]
+    fn extract_file_meta_from_e2ee_payload_supports_camel_upper_and_string_size() {
+        let camel = serde_json::json!({
+            "keyMaterial": "abc",
+            "fileName": "รายงาน.pdf",
+            "fileSize": 4096
+        });
+        assert_eq!(
+            extract_file_meta_from_e2ee_payload(&camel),
+            (Some("รายงาน.pdf".to_string()), Some(4096))
+        );
+
+        let upper_str = serde_json::json!({
+            "FILE_NAME": "  budget.xlsx  ",
+            "FILE_SIZE": " 2048 "
+        });
+        assert_eq!(
+            extract_file_meta_from_e2ee_payload(&upper_str),
+            (Some("budget.xlsx".to_string()), Some(2048))
+        );
+
+        let snake_and_fallback = serde_json::json!({
+            "file_name": "",
+            "name": "notes.txt",
+            "file_size": 0,
+            "size": "512"
+        });
+        assert_eq!(
+            extract_file_meta_from_e2ee_payload(&snake_and_fallback),
+            (Some("notes.txt".to_string()), Some(512))
+        );
+
+        let empty = serde_json::json!({ "keyMaterial": "only_key" });
+        assert_eq!(extract_file_meta_from_e2ee_payload(&empty), (None, None));
+    }
 }

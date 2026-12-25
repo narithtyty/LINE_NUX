@@ -53,11 +53,13 @@ fn main() -> Result<()> {
     let display_backend = line_nux::config::detect_linux_display_backend();
 
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                EnvFilter::new("info,line_nux=debug,egui_extras::loaders::ehttp_loader=off")
-            }),
-        )
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            #[cfg(debug_assertions)]
+            let default_filter = "line_nux=debug,warn,egui_extras::loaders::ehttp_loader=off";
+            #[cfg(not(debug_assertions))]
+            let default_filter = "line_nux=info,warn,egui_extras::loaders::ehttp_loader=off";
+            EnvFilter::new(default_filter)
+        }))
         .init();
 
     let base_paths = AppPaths::resolve_ubuntu()?;
@@ -147,11 +149,18 @@ fn main() -> Result<()> {
             )
             .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
 
+            let desktop = line_nux::desktop::Desktop::start(
+                cc,
+                &rt_handle,
+                is_mock,
+                bridge_handle.desktop_notifier.clone(),
+            );
             Ok(Box::new(ui::LineNuxApp::new(
                 bridge_handle,
                 is_mock,
                 thai_font,
                 app_paths,
+                desktop,
             )))
         }),
     )

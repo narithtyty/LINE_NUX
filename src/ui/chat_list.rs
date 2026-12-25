@@ -21,6 +21,10 @@ pub enum ChatFilterTab {
     Groups,
 }
 
+fn is_empty_chat(chat: &ChatSummary) -> bool {
+    chat.last_message_at == 0 && chat.unread_count == 0 && chat.last_message_preview.is_empty()
+}
+
 /// Filter chats according to active tab, `hide_empty_chats`, and live search query.
 ///
 /// When `query` is non-empty, search scans across all chats (bypassing `hide_empty_chats` and
@@ -45,11 +49,7 @@ pub fn filter_chats<'a>(
     chats
         .iter()
         .filter(|chat| {
-            if hide_empty_chats
-                && chat.last_message_at == 0
-                && chat.unread_count == 0
-                && chat.last_message_preview.is_empty()
-            {
+            if hide_empty_chats && is_empty_chat(chat) {
                 return false;
             }
             match tab {
@@ -89,7 +89,7 @@ pub(crate) fn initial_char(name: &str) -> String {
 /// Render the left-hand chat list sidebar, modern header, capsule search box, segmented filter
 /// pills, SQLite FTS5 search hits, and density-aware chat rows.
 #[allow(clippy::too_many_arguments)]
-pub fn render_chat_list(
+pub(super) fn render_chat_list(
     ui: &mut Ui,
     is_mock: bool,
     chat_density: ChatDensity,
@@ -100,10 +100,15 @@ pub fn render_chat_list(
     focus_search_requested: &mut bool,
     palette: &LinePalette,
     chats: &[ChatSummary],
+    drafts: &std::collections::HashMap<String, String>,
+    outbox: &std::collections::BTreeMap<i64, crate::domain::PendingText>,
+    organizer: &mut super::organizer::Organizer,
+    manager: &mut super::management::Manager,
+    automation: &mut super::automation::AutomationUi,
     tab_manager: &TabManager,
     search_query: &mut String,
     last_searched_query: &mut String,
-    search_results: &[SearchHit],
+    search_results: &mut Vec<SearchHit>,
     on_open_settings: &mut dyn FnMut(),
     on_cmd: &mut dyn FnMut(UiCommand),
 ) {
@@ -142,6 +147,23 @@ pub fn render_chat_list(
                             ui.set_min_width(220.0);
                             ui.spacing_mut().item_spacing.y = 4.0;
 
+                            if ui.button("งานอัตโนมัติ · Ctrl+Shift+A").clicked() {
+                                automation.show(tab_manager.active_chat_mid());
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.button("ค้นหาขั้นสูง · Ctrl+Shift+F").clicked() {
+                                manager.browser.start(None, false, on_cmd);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.button("แกลเลอรีทุกห้อง").clicked() {
+                                manager.browser.start(None, true, on_cmd);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if ui.button("ดาวน์โหลด · Ctrl+D").clicked() {
+                                manager.downloads_open = true;
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            ui.separator();
                             ui.checkbox(hide_empty_chats, "ซ่อนเพื่อนที่ยังไม่เคยคุย");
 
                             let nav_label = if *nav_rail_collapsed {
@@ -181,22 +203,63 @@ pub fn render_chat_list(
 
                             ui.separator();
 
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 28.0],
-                                    egui::Button::new(
-                                        RichText::new("ออกจากระบบ").color(palette.error_text),
+                            let confirm_logout_id =
+                                ui.make_persistent_id("chat_list_confirm_logout");
+                            let confirming_logout: bool = ui
+                                .ctx()
+                                .data(|d| d.get_temp(confirm_logout_id))
+                                .unwrap_or(false);
+                            if !confirming_logout {
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 28.0],
+                                        egui::Button::new(
+                                            RichText::new("ออกจากระบบ").color(palette.error_text),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE),
                                     )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                on_cmd(UiCommand::Logout);
-                                ui.memory_mut(|m| m.close_popup());
+                                    .clicked()
+                                {
+                                    ui.ctx()
+                                        .data_mut(|d| d.insert_temp(confirm_logout_id, true));
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("ยืนยันการออกจากระบบ?")
+                                        .small()
+                                        .strong()
+                                        .color(palette.error_text),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("ยืนยัน").color(Color32::WHITE),
+                                            )
+                                            .fill(palette.notification),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.ctx()
+                                            .data_mut(|d| d.remove_temp::<bool>(confirm_logout_id));
+                                        on_cmd(UiCommand::Logout);
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if ui.button("ยกเลิก").clicked() {
+                                        ui.ctx()
+                                            .data_mut(|d| d.remove_temp::<bool>(confirm_logout_id));
+                                    }
+                                });
                             }
                         },
                     );
+                    if !menu_open {
+                        let confirm_logout_id =
+                            ui.make_persistent_id("chat_list_confirm_logout");
+                        ui.ctx()
+                            .data_mut(|d| d.remove_temp::<bool>(confirm_logout_id));
+                    }
 
                     if icons::icon_button(
                         ui,
@@ -320,6 +383,7 @@ pub fn render_chat_list(
                         {
                             search_query.clear();
                             last_searched_query.clear();
+                            search_results.clear();
                         }
                     });
                 });
@@ -331,8 +395,10 @@ pub fn render_chat_list(
         on_cmd(UiCommand::SearchLocal {
             query: trimmed.clone(),
         });
-    } else if trimmed.is_empty() && !last_searched_query.is_empty() {
+    } else if trimmed.is_empty() && (!last_searched_query.is_empty() || !search_results.is_empty())
+    {
         last_searched_query.clear();
+        search_results.clear();
     }
 
     ui.add_space(10.0);
@@ -340,6 +406,7 @@ pub fn render_chat_list(
     // 3. Modern Segmented Control Filter Tabs
     let total_unread: u32 = chats.iter().map(|c| c.unread_count).sum();
     render_segmented_filter_tabs(ui, active_tab, total_unread, palette);
+    organizer.sidebar(ui);
 
     ui.add_space(8.0);
 
@@ -354,35 +421,17 @@ pub fn render_chat_list(
     // 4. Scrollable content: optional SQLite FTS5 search hits + filtered chat rows
     let selected_chat_mid = tab_manager.active_chat_mid();
     let today = chrono::Local::now().date_naive();
-    let filtered = filter_chats(chats, *active_tab, *hide_empty_chats, &trimmed);
-    let has_search_hits = !trimmed.is_empty() && !search_results.is_empty();
+    ScrollArea::vertical()
+        .id_salt("chat_list_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(4.0);
 
-    if filtered.is_empty() && !has_search_hits {
-        ui.add_space(28.0);
-        ui.vertical_centered(|ui| {
-            let msg = if trimmed.is_empty()
-                && *active_tab == ChatFilterTab::All
-                && *hide_empty_chats
-                && !chats.is_empty()
-            {
-                "ยังไม่มีแชทที่คุยล่าสุด (ปิดตัวกรองได้ในเมนู ⋯)"
-            } else {
-                "ไม่พบห้องแชท"
-            };
-            ui.label(RichText::new(msg).small().color(palette.muted_text));
-        });
-        return;
-    }
-
-    if has_search_hits {
-        // Search hits are variable-height: keep the simple scroll path while a
-        // query is active so results and matches can scroll together.
-        ScrollArea::vertical()
-            .id_salt("chat_list_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-
+            let search_results: Vec<_> = search_results
+                .iter()
+                .filter(|hit| organizer.includes(&hit.chat_mid))
+                .collect();
+            if !trimmed.is_empty() && !search_results.is_empty() {
                 Frame::new()
                     .fill(palette.card_bg)
                     .inner_margin(Margin::symmetric(10, 6))
@@ -444,7 +493,8 @@ pub fn render_chat_list(
                                     .on_hover_cursor(CursorIcon::PointingHand);
 
                                 if row_resp.clicked() {
-                                    on_cmd(UiCommand::SelectChat {
+                                    on_cmd(UiCommand::JumpToMessage {
+                                        message_id: hit.message_id.clone(),
                                         chat_mid: hit.chat_mid.clone(),
                                     });
                                 }
@@ -453,54 +503,66 @@ pub fn render_chat_list(
                         });
                     });
                 ui.separator();
+            }
 
-                if filtered.is_empty() {
-                    ui.add_space(16.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("ไม่พบห้องแชท")
-                                .small()
-                                .color(palette.muted_text),
-                        );
-                    });
-                } else {
-                    for chat in filtered {
-                        let is_selected = selected_chat_mid == Some(chat.chat_mid.as_str());
-                        let is_pinned = tab_manager.is_pinned(&chat.chat_mid);
-                        render_chat_row(
-                            ui,
-                            chat,
-                            chat_density,
-                            is_selected,
-                            is_pinned,
-                            today,
-                            palette,
-                            on_cmd,
-                        );
-                    }
+            let mut previews: std::collections::HashMap<&String, (String, bool)> =
+                std::collections::HashMap::new();
+            for (mid, text) in drafts {
+                if !text.is_empty() {
+                    previews.insert(
+                        mid,
+                        (
+                            format!("ร่าง · {}", text.chars().take(80).collect::<String>()),
+                            false,
+                        ),
+                    );
                 }
-                ui.add_space(6.0);
-            });
-        return;
-    }
+            }
+            for item in outbox.values().filter(|item| !item.sending) {
+                previews.insert(&item.chat_mid, ("รอตรวจสอบการส่ง".to_owned(), true));
+            }
+            let filtered = filter_chats(chats, *active_tab, false, &trimmed);
+            let filtered: Vec<_> = filtered
+                .into_iter()
+                .filter(|chat| organizer.includes(&chat.chat_mid))
+                .filter(|chat| {
+                    !*hide_empty_chats
+                        || !trimmed.is_empty()
+                        || !is_empty_chat(chat)
+                        || previews.contains_key(&chat.chat_mid)
+                })
+                .collect();
 
-    // Virtualized fixed-height list: only rows intersecting the viewport are laid out,
-    // keeping scrolling smooth for accounts with hundreds of chats.
-    let row_height = match chat_density {
-        ChatDensity::Comfortable => 72.0,
-        ChatDensity::Compact => 60.0,
-    };
-    ScrollArea::vertical()
-        .id_salt("chat_list_scroll")
-        .auto_shrink([false, false])
-        .show_rows(ui, row_height, filtered.len(), |ui, row_range| {
-            for idx in row_range {
-                let chat = filtered[idx];
+            if filtered.is_empty() {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    let msg = if organizer.folder.is_some() {
+                        "ไม่มีห้องที่ตรงกับตัวกรองในโฟลเดอร์นี้"
+                    } else if trimmed.is_empty()
+                        && *active_tab == ChatFilterTab::All
+                        && *hide_empty_chats
+                        && !chats.is_empty()
+                    {
+                        "ยังไม่มีแชทที่คุยล่าสุด (ปิดตัวกรองได้ในเมนู ⋯)"
+                    } else {
+                        "ไม่พบห้องแชท"
+                    };
+                    ui.label(RichText::new(msg).small().color(palette.muted_text));
+                });
+                return;
+            }
+
+            for chat in filtered {
                 let is_selected = selected_chat_mid == Some(chat.chat_mid.as_str());
                 let is_pinned = tab_manager.is_pinned(&chat.chat_mid);
+                let local_preview = previews
+                    .get(&chat.chat_mid)
+                    .map(|(text, is_error)| (text.as_str(), *is_error));
                 render_chat_row(
                     ui,
                     chat,
+                    local_preview,
+                    organizer,
                     chat_density,
                     is_selected,
                     is_pinned,
@@ -509,6 +571,7 @@ pub fn render_chat_list(
                     on_cmd,
                 );
             }
+            ui.add_space(6.0);
         });
 }
 
@@ -648,9 +711,12 @@ fn lerp_alpha(color: Color32, factor: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_chat_row(
     ui: &mut Ui,
     chat: &ChatSummary,
+    local_preview: Option<(&str, bool)>,
+    organizer: &mut super::organizer::Organizer,
     density: ChatDensity,
     is_selected: bool,
     is_pinned: bool,
@@ -813,19 +879,24 @@ fn render_chat_row(
                 }
 
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let preview = if chat.last_message_preview.is_empty() {
-                        " "
+                    let (preview, preview_color) = if let Some((local, is_error)) = local_preview {
+                        (
+                            local,
+                            if is_error {
+                                palette.error_text
+                            } else {
+                                palette.accent
+                            },
+                        )
+                    } else if chat.last_message_preview.is_empty() {
+                        (" ", palette.muted_text)
                     } else {
-                        chat.last_message_preview.as_str()
+                        (chat.last_message_preview.as_str(), palette.muted_text)
                     };
                     ui.add(
-                        Label::new(
-                            RichText::new(preview)
-                                .size(13.0)
-                                .color(palette.muted_text),
-                        )
-                        .truncate()
-                        .selectable(false),
+                        Label::new(RichText::new(preview).size(13.0).color(preview_color))
+                            .truncate()
+                            .selectable(false),
                     );
                 });
             });
@@ -839,6 +910,7 @@ fn render_chat_row(
     }
 
     resp.context_menu(|ui| {
+        organizer.membership(ui, &chat.chat_mid);
         let fav_label = if chat.is_favorite {
             "เลิกปักหมุดแชท"
         } else {

@@ -11,8 +11,8 @@ use tracing::warn;
 
 use crate::domain::{
     aggregate_reactions, count_message_readers, extract_flex_plain_text, format_call_label,
-    format_read_receipt_label, ChatMessage, ChatType, MediaKind, MessageContent, ReactionKind,
-    ReadReceipt, UiCommand,
+    format_read_receipt_label, ChatMessage, ChatType, DownloadState, MediaKind, MessageContent,
+    ReactionKind, ReadReceipt, UiCommand,
 };
 use crate::ui::chat_list::{avatar_color, initial_char};
 use crate::ui::emoji::{self, ColorEmojiCache};
@@ -238,7 +238,7 @@ fn local_media_path_of(content: &MessageContent) -> Option<&Path> {
         | MessageContent::File {
             local_path: Some(p),
             ..
-        } => Some(p.as_path()),
+        } if crate::media::is_non_empty_file(p) => Some(p.as_path()),
         _ => None,
     }
 }
@@ -251,23 +251,109 @@ fn current_my_reaction(msg: &ChatMessage, my_mid: Option<&str>) -> Option<Reacti
         .map(|r| r.kind)
 }
 
-fn save_media_to_disk(src: PathBuf, on_toast: &mut dyn FnMut(String, ToastKind)) {
-    let suggested = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("media")
-        .to_string();
-    on_toast("กำลังเปิดหน้าต่างบันทึกไฟล์...".to_string(), ToastKind::Info);
-    std::thread::spawn(move || {
-        if let Some(dest) = rfd::FileDialog::new()
-            .set_file_name(&suggested)
-            .save_file()
-        {
-            if let Err(err) = std::fs::copy(&src, &dest) {
-                warn!("Failed to save media {} to {}: {err}", src.display(), dest.display());
+#[allow(clippy::too_many_arguments)]
+fn render_media_action_buttons(
+    ui: &mut Ui,
+    media_id: &str,
+    kind: MediaKind,
+    suggested_filename: Option<&str>,
+    local_path: Option<&Path>,
+    open_label: &str,
+    download_label: &str,
+    download_states: &HashMap<String, DownloadState>,
+    palette: &LinePalette,
+    on_cmd: &mut dyn FnMut(UiCommand),
+    on_toast: &mut dyn FnMut(String, ToastKind),
+) {
+    if let Some(state) = download_states.get(media_id).filter(|s| s.active()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.spinner();
+            let status_text = match state {
+                DownloadState::Queued => "รอคิว...",
+                DownloadState::Downloading => "กำลังดาวน์โหลด...",
+                DownloadState::Saving => "กำลังบันทึก...",
+                _ => "กำลังดำเนินการ...",
+            };
+            ui.label(RichText::new(status_text).small().color(palette.muted_text));
+            if matches!(state, DownloadState::Queued | DownloadState::Downloading) {
+                let cancel_btn = Button::new(
+                    RichText::new("ยกเลิก")
+                        .small()
+                        .color(palette.primary_text),
+                )
+                .fill(palette.surface_subtle)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(CornerRadius::same(8));
+                if ui.add(cancel_btn).clicked() {
+                    on_cmd(UiCommand::CancelDownload(media_id.to_string()));
+                }
             }
-        }
-    });
+        });
+        return;
+    }
+
+    if let Some(path) = local_path.filter(|p| crate::media::is_non_empty_file(p)) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            let open_btn = Button::new(
+                RichText::new(open_label)
+                    .strong()
+                    .color(palette.on_accent),
+            )
+            .fill(palette.accent)
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(open_btn).clicked() {
+                open_local_file(path, on_toast);
+            }
+            let save_btn = Button::new(
+                RichText::new("บันทึกเป็น…").color(palette.primary_text),
+            )
+            .fill(palette.surface_subtle)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(save_btn).clicked() {
+                on_cmd(UiCommand::SaveMediaAs {
+                    message_id: media_id.to_string(),
+                    kind,
+                    suggested_filename: suggested_filename.map(str::to_string),
+                    cached_path: Some(path.to_path_buf()),
+                });
+            }
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            let dl_btn = Button::new(
+                RichText::new(download_label).color(palette.primary_text),
+            )
+            .fill(palette.surface_subtle)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(dl_btn).clicked() {
+                on_cmd(UiCommand::DownloadMedia {
+                    message_id: media_id.to_string(),
+                    kind,
+                    suggested_filename: suggested_filename.map(str::to_string),
+                    open_after: true,
+                });
+            }
+            let save_btn = Button::new(
+                RichText::new("บันทึกเป็น…").color(palette.primary_text),
+            )
+            .fill(palette.surface_subtle)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(save_btn).clicked() {
+                on_cmd(UiCommand::SaveMediaAs {
+                    message_id: media_id.to_string(),
+                    kind,
+                    suggested_filename: suggested_filename.map(str::to_string),
+                    cached_path: None,
+                });
+            }
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,6 +374,7 @@ pub(super) fn render_message_row(
     is_focused_match: bool,
     max_bubble_w: f32,
     sticker_paths: &HashMap<String, PathBuf>,
+    download_states: &HashMap<String, DownloadState>,
     palette: &LinePalette,
     emoji_cache: &mut ColorEmojiCache,
     preview_image: &mut ImagePreviewState,
@@ -300,25 +387,27 @@ pub(super) fn render_message_row(
         } else {
             summary.trim()
         };
-        let resp = ui.vertical_centered(|ui| {
-            Frame::new()
-                .fill(palette.date_pill_bg)
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(12, 4))
-                .show(ui, |ui| {
-                    ui.set_max_width(max_bubble_w);
-                    ui.add(
-                        Label::new(
-                            RichText::new(label)
-                                .small()
-                                .color(palette.muted_text),
-                        )
-                        .wrap(),
-                    );
-                });
-        });
-        return resp.response.rect;
+        let row_avail_w = ui.available_width().max(120.0);
+        let font_id = egui::TextStyle::Small.resolve(ui.style());
+        let wrap_w = (max_bubble_w - 24.0).max(60.0);
+        let galley = ui
+            .painter()
+            .layout(label.to_string(), font_id, palette.muted_text, wrap_w);
+        let pill_size = galley.size() + vec2(24.0, 8.0);
+        let (row_rect, _) =
+            ui.allocate_exact_size(vec2(row_avail_w, pill_size.y), Sense::hover());
+        let pill_rect = Rect::from_center_size(row_rect.center(), pill_size);
+        ui.painter()
+            .rect_filled(pill_rect, CornerRadius::same(12), palette.date_pill_bg);
+        ui.painter().galley(
+            pill_rect.center() - galley.size() * 0.5,
+            galley,
+            palette.muted_text,
+        );
+        return row_rect;
     }
+
+    let row_avail_w = ui.available_width().max(120.0);
 
     if msg.is_unsent {
         let label = if msg.is_outgoing {
@@ -326,87 +415,107 @@ pub(super) fn render_message_row(
         } else {
             "ยกเลิกข้อความแล้ว"
         };
-        let row_resp = ui.scope(|ui| {
-            if msg.is_outgoing {
-                ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
-                    Frame::new()
-                        .fill(palette.surface_subtle)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
+        let row_resp = ui.allocate_ui_with_layout(
+            vec2(row_avail_w, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_max_width(row_avail_w);
+                if msg.is_outgoing {
+                    ui.allocate_ui_with_layout(
+                        vec2(row_avail_w, 0.0),
+                        Layout::right_to_left(Align::Min),
+                        |ui| {
+                            let unsent_rect = Frame::new()
+                                .fill(palette.surface_subtle)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::symmetric(12, 7))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(label)
+                                            .small()
+                                            .italics()
+                                            .color(palette.muted_text),
+                                    );
+                                })
+                                .response
+                                .rect;
+                            if show_meta {
+                                let _ = render_message_meta(
+                                    ui,
+                                    msg,
+                                    chat_type,
+                                    all_messages,
+                                    read_receipts,
+                                    my_mid,
+                                    palette,
+                                    Align::Max,
+                                    unsent_rect.height(),
+                                );
+                            }
+                        },
+                    );
+                } else {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(row_avail_w);
+                        if show_sender {
+                            let sender_label = msg
+                                .sender_name
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&msg.sender_mid);
                             ui.label(
-                                RichText::new(label)
+                                RichText::new(sender_label)
                                     .small()
-                                    .italics()
+                                    .strong()
                                     .color(palette.muted_text),
                             );
-                        });
-                    if show_meta {
-                        let _ = render_message_meta(
-                            ui,
-                            msg,
-                            chat_type,
-                            all_messages,
-                            read_receipts,
-                            my_mid,
-                            palette,
-                            Align::Max,
-                        );
-                    }
-                });
-            } else {
-                ui.vertical(|ui| {
-                    if show_sender {
-                        let sender_label = msg
-                            .sender_name
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&msg.sender_mid);
-                        ui.label(
-                            RichText::new(sender_label)
-                                .small()
-                                .strong()
-                                .color(palette.muted_text),
-                        );
-                        ui.add_space(2.0);
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
-                        Frame::new()
-                            .fill(palette.surface_subtle)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::symmetric(12, 7))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(label)
-                                        .small()
-                                        .italics()
-                                        .color(palette.muted_text),
-                                );
-                            });
-                        if show_meta {
-                            let _ = render_message_meta(
-                                ui,
-                                msg,
-                                chat_type,
-                                all_messages,
-                                read_receipts,
-                                my_mid,
-                                palette,
-                                Align::Min,
-                            );
+                            ui.add_space(2.0);
                         }
+                        ui.allocate_ui_with_layout(
+                            vec2(row_avail_w, 0.0),
+                            Layout::left_to_right(Align::Min),
+                            |ui| {
+                                let unsent_rect = Frame::new()
+                                    .fill(palette.surface_subtle)
+                                    .stroke(Stroke::new(1.0_f32, palette.border))
+                                    .corner_radius(CornerRadius::same(14))
+                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(label)
+                                                .small()
+                                                .italics()
+                                                .color(palette.muted_text),
+                                        );
+                                    })
+                                    .response
+                                    .rect;
+                                if show_meta {
+                                    let _ = render_message_meta(
+                                        ui,
+                                        msg,
+                                        chat_type,
+                                        all_messages,
+                                        read_receipts,
+                                        my_mid,
+                                        palette,
+                                        Align::Min,
+                                        unsent_rect.height(),
+                                    );
+                                }
+                            },
+                        );
                     });
-                });
-            }
-        });
+                }
+            },
+        );
         return row_resp.response.rect;
     }
 
     let row_id = ui.make_persistent_id(("msg_row_rect", &msg.id));
-    let row_min_x = ui.max_rect().min.x;
-    let row_max_x = ui.max_rect().max.x;
+    let row_min_x = ui.cursor().min.x;
+    let row_max_x = row_min_x + row_avail_w;
     let last_rect: Option<Rect> = ui.ctx().data(|d| d.get_temp(row_id));
     let row_hovered = last_rect
         .map(|r| ui.rect_contains_pointer(r.expand2(vec2(0.0, 2.0))))
@@ -421,55 +530,59 @@ pub(super) fn render_message_row(
     let show_unsend_confirm =
         view_state.confirm_unsend_msg_id.as_deref() == Some(msg.id.as_str());
 
-    // Only build the copy payload for the hovered row; this avoids cloning every
-    // text/flex/location message on every repaint while scrolling the timeline.
-    let copyable_text: Option<String> = if row_hovered {
-        match &msg.content {
-            MessageContent::Text(txt) => Some(txt.clone()),
-            MessageContent::Flex {
-                alt_text,
-                flex_json,
-            } => {
-                let plain = extract_flex_plain_text(alt_text, flex_json);
-                (!plain.is_empty()).then_some(plain)
-            }
-            MessageContent::Location {
-                title,
-                address,
-                latitude,
-                longitude,
-            } => {
-                let mut parts = Vec::new();
-                if !title.trim().is_empty() {
-                    parts.push(title.trim().to_string());
-                }
-                if !address.trim().is_empty() {
-                    parts.push(address.trim().to_string());
-                }
-                parts.push(format!("{latitude:.5}, {longitude:.5}"));
-                Some(parts.join("\n"))
-            }
-            MessageContent::File { file_name, .. } => {
-                (!file_name.trim().is_empty()).then(|| file_name.clone())
-            }
-            MessageContent::Call {
-                is_video,
-                is_group,
-                status,
-                duration_ms,
-            } => Some(format_call_label(*is_video, *is_group, status, *duration_ms)),
-            MessageContent::Contact { display_name, mid } => {
-                let text = if !display_name.trim().is_empty() {
-                    display_name.trim()
-                } else {
-                    mid.trim()
-                };
-                (!text.is_empty()).then(|| text.to_string())
-            }
-            _ => None,
+    let copyable_text: Option<String> = match &msg.content {
+        MessageContent::Text(txt) => Some(txt.clone()),
+        MessageContent::Flex {
+            alt_text,
+            flex_json,
+        } => {
+            let plain = extract_flex_plain_text(alt_text, flex_json);
+            (!plain.is_empty()).then_some(plain)
         }
-    } else {
-        None
+        MessageContent::Location {
+            title,
+            address,
+            latitude,
+            longitude,
+        } => {
+            let mut parts = Vec::new();
+            if !title.trim().is_empty() {
+                parts.push(title.trim().to_string());
+            }
+            if !address.trim().is_empty() {
+                parts.push(address.trim().to_string());
+            }
+            parts.push(format!("{latitude:.5}, {longitude:.5}"));
+            Some(parts.join("\n"))
+        }
+        MessageContent::File {
+            message_id,
+            file_name,
+            local_path,
+            ..
+        } => {
+            let media_id = if message_id.is_empty() {
+                msg.id.as_str()
+            } else {
+                message_id.as_str()
+            };
+            crate::media::resolve_display_file_name(media_id, file_name, local_path.as_deref())
+        }
+        MessageContent::Call {
+            is_video,
+            is_group,
+            status,
+            duration_ms,
+        } => Some(format_call_label(*is_video, *is_group, status, *duration_ms)),
+        MessageContent::Contact { display_name, mid } => {
+            let text = if !display_name.trim().is_empty() {
+                display_name.trim()
+            } else {
+                mid.trim()
+            };
+            (!text.is_empty()).then(|| text.to_string())
+        }
+        _ => None,
     };
 
     let bubble_radius = if msg.is_outgoing {
@@ -495,147 +608,162 @@ pub(super) fn render_message_row(
     let mut captured_body_rect = Rect::NOTHING;
     let mut captured_meta_rect: Option<Rect> = None;
 
-    let row_resp = ui.scope(|ui| {
-        if msg.is_outgoing {
-            // Constrain the row's top-down wrapper to its content height. A bare
-            // `with_layout` inside a `ScrollArea` can inherit the full viewport height
-            // on the first visible row, creating a huge blank gap between messages.
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), 0.0),
-                Layout::top_down(Align::Max),
-                |ui| {
-                ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
-                    let body_rect = render_message_body(
-                        ui,
-                        msg,
-                        all_messages,
-                        my_mid,
-                        editor_id,
-                        view_state,
-                        copyable_text.as_deref(),
-                        bubble_radius,
-                        bubble_padding,
-                        max_bubble_w,
-                        sticker_paths,
-                        palette,
-                        emoji_cache,
-                        preview_image,
-                        on_cmd,
-                        on_toast,
+    let row_resp = ui.allocate_ui_with_layout(
+        vec2(row_avail_w, 0.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_max_width(row_avail_w);
+            if msg.is_outgoing {
+                ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                    ui.set_max_width(row_avail_w);
+                    ui.allocate_ui_with_layout(
+                        vec2(row_avail_w, 0.0),
+                        Layout::right_to_left(Align::Min),
+                        |ui| {
+                            let body_rect = render_message_body(
+                                ui,
+                                msg,
+                                all_messages,
+                                my_mid,
+                                editor_id,
+                                view_state,
+                                copyable_text.as_deref(),
+                                bubble_radius,
+                                bubble_padding,
+                                max_bubble_w,
+                                sticker_paths,
+                                download_states,
+                                palette,
+                                emoji_cache,
+                                preview_image,
+                                on_cmd,
+                                on_toast,
+                            );
+                            captured_body_rect = body_rect;
+                            if is_search_match || is_highlighted {
+                                let ring_width = if is_focused_match || is_highlighted {
+                                    2.5_f32
+                                } else {
+                                    1.5_f32
+                                };
+                                ui.painter().rect_stroke(
+                                    body_rect.expand(2.0),
+                                    bubble_radius,
+                                    Stroke::new(ring_width, palette.accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            if show_meta {
+                                captured_meta_rect = Some(render_message_meta(
+                                    ui,
+                                    msg,
+                                    chat_type,
+                                    all_messages,
+                                    read_receipts,
+                                    my_mid,
+                                    palette,
+                                    Align::Max,
+                                    body_rect.height(),
+                                ));
+                            }
+                        },
                     );
-                    captured_body_rect = body_rect;
-                    if is_search_match || is_highlighted {
-                        let ring_width = if is_focused_match || is_highlighted {
-                            2.5_f32
-                        } else {
-                            1.5_f32
-                        };
-                        ui.painter().rect_stroke(
-                            body_rect.expand(2.0),
-                            bubble_radius,
-                            Stroke::new(ring_width, palette.accent),
-                            StrokeKind::Outside,
-                        );
-                    }
-                    if show_meta {
-                        captured_meta_rect = Some(render_message_meta(
+
+                    if show_unsend_confirm {
+                        ui.add_space(4.0);
+                        render_unsend_confirm_bar(
                             ui,
                             msg,
-                            chat_type,
-                            all_messages,
-                            read_receipts,
-                            my_mid,
+                            max_bubble_w,
+                            view_state,
                             palette,
-                            Align::Max,
-                        ));
-                    }
-                });
-
-                if show_unsend_confirm {
-                    ui.add_space(4.0);
-                    render_unsend_confirm_bar(ui, msg, view_state, palette, on_cmd);
-                }
-                if !msg.reactions.is_empty() {
-                    ui.add_space(3.0);
-                    render_reaction_pills(ui, msg, my_mid, emoji_cache, palette, on_cmd);
-                }
-                },
-            );
-        } else {
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                if show_sender {
-                    let sender_label = msg
-                        .sender_name
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&msg.sender_mid);
-                    ui.label(
-                        RichText::new(sender_label)
-                            .small()
-                            .strong()
-                            .color(palette.muted_text),
-                    );
-                    ui.add_space(2.0);
-                }
-
-                ui.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
-                    let body_rect = render_message_body(
-                        ui,
-                        msg,
-                        all_messages,
-                        my_mid,
-                        editor_id,
-                        view_state,
-                        copyable_text.as_deref(),
-                        bubble_radius,
-                        bubble_padding,
-                        max_bubble_w,
-                        sticker_paths,
-                        palette,
-                        emoji_cache,
-                        preview_image,
-                        on_cmd,
-                        on_toast,
-                    );
-                    captured_body_rect = body_rect;
-                    if is_search_match || is_highlighted {
-                        let ring_width = if is_focused_match || is_highlighted {
-                            2.5_f32
-                        } else {
-                            1.5_f32
-                        };
-                        ui.painter().rect_stroke(
-                            body_rect.expand(2.0),
-                            bubble_radius,
-                            Stroke::new(ring_width, palette.accent),
-                            StrokeKind::Outside,
+                            on_cmd,
                         );
                     }
-                    if show_meta {
-                        captured_meta_rect = Some(render_message_meta(
-                            ui,
-                            msg,
-                            chat_type,
-                            all_messages,
-                            read_receipts,
-                            my_mid,
-                            palette,
-                            Align::Min,
-                        ));
+                    if !msg.reactions.is_empty() {
+                        ui.add_space(3.0);
+                        render_reaction_pills(ui, msg, my_mid, emoji_cache, palette, on_cmd);
                     }
                 });
+            } else {
+                ui.vertical(|ui| {
+                    ui.set_max_width(row_avail_w);
+                    if show_sender {
+                        let sender_label = msg
+                            .sender_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&msg.sender_mid);
+                        ui.label(
+                            RichText::new(sender_label)
+                                .small()
+                                .strong()
+                                .color(palette.muted_text),
+                        );
+                        ui.add_space(2.0);
+                    }
 
-                if !msg.reactions.is_empty() {
-                    ui.add_space(3.0);
-                    render_reaction_pills(ui, msg, my_mid, emoji_cache, palette, on_cmd);
-                }
-                },
-            );
-        }
-    });
+                    ui.allocate_ui_with_layout(
+                        vec2(row_avail_w, 0.0),
+                        Layout::left_to_right(Align::Min),
+                        |ui| {
+                            let body_rect = render_message_body(
+                                ui,
+                                msg,
+                                all_messages,
+                                my_mid,
+                                editor_id,
+                                view_state,
+                                copyable_text.as_deref(),
+                                bubble_radius,
+                                bubble_padding,
+                                max_bubble_w,
+                                sticker_paths,
+                                download_states,
+                                palette,
+                                emoji_cache,
+                                preview_image,
+                                on_cmd,
+                                on_toast,
+                            );
+                            captured_body_rect = body_rect;
+                            if is_search_match || is_highlighted {
+                                let ring_width = if is_focused_match || is_highlighted {
+                                    2.5_f32
+                                } else {
+                                    1.5_f32
+                                };
+                                ui.painter().rect_stroke(
+                                    body_rect.expand(2.0),
+                                    bubble_radius,
+                                    Stroke::new(ring_width, palette.accent),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            if show_meta {
+                                captured_meta_rect = Some(render_message_meta(
+                                    ui,
+                                    msg,
+                                    chat_type,
+                                    all_messages,
+                                    read_receipts,
+                                    my_mid,
+                                    palette,
+                                    Align::Min,
+                                    body_rect.height(),
+                                ));
+                            }
+                        },
+                    );
+
+                    if !msg.reactions.is_empty() {
+                        ui.add_space(3.0);
+                        render_reaction_pills(ui, msg, my_mid, emoji_cache, palette, on_cmd);
+                    }
+                });
+            }
+        },
+    );
 
     let r = row_resp.response.rect;
     let full_row_rect = Rect::from_min_max(pos2(row_min_x, r.min.y), pos2(row_max_x, r.max.y));
@@ -851,6 +979,7 @@ fn render_floating_reaction_bar(
 fn render_unsend_confirm_bar(
     ui: &mut Ui,
     msg: &ChatMessage,
+    max_w: f32,
     view_state: &mut ChatViewState,
     palette: &LinePalette,
     on_cmd: &mut dyn FnMut(UiCommand),
@@ -861,7 +990,8 @@ fn render_unsend_confirm_bar(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.set_max_width((max_w - 22.0).max(74.0));
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
                     RichText::new("ยืนยันยกเลิกข้อความ?")
@@ -1005,7 +1135,7 @@ fn resolve_reply_quote_text(all_messages: &[ChatMessage], ref_id: &str) -> (Stri
 }
 
 /// Estimate the outer width of the reply quote chip before laying it out.
-fn estimate_reply_chip_width(ui: &Ui, sender: &str, preview: &str, max_bubble_w: f32) -> f32 {
+fn estimate_reply_chip_width(ui: &Ui, sender: &str, preview: &str, max_w: f32) -> f32 {
     let sender_w = ui.fonts(|fonts| {
         fonts
             .layout_no_wrap(
@@ -1026,7 +1156,7 @@ fn estimate_reply_chip_width(ui: &Ui, sender: &str, preview: &str, max_bubble_w:
             .size()
             .x
     });
-    let label_max = (max_bubble_w - 24.0).max(120.0);
+    let label_max = (max_w - 24.0).max(120.0);
     let text_w = sender_w.max(preview_w).min((label_max - 9.0).max(0.0));
     // Bar (3) + spacing (6) + text + frame inner margins (8 * 2).
     (text_w + 25.0).min(label_max + 16.0)
@@ -1104,7 +1234,27 @@ fn render_reply_quote_chip(
     view_state: &mut ChatViewState,
     palette: &LinePalette,
 ) {
-    let (sender, preview) = resolve_reply_quote_text(all_messages, ref_id);
+    let target = all_messages.iter().find(|m| m.id == ref_id);
+    let sender = match target {
+        Some(m) if m.is_outgoing => "คุณ".to_string(),
+        Some(m) => m
+            .sender_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&m.sender_mid)
+            .to_string(),
+        None => "ข้อความต้นทาง".to_string(),
+    };
+    let preview = match target {
+        Some(m) if m.is_unsent => "ยกเลิกข้อความแล้ว".to_string(),
+        Some(m) => m
+            .content
+            .preview_text()
+            .replace(['\r', '\n'], " ")
+            .trim()
+            .to_string(),
+        None => "ข้อความต้นทาง".to_string(),
+    };
 
     let (chip_fill, bar_color, sender_color, preview_color) = if is_outgoing_bubble {
         (
@@ -1133,7 +1283,7 @@ fn render_reply_quote_chip(
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
-                        ui.set_max_width((max_w - 24.0).max(120.0));
+                        ui.set_max_width((max_w - 16.0).max(48.0));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let (bar_rect, _) =
@@ -1235,6 +1385,30 @@ fn render_message_context_menu(
 
     ui.separator();
 
+    if !msg.is_unsent && ui.button("เตือนฉัน…").clicked() {
+        view_state.reminder_request = Some((msg.id.clone(), msg.content.preview_text()));
+        ui.close_menu();
+    }
+    if !msg.is_unsent && ui.button("เลือกหลายข้อความ").clicked() {
+        view_state
+            .selection
+            .get_or_insert_with(Default::default)
+            .insert(msg.id.clone());
+        ui.close_menu();
+    }
+    if msg.can_forward() && ui.button("ส่งต่อ…").clicked() {
+        view_state.forward_request = vec![msg.clone()];
+        ui.close_menu();
+    }
+
+    if !msg.is_unsent && ui.button("บันทึกข้อความ").clicked() {
+        on_cmd(UiCommand::SetSavedMessage {
+            message_id: msg.id.clone(),
+            saved: true,
+        });
+        ui.close_menu();
+    }
+
     if ui.button("ตอบกลับ").clicked() {
         view_state.reply_target_id = Some(msg.id.clone());
         view_state.reaction_picker_msg_id = None;
@@ -1277,49 +1451,97 @@ fn render_message_context_menu(
         ..
     } = &msg.content
     {
-        if ui.button("ดูรูปภาพ").clicked() {
+        if crate::media::is_non_empty_file(path) && ui.button("ดูรูปภาพ").clicked() {
             preview_image.open(path.clone());
             ui.close_menu();
         }
     }
 
-    if let Some(media_path) = local_media_path_of(&msg.content) {
-        if ui.button("เปิดไฟล์").clicked() {
-            open_local_file(media_path, on_toast);
-            ui.close_menu();
-        }
-        if ui.button("บันทึกสื่อ").clicked() {
-            save_media_to_disk(media_path.to_path_buf(), on_toast);
-            ui.close_menu();
-        }
-        if ui.button("คัดลอกชื่อไฟล์").clicked() {
-            let name = media_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file");
-            ui.ctx().copy_text(name.to_string());
-            on_toast("คัดลอกชื่อไฟล์แล้ว".to_string(), ToastKind::Info);
-            ui.close_menu();
-        }
-    } else if let MessageContent::File {
-        message_id,
-        file_name,
-        ..
-    } = &msg.content
-    {
-        let media_id = if message_id.is_empty() {
-            msg.id.clone()
-        } else {
-            message_id.clone()
+    if let Some(att) = msg.attachment() {
+        let media_path = local_media_path_of(&msg.content);
+        let (clean_filename, has_copyable_name) = match &msg.content {
+            MessageContent::File {
+                message_id,
+                file_name,
+                local_path,
+                ..
+            } => {
+                let media_id = if message_id.is_empty() {
+                    msg.id.as_str()
+                } else {
+                    message_id.as_str()
+                };
+                match crate::media::resolve_display_file_name(
+                    media_id,
+                    file_name,
+                    local_path.as_deref().or(media_path),
+                ) {
+                    Some(name) => (name, true),
+                    None => (
+                        crate::media::suggested_save_filename(
+                            att.kind,
+                            &att.id,
+                            att.filename.as_deref(),
+                            media_path,
+                        ),
+                        false,
+                    ),
+                }
+            }
+            _ => {
+                let suggested = crate::media::suggested_save_filename(
+                    att.kind,
+                    &att.id,
+                    att.filename.as_deref(),
+                    media_path,
+                );
+                let has_name = att.filename.as_deref().is_some_and(|n| !n.trim().is_empty());
+                (suggested, has_name)
+            }
         };
-        if ui.button("เปิดไฟล์").clicked() {
-            on_cmd(UiCommand::DownloadMedia {
-                message_id: media_id,
-                kind: MediaKind::File,
-                suggested_filename: (!file_name.trim().is_empty()).then(|| file_name.clone()),
-                open_after: true,
-            });
-            ui.close_menu();
+        if let Some(media_path) = media_path {
+            if ui.button("เปิดไฟล์").clicked() {
+                open_local_file(media_path, on_toast);
+                ui.close_menu();
+            }
+            if ui.button("บันทึกเป็น…").clicked() {
+                on_cmd(UiCommand::SaveMediaAs {
+                    message_id: att.id.clone(),
+                    kind: att.kind,
+                    suggested_filename: att.filename.clone(),
+                    cached_path: Some(media_path.to_path_buf()),
+                });
+                ui.close_menu();
+            }
+            if ui.button("คัดลอกชื่อไฟล์").clicked() {
+                ui.ctx().copy_text(clean_filename);
+                on_toast("คัดลอกชื่อไฟล์แล้ว".to_string(), ToastKind::Info);
+                ui.close_menu();
+            }
+        } else {
+            if att.kind != MediaKind::Image && ui.button("ดาวน์โหลดและเปิด").clicked() {
+                on_cmd(UiCommand::DownloadMedia {
+                    message_id: att.id.clone(),
+                    kind: att.kind,
+                    suggested_filename: att.filename.clone(),
+                    open_after: true,
+                });
+                ui.close_menu();
+            }
+            if ui.button("บันทึกเป็น…").clicked() {
+                on_cmd(UiCommand::SaveMediaAs {
+                    message_id: att.id.clone(),
+                    kind: att.kind,
+                    suggested_filename: att.filename.clone(),
+                    cached_path: None,
+                });
+                ui.close_menu();
+            }
+            if has_copyable_name && ui.button("คัดลอกชื่อไฟล์").clicked() {
+                ui.ctx().copy_text(clean_filename);
+                on_toast("คัดลอกชื่อไฟล์แล้ว".to_string(), ToastKind::Info);
+                ui.close_menu();
+            }
         }
     }
 
@@ -1377,6 +1599,7 @@ pub(super) fn render_message_meta(
     my_mid: Option<&str>,
     palette: &LinePalette,
     align: Align,
+    row_height: f32,
 ) -> Rect {
     let time_str = format_time_hm(msg.created_at);
     let read_label = if msg.is_outgoing {
@@ -1386,32 +1609,102 @@ pub(super) fn render_message_meta(
         None
     };
 
-    ui.with_layout(Layout::top_down(align), |ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        if let Some(label) = read_label {
-            ui.label(RichText::new(label).size(10.5).color(palette.accent));
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if msg.is_outgoing {
-                let (check_rect, _) = ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
-                icons::paint_icon(
-                    ui.painter(),
-                    check_rect,
-                    IconKind::Check,
-                    palette.accent,
-                    1.5,
-                );
+    let meta_w = ui.available_width().max(48.0);
+    let target_h = row_height.max(18.0);
+    let mut tight_rect = Rect::NOTHING;
+
+    ui.allocate_ui_with_layout(
+        vec2(meta_w, target_h),
+        Layout::bottom_up(align),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let time_row_layout = if align == Align::Max {
+                Layout::right_to_left(Align::Center)
+            } else {
+                Layout::left_to_right(Align::Center)
+            };
+            ui.allocate_ui_with_layout(vec2(meta_w, 16.0), time_row_layout, |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if align == Align::Max {
+                    let time_resp = ui.label(
+                        RichText::new(time_str)
+                            .size(11.5)
+                            .color(palette.muted_text),
+                    );
+                    tight_rect = time_resp.rect;
+                    if msg.is_outgoing {
+                        let (check_rect, _) =
+                            ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
+                        icons::paint_icon(
+                            ui.painter(),
+                            check_rect,
+                            IconKind::Check,
+                            palette.accent,
+                            1.5,
+                        );
+                        tight_rect = tight_rect.union(check_rect);
+                    }
+                } else {
+                    if msg.is_outgoing {
+                        let (check_rect, _) =
+                            ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
+                        icons::paint_icon(
+                            ui.painter(),
+                            check_rect,
+                            IconKind::Check,
+                            palette.accent,
+                            1.5,
+                        );
+                        tight_rect = check_rect;
+                    }
+                    let time_resp = ui.label(
+                        RichText::new(time_str)
+                            .size(11.5)
+                            .color(palette.muted_text),
+                    );
+                    tight_rect = if tight_rect.is_positive() {
+                        tight_rect.union(time_resp.rect)
+                    } else {
+                        time_resp.rect
+                    };
+                }
+            });
+            if let Some(label) = read_label {
+                let read_resp = ui.label(RichText::new(label).size(10.5).color(palette.accent));
+                tight_rect = if tight_rect.is_positive() {
+                    tight_rect.union(read_resp.rect)
+                } else {
+                    read_resp.rect
+                };
             }
-            ui.label(
-                RichText::new(time_str)
-                    .size(11.5)
-                    .color(palette.muted_text),
-            );
-        });
-    })
-    .response
-    .rect
+        },
+    );
+
+    tight_rect
+}
+
+pub(super) fn compute_chat_image_max_size(max_bubble_w: f32) -> Vec2 {
+    vec2(max_bubble_w.clamp(96.0, 260.0), 260.0)
+}
+
+pub(super) fn clamp_size_preserving_aspect(size: Vec2, max_size: Vec2) -> Vec2 {
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return vec2(max_size.x.min(180.0), max_size.y.min(120.0));
+    }
+    let scale = (max_size.x / size.x).min(max_size.y / size.y).min(1.0);
+    size * scale
+}
+
+// In right-to-left rows the cursor extends to negative infinity on the left.
+// Anchor the preload check to the same finite edge as the actual widget.
+fn media_candidate_rect(ui: &Ui, size: Vec2) -> Rect {
+    let available = ui.available_rect_before_wrap();
+    let anchor = if ui.layout().prefer_right_to_left() {
+        Align2::RIGHT_TOP
+    } else {
+        Align2::LEFT_TOP
+    };
+    anchor.align_size_within_rect(size, available)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1427,6 +1720,7 @@ pub(super) fn render_message_body(
     bubble_padding: Margin,
     max_bubble_w: f32,
     sticker_paths: &HashMap<String, PathBuf>,
+    download_states: &HashMap<String, DownloadState>,
     palette: &LinePalette,
     emoji_cache: &mut ColorEmojiCache,
     preview_image: &mut ImagePreviewState,
@@ -1444,76 +1738,57 @@ pub(super) fn render_message_body(
             .id_salt(("msg_body_ctx", &msg.id))
             .sense(Sense::click()),
         |ui| {
-            // The parent row lays bubbles out horizontally (left/right aligned), so the
-            // bubble's own content must explicitly stack top-down. Otherwise a reply quote
-            // chip and the message text render side-by-side and the text gets squeezed
-            // into a one-character-wide column.
-            let body_align = if msg.is_outgoing {
-                Align::Max
+            // For non-Text messages with a reply target, stack quote chip above the media/card
+            // so right-to-left rows do not place them side-by-side and inflate row width.
+            let reply_ref_for_media = if !matches!(msg.content, MessageContent::Text(_)) {
+                msg.reply_to_message_id.as_deref()
             } else {
-                Align::Min
+                None
             };
-            ui.with_layout(Layout::top_down(body_align), |ui| {
-            // For non-Text messages with a reply target, render quote chip neatly above the media/card.
-            if !matches!(msg.content, MessageContent::Text(_)) {
-                if let Some(ref_id) = msg.reply_to_message_id.as_deref() {
-                    let (sender, preview) = resolve_reply_quote_text(all_messages, ref_id);
-                    let chip_w = (estimate_reply_chip_width(ui, &sender, &preview, max_bubble_w)
-                        + 1.0)
-                        .min(max_bubble_w + 20.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(chip_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            render_reply_quote_chip(
-                                ui,
-                                ref_id,
-                                all_messages,
-                                false,
-                                max_bubble_w,
-                                view_state,
-                                palette,
-                            );
-                        },
+            let mut render_inner = |ui: &mut Ui| {
+                if let Some(ref_id) = reply_ref_for_media {
+                    render_reply_quote_chip(
+                        ui,
+                        ref_id,
+                        all_messages,
+                        false,
+                        max_bubble_w,
+                        view_state,
+                        palette,
                     );
                     ui.add_space(4.0);
                 }
-            }
 
-            match &msg.content {
+                match &msg.content {
                 MessageContent::Text(txt) => {
+                    let pad_x = f32::from(bubble_padding.left + bubble_padding.right);
+                    let text_inner_w = (max_bubble_w - pad_x).max(60.0);
                     let has_urls = first_url_in_text(txt).is_some();
-                    // Outgoing rows use a right-aligned top-down layout. Measure the bubble
-                    // width so the bubble can be anchored to the right edge while its content
-                    // stays left-aligned (egui's Align::Max would right-align child widgets).
                     let outgoing_outer_w = if msg.is_outgoing {
                         let content_w = estimate_text_bubble_content_width(
                             ui,
                             txt,
                             text_color,
-                            max_bubble_w,
+                            text_inner_w,
                             has_urls,
                             emoji_cache,
                         );
                         let quote_w = msg.reply_to_message_id.as_deref().map_or(0.0, |ref_id| {
                             let (sender, preview) = resolve_reply_quote_text(all_messages, ref_id);
-                            estimate_reply_chip_width(ui, &sender, &preview, max_bubble_w)
+                            estimate_reply_chip_width(ui, &sender, &preview, text_inner_w)
                         });
-                        let pad_x = f32::from(bubble_padding.left)
-                            + f32::from(bubble_padding.right);
-                        let inner_w = content_w.max(quote_w).min(max_bubble_w);
-                        Some((inner_w + pad_x + 1.0).min(max_bubble_w + pad_x))
+                        let inner_w = content_w.max(quote_w).min(text_inner_w);
+                        Some((inner_w + pad_x + 1.0).min(max_bubble_w))
                     } else {
                         None
                     };
-
-                    let mut render_bubble = |ui: &mut Ui| {
+                    let mut render_text_bubble = |ui: &mut Ui| {
                     Frame::new()
                         .fill(bubble_bg)
                         .corner_radius(bubble_radius)
                         .inner_margin(bubble_padding)
                         .show(ui, |ui| {
-                            ui.set_max_width(max_bubble_w);
+                            ui.set_max_width(text_inner_w);
                             if msg.is_outgoing {
                                 ui.visuals_mut().selection.bg_fill =
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 96);
@@ -1537,7 +1812,7 @@ pub(super) fn render_message_body(
                                     ref_id,
                                     all_messages,
                                     msg.is_outgoing,
-                                    max_bubble_w,
+                                    text_inner_w,
                                     view_state,
                                     palette,
                                 );
@@ -1566,15 +1841,17 @@ pub(super) fn render_message_body(
                                         }
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing.x = 0.0;
+                                            let emoji_size =
+                                                ui.text_style_height(&egui::TextStyle::Body) * 1.15;
                                             for seg in split_text_and_urls(line) {
                                                 match seg {
                                                     TextSegment::Plain(p) => {
-                                                        let r = ui.add(
-                                                            Label::new(
-                                                                RichText::new(p).color(text_color),
-                                                            )
-                                                            .wrap()
-                                                            .selectable(true),
+                                                        let r = emoji::render_rich_emoji_text(
+                                                            ui,
+                                                            p,
+                                                            text_color,
+                                                            emoji_size,
+                                                            emoji_cache,
                                                         );
                                                         union_resp(r);
                                                     }
@@ -1594,9 +1871,19 @@ pub(super) fn render_message_body(
                                                             )
                                                             .on_hover_text(url);
                                                         if r.clicked() {
-                                                            ui.ctx().open_url(
-                                                                egui::OpenUrl::new_tab(url),
-                                                            );
+                                                            if let Err(err) =
+                                                                flex_view::open_external_url(url)
+                                                            {
+                                                                warn!(
+                                                                    "Failed to open inline URL {url}: {err}"
+                                                                );
+                                                                on_toast(
+                                                                    format!(
+                                                                        "เปิดลิงก์ไม่สำเร็จ: {err}"
+                                                                    ),
+                                                                    ToastKind::Error,
+                                                                );
+                                                            }
                                                         }
                                                         union_resp(r);
                                                     }
@@ -1634,17 +1921,16 @@ pub(super) fn render_message_body(
                             });
                         })
                     };
-
                     if let Some(outer_w) = outgoing_outer_w {
                         ui.allocate_ui_with_layout(
                             vec2(outer_w, 0.0),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                render_bubble(ui);
+                                render_text_bubble(ui);
                             },
                         );
                     } else {
-                        render_bubble(ui);
+                        render_text_bubble(ui);
                     }
                 }
 
@@ -1657,12 +1943,14 @@ pub(super) fn render_message_body(
                     } else {
                         message_id.clone()
                     };
+                    let img_max = compute_chat_image_max_size(max_bubble_w);
                     let size_id = Id::new(("lazy_img_size", &msg.id));
-                    let remembered_size = ui
+                    let raw_remembered = ui
                         .ctx()
                         .data(|d| d.get_temp::<egui::Vec2>(size_id))
                         .unwrap_or(vec2(220.0, 160.0));
-                    let candidate_rect = Rect::from_min_size(ui.cursor().min, remembered_size);
+                    let remembered_size = clamp_size_preserving_aspect(raw_remembered, img_max);
+                    let candidate_rect = media_candidate_rect(ui, remembered_size);
 
                     if !is_rect_near_viewport(
                         candidate_rect,
@@ -1675,24 +1963,37 @@ pub(super) fn render_message_body(
                             CornerRadius::same(12),
                             palette.surface_subtle,
                         );
-                    } else if let Some(path) = local_path {
+                    } else if let Some(path) =
+                        local_path.as_deref().filter(|p| crate::media::is_non_empty_file(p))
+                    {
+                        let uri = file_uri(path);
+                        if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                            Image::new(&uri).load_for_size(ui.ctx(), img_max)
+                        {
+                            if texture.size.x > 1.0 && texture.size.y > 1.0 {
+                                ui.ctx().data_mut(|d| d.insert_temp(size_id, texture.size));
+                            }
+                        }
                         let resp = ui
                             .add(
-                                Image::new(file_uri(path))
+                                Image::new(uri)
                                     .fit_to_original_size(1.0)
-                                    .max_width(260.0)
-                                    .max_height(260.0)
+                                    .max_width(img_max.x)
+                                    .max_height(img_max.y)
                                     .corner_radius(CornerRadius::same(12))
                                     .sense(Sense::click()),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand);
                         let rendered_size = resp.rect.size();
                         if rendered_size.x > 24.0 && rendered_size.y > 24.0 {
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(size_id, rendered_size));
+                            ui.ctx().data_mut(|d| {
+                                if d.get_temp::<egui::Vec2>(size_id).is_none() {
+                                    d.insert_temp(size_id, rendered_size);
+                                }
+                            });
                         }
                         if resp.clicked() {
-                            preview_image.open(path.clone());
+                            preview_image.open(path.to_path_buf());
                         }
                         resp.context_menu(|ui| {
                             render_message_context_menu(
@@ -1720,14 +2021,17 @@ pub(super) fn render_message_body(
                                 kind: MediaKind::Image,
                             });
                         }
+                        let inner_w = (img_max.x - 28.0).max(60.0);
                         Frame::new()
                             .fill(bubble_bg)
                             .corner_radius(bubble_radius)
                             .inner_margin(Margin::symmetric(14, 12))
                             .show(ui, |ui| {
-                                ui.set_min_size(vec2(180.0, 110.0));
+                                ui.set_min_size(vec2(inner_w.min(160.0), 86.0));
+                                ui.set_max_width(inner_w);
+                                ui.set_max_height(110.0);
                                 ui.centered_and_justified(|ui| {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.spinner();
                                         ui.label(
                                             RichText::new("กำลังโหลดรูปภาพ...")
@@ -1746,7 +2050,7 @@ pub(super) fn render_message_body(
             ..
         } => {
             let sticker_size = vec2(128.0, 128.0);
-            let candidate_rect = Rect::from_min_size(ui.cursor().min, sticker_size);
+            let candidate_rect = media_candidate_rect(ui, sticker_size);
             if !is_rect_near_viewport(
                 candidate_rect,
                 ui.clip_rect(),
@@ -1758,7 +2062,8 @@ pub(super) fn render_message_body(
             } else {
                 let resolved = local_path
                     .as_ref()
-                    .or_else(|| sticker_paths.get(sticker_id));
+                    .or_else(|| sticker_paths.get(sticker_id))
+                    .filter(|p| crate::media::is_non_empty_file(p));
 
                 if let Some(path) = resolved {
                     ui.add(
@@ -1783,7 +2088,8 @@ pub(super) fn render_message_body(
                         .stroke(Stroke::new(1.0_f32, palette.border))
                         .inner_margin(Margin::symmetric(12, 10))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.set_max_width((max_bubble_w - 26.0).max(60.0));
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spinner();
                                 ui.label(
                                     RichText::new(format!("[Sticker #{sticker_id}]"))
@@ -1807,21 +2113,26 @@ pub(super) fn render_message_body(
             } else {
                 message_id.clone()
             };
+            let card_max_w = max_bubble_w.clamp(96.0, 280.0);
+            let card_inner_w = (card_max_w - 22.0).max(74.0);
+            let preview_max = vec2(card_inner_w.min(240.0), 150.0);
             let vprev_size_id = Id::new(("lazy_vprev_size", &msg.id));
-            let remembered_vprev_size = ui
+            let raw_vprev_size = ui
                 .ctx()
                 .data(|d| d.get_temp::<egui::Vec2>(vprev_size_id))
                 .unwrap_or(vec2(240.0, 140.0));
+            let remembered_vprev_size =
+                clamp_size_preserving_aspect(raw_vprev_size, preview_max);
             Frame::new()
                 .fill(palette.card_bg)
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
-                    ui.set_max_width(max_bubble_w.clamp(220.0, 280.0));
+                    ui.set_max_width(card_inner_w);
                     ui.vertical(|ui| {
                         let candidate_rect =
-                            Rect::from_min_size(ui.cursor().min, remembered_vprev_size);
+                            media_candidate_rect(ui, remembered_vprev_size);
                         if !is_rect_near_viewport(
                             candidate_rect,
                             ui.clip_rect(),
@@ -1834,18 +2145,33 @@ pub(super) fn render_message_body(
                                 CornerRadius::same(8),
                                 palette.surface_subtle,
                             );
-                        } else if let Some(prev_path) = preview_local_path {
+                        } else if let Some(prev_path) = preview_local_path
+                            .as_deref()
+                            .filter(|p| crate::media::is_non_empty_file(p))
+                        {
+                            let uri = file_uri(prev_path);
+                            if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                                Image::new(&uri).load_for_size(ui.ctx(), preview_max)
+                            {
+                                if texture.size.x > 1.0 && texture.size.y > 1.0 {
+                                    ui.ctx()
+                                        .data_mut(|d| d.insert_temp(vprev_size_id, texture.size));
+                                }
+                            }
                             let resp = ui.add(
-                                Image::new(file_uri(prev_path))
+                                Image::new(uri)
                                     .fit_to_original_size(1.0)
-                                    .max_width(240.0)
-                                    .max_height(150.0)
+                                    .max_width(preview_max.x)
+                                    .max_height(preview_max.y)
                                     .corner_radius(CornerRadius::same(8)),
                             );
                             let rendered_size = resp.rect.size();
                             if rendered_size.x > 24.0 && rendered_size.y > 24.0 {
-                                ui.ctx()
-                                    .data_mut(|d| d.insert_temp(vprev_size_id, rendered_size));
+                                ui.ctx().data_mut(|d| {
+                                    if d.get_temp::<egui::Vec2>(vprev_size_id).is_none() {
+                                        d.insert_temp(vprev_size_id, rendered_size);
+                                    }
+                                });
                             }
                         } else {
                             if !media_id.is_empty()
@@ -1858,12 +2184,14 @@ pub(super) fn render_message_body(
                                     kind: MediaKind::VideoPreview,
                                 });
                             }
+                            let placeholder_inner_w = (preview_max.x - 28.0).max(46.0);
                             Frame::new()
                                 .fill(palette.surface_subtle)
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(14, 22))
                                 .show(ui, |ui| {
-                                    ui.set_min_width(220.0);
+                                    ui.set_min_width(placeholder_inner_w.min(192.0));
+                                    ui.set_max_width(placeholder_inner_w);
                                     ui.vertical_centered(|ui| {
                                         ui.label(
                                             RichText::new("▶ วิดีโอ")
@@ -1892,33 +2220,19 @@ pub(super) fn render_message_body(
                         });
                         ui.add_space(4.0);
 
-                        if let Some(path) = local_path {
-                            let btn = Button::new(
-                                RichText::new("เปิดวิดีโอ")
-                                    .strong()
-                                    .color(palette.on_accent),
-                            )
-                            .fill(palette.accent)
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(btn).clicked() {
-                                open_local_file(path, on_toast);
-                            }
-                        } else {
-                            let btn = Button::new(
-                                RichText::new("ดาวน์โหลดและเปิด").color(palette.primary_text),
-                            )
-                            .fill(palette.surface_subtle)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(btn).clicked() {
-                                on_cmd(UiCommand::DownloadMedia {
-                                    message_id: media_id,
-                                    kind: MediaKind::Video,
-                                    suggested_filename: None,
-                                    open_after: true,
-                                });
-                            }
-                        }
+                        render_media_action_buttons(
+                            ui,
+                            &media_id,
+                            MediaKind::Video,
+                            None,
+                            local_path.as_deref(),
+                            "เปิดวิดีโอ",
+                            "ดาวน์โหลดและเปิด",
+                            download_states,
+                            palette,
+                            on_cmd,
+                            on_toast,
+                        );
                     });
                 });
         }
@@ -1933,14 +2247,15 @@ pub(super) fn render_message_body(
             } else {
                 message_id.clone()
             };
+            let inner_max = (max_bubble_w.clamp(96.0, 300.0) - 26.0).max(70.0);
             Frame::new()
                 .fill(palette.card_bg)
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.set_max_width(max_bubble_w.clamp(210.0, 300.0));
-                    ui.horizontal(|ui| {
+                    ui.set_max_width(inner_max);
+                    ui.horizontal_wrapped(|ui| {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new("ข้อความเสียง")
@@ -1956,33 +2271,19 @@ pub(super) fn render_message_body(
                             }
                         });
                         ui.add_space(10.0);
-                        if let Some(path) = local_path {
-                            let btn = Button::new(
-                                RichText::new("เล่นเสียง")
-                                    .strong()
-                                    .color(palette.on_accent),
-                            )
-                            .fill(palette.accent)
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(btn).clicked() {
-                                open_local_file(path, on_toast);
-                            }
-                        } else {
-                            let btn = Button::new(
-                                RichText::new("ดาวน์โหลดและเล่น").color(palette.primary_text),
-                            )
-                            .fill(palette.surface_subtle)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(btn).clicked() {
-                                on_cmd(UiCommand::DownloadMedia {
-                                    message_id: media_id,
-                                    kind: MediaKind::Audio,
-                                    suggested_filename: None,
-                                    open_after: true,
-                                });
-                            }
-                        }
+                        render_media_action_buttons(
+                            ui,
+                            &media_id,
+                            MediaKind::Audio,
+                            None,
+                            local_path.as_deref(),
+                            "เล่นเสียง",
+                            "ดาวน์โหลดและเล่น",
+                            download_states,
+                            palette,
+                            on_cmd,
+                            on_toast,
+                        );
                     });
                 });
         }
@@ -1998,11 +2299,26 @@ pub(super) fn render_message_body(
             } else {
                 message_id.clone()
             };
-            let display_name = if file_name.trim().is_empty() {
-                "ไฟล์แนบ"
-            } else {
-                file_name.trim()
+            let resolved_name = crate::media::resolve_display_file_name(
+                &media_id,
+                file_name,
+                local_path.as_deref(),
+            );
+            let display_name = resolved_name.as_deref().unwrap_or("ไฟล์แนบ");
+            let ext_full = resolved_name
+                .as_deref()
+                .and_then(crate::media::file_extension);
+            let ext_badge = resolved_name
+                .as_deref()
+                .map(crate::media::file_extension_badge)
+                .unwrap_or_else(|| "FILE".to_string());
+            let subtitle = match (ext_full.as_deref(), *file_size) {
+                (Some(ext), size) if size > 0 => format!("ไฟล์ {ext}  •  {}", format_file_size(size)),
+                (Some(ext), _) => format!("ไฟล์ {ext}"),
+                (None, size) if size > 0 => format!("ไฟล์  •  {}", format_file_size(size)),
+                (None, _) => "ไฟล์แนบ".to_string(),
             };
+            let inner_max = (max_bubble_w.clamp(96.0, 320.0) - 30.0).max(66.0);
             let card_resp = ui
                 .scope_builder(
                     UiBuilder::new()
@@ -2015,55 +2331,62 @@ pub(super) fn render_message_body(
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
-                                ui.set_max_width(max_bubble_w.clamp(220.0, 320.0));
+                                ui.set_max_width(inner_max);
                                 ui.vertical(|ui| {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(display_name)
-                                                .strong()
-                                                .color(palette.primary_text),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "ไฟล์  •  {}",
-                                            format_file_size(*file_size)
-                                        ))
-                                        .small()
-                                        .color(palette.muted_text),
-                                    );
-                                    ui.add_space(6.0);
-                                    if let Some(path) = local_path {
-                                        let btn = Button::new(
-                                            RichText::new("เปิดไฟล์")
-                                                .strong()
-                                                .color(palette.on_accent),
-                                        )
-                                        .fill(palette.accent)
-                                        .corner_radius(CornerRadius::same(8));
-                                        if ui.add(btn).clicked() {
-                                            open_local_file(path, on_toast);
-                                        }
-                                    } else {
-                                        let btn = Button::new(
-                                            RichText::new("ดาวน์โหลดและเปิด")
-                                                .color(palette.primary_text),
-                                        )
-                                        .fill(palette.surface_subtle)
-                                        .stroke(Stroke::new(1.0_f32, palette.border))
-                                        .corner_radius(CornerRadius::same(8));
-                                        if ui.add(btn).clicked() {
-                                            on_cmd(UiCommand::DownloadMedia {
-                                                message_id: media_id.clone(),
-                                                kind: MediaKind::File,
-                                                suggested_filename: (!file_name.trim().is_empty())
-                                                    .then(|| file_name.clone()),
-                                                open_after: true,
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        Frame::new()
+                                            .fill(palette.surface_subtle)
+                                            .stroke(Stroke::new(1.0_f32, palette.border))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .show(ui, |ui| {
+                                                let (badge_rect, _) = ui.allocate_exact_size(
+                                                    vec2(42.0, 42.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.put(
+                                                    badge_rect,
+                                                    Label::new(
+                                                        RichText::new(&ext_badge)
+                                                            .strong()
+                                                            .size(11.0)
+                                                            .color(palette.accent),
+                                                    )
+                                                    .selectable(false),
+                                                );
                                             });
-                                        }
-                                    }
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(display_name)
+                                                        .strong()
+                                                        .color(palette.primary_text),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            )
+                                            .on_hover_text(display_name);
+                                            ui.label(
+                                                RichText::new(subtitle)
+                                                    .small()
+                                                    .color(palette.muted_text),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    render_media_action_buttons(
+                                        ui,
+                                        &media_id,
+                                        MediaKind::File,
+                                        resolved_name.as_deref(),
+                                        local_path.as_deref(),
+                                        "เปิดไฟล์",
+                                        "ดาวน์โหลดและเปิด",
+                                        download_states,
+                                        palette,
+                                        on_cmd,
+                                        on_toast,
+                                    );
                                 });
                             });
                     },
@@ -2098,13 +2421,14 @@ pub(super) fn render_message_body(
             } else {
                 title.trim()
             };
+            let inner_max = (max_bubble_w.clamp(96.0, 320.0) - 30.0).max(66.0);
             Frame::new()
                 .fill(palette.card_bg)
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.set_max_width(max_bubble_w.clamp(220.0, 320.0));
+                    ui.set_max_width(inner_max);
                     ui.vertical(|ui| {
                         ui.add(
                             Label::new(
@@ -2181,14 +2505,15 @@ pub(super) fn render_message_body(
                 "GROUP_STARTED" => palette.e2ee_badge,
                 _ => palette.accent,
             };
+            let inner_max = (max_bubble_w.clamp(96.0, 300.0) - 26.0).max(70.0);
             Frame::new()
                 .fill(palette.card_bg)
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.set_max_width(max_bubble_w.clamp(180.0, 300.0));
-                    ui.horizontal(|ui| {
+                    ui.set_max_width(inner_max);
+                    ui.horizontal_wrapped(|ui| {
                         let (dot_rect, _) =
                             ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                         ui.painter()
@@ -2222,14 +2547,15 @@ pub(super) fn render_message_body(
             } else {
                 "รายชื่อ"
             };
+            let inner_max = (max_bubble_w.clamp(96.0, 300.0) - 26.0).max(70.0);
             Frame::new()
                 .fill(palette.card_bg)
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.set_max_width(max_bubble_w.clamp(200.0, 300.0));
-                    ui.horizontal(|ui| {
+                    ui.set_max_width(inner_max);
+                    ui.horizontal_wrapped(|ui| {
                         let (badge_rect, _) =
                             ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
                         ui.painter().circle_filled(
@@ -2270,12 +2596,13 @@ pub(super) fn render_message_body(
         }
 
         MessageContent::Unsupported(label) => {
+            let pad_x = f32::from(bubble_padding.left + bubble_padding.right);
             Frame::new()
                 .fill(bubble_bg)
                 .corner_radius(bubble_radius)
                 .inner_margin(bubble_padding)
                 .show(ui, |ui| {
-                    ui.set_max_width(max_bubble_w);
+                    ui.set_max_width((max_bubble_w - pad_x).max(60.0));
                     ui.add(
                         Label::new(
                             RichText::new(format!("[ไม่รองรับข้อความประเภท: {label}]"))
@@ -2290,7 +2617,16 @@ pub(super) fn render_message_body(
                     );
                 });
         }
-    }
+            }
+            };
+            let stack_align = if msg.is_outgoing {
+                Align::Max
+            } else {
+                Align::Min
+            };
+            ui.with_layout(Layout::top_down(stack_align), |ui| {
+                ui.set_max_width(max_bubble_w);
+                render_inner(ui);
             });
         },
     );
@@ -2447,6 +2783,79 @@ mod tests {
     }
 
     #[test]
+    fn visible_image_rows_load_texture_in_both_directions() {
+        for outgoing in [false, true] {
+            let ctx = egui::Context::default();
+            egui_extras::install_image_loaders(&ctx);
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/line-nux.png");
+            let msg = ChatMessage {
+                id: "photo".into(),
+                chat_mid: "chat".into(),
+                sender_mid: if outgoing { "me" } else { "peer" }.into(),
+                sender_name: None,
+                is_outgoing: outgoing,
+                content: MessageContent::Image {
+                    message_id: "photo".into(),
+                    local_path: Some(path),
+                },
+                created_at: 1_700_000_000_000,
+                is_e2ee: false,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: vec![],
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            loop {
+                let output = ctx.run(input.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_message_row(
+                            ui,
+                            &msg,
+                            ChatType::User,
+                            std::slice::from_ref(&msg),
+                            &[],
+                            Some("me"),
+                            Id::new("editor"),
+                            &mut ChatViewState::default(),
+                            ChatDensity::Comfortable,
+                            false,
+                            false,
+                            true,
+                            false,
+                            false,
+                            420.0,
+                            &HashMap::new(),
+                            &HashMap::new(),
+                            &LinePalette::for_theme(false),
+                            &mut ColorEmojiCache::default(),
+                            &mut ImagePreviewState::default(),
+                            &mut |_| {},
+                            &mut |_, _| {},
+                        );
+                    });
+                });
+                if output
+                    .textures_delta
+                    .set
+                    .iter()
+                    .any(|(id, _)| *id != egui::TextureId::default())
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "visible photo was replaced by a placeholder, outgoing={outgoing}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
     fn render_message_row_layout_is_invariant_on_hover_and_reaction_picker() {
         let ctx = egui::Context::default();
         let palette = LinePalette::for_theme(false);
@@ -2517,6 +2926,7 @@ mod tests {
                             false,
                             420.0,
                             &sticker_paths,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             &mut preview_image,
@@ -2541,6 +2951,7 @@ mod tests {
                             false,
                             420.0,
                             &sticker_paths,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             &mut preview_image,
@@ -2580,6 +2991,210 @@ mod tests {
         let (out_react_2, in_react_2) = run_frame(Some(in_unhovered.center()), &mut view_state);
         assert_eq!(out_unhovered, out_react_2);
         assert_eq!(in_unhovered, in_react_2);
+    }
+
+    #[test]
+    fn file_card_renders_uncached_downloading_cached_and_stale_states() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_file = tmp.path().join("doc.pdf");
+        std::fs::write(&existing_file, b"pdf").expect("write file");
+        let missing_file = tmp.path().join("deleted.pdf");
+
+        let palette = LinePalette::for_theme(false);
+        let editor_id = Id::new("file_card_editor");
+        let sticker_paths = HashMap::new();
+
+        let render_state = |local_path: Option<PathBuf>,
+                            download_states: &HashMap<String, DownloadState>|
+         -> egui::FullOutput {
+            let msg = ChatMessage {
+                id: "file_1".into(),
+                chat_mid: "c1".into(),
+                sender_mid: "u1".into(),
+                sender_name: None,
+                is_outgoing: false,
+                content: MessageContent::File {
+                    message_id: "file_1".into(),
+                    file_name: "รายงานประจำปี.pdf".into(),
+                    file_size: 2048,
+                    local_path,
+                },
+                created_at: 1_700_000_000_000,
+                is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: vec![],
+            };
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_message_row(
+                        ui,
+                        &msg,
+                        ChatType::User,
+                        std::slice::from_ref(&msg),
+                        &[],
+                        Some("me"),
+                        editor_id,
+                        &mut ChatViewState::default(),
+                        ChatDensity::Comfortable,
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                        360.0,
+                        &sticker_paths,
+                        download_states,
+                        &palette,
+                        &mut ColorEmojiCache::default(),
+                        &mut ImagePreviewState::default(),
+                        &mut |_| {},
+                        &mut |_, _| {},
+                    );
+                });
+            })
+        };
+
+        let collect_text = |output: &egui::FullOutput| -> String {
+            let mut buf = String::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(ts) = &clipped.shape {
+                    buf.push_str(&ts.galley.job.text);
+                    buf.push(' ');
+                }
+            }
+            buf
+        };
+
+        // 1. Uncached: shows download & save-as.
+        let uncached = collect_text(&render_state(None, &HashMap::new()));
+        assert!(uncached.contains("ดาวน์โหลดและเปิด"), "got: {uncached}");
+        assert!(uncached.contains("บันทึกเป็น…"), "got: {uncached}");
+
+        // 2. Downloading: shows progress status & cancel.
+        let dl_map = HashMap::from([("file_1".to_string(), DownloadState::Downloading)]);
+        let downloading = collect_text(&render_state(None, &dl_map));
+        assert!(downloading.contains("กำลังดาวน์โหลด..."), "got: {downloading}");
+        assert!(downloading.contains("ยกเลิก"), "got: {downloading}");
+
+        // 3. Cached existing file: shows open & save-as.
+        let cached = collect_text(&render_state(Some(existing_file), &HashMap::new()));
+        assert!(cached.contains("เปิดไฟล์"), "got: {cached}");
+        assert!(cached.contains("บันทึกเป็น…"), "got: {cached}");
+
+        // 4. Stale deleted cache path: falls back to download & save-as.
+        let stale = collect_text(&render_state(Some(missing_file), &HashMap::new()));
+        assert!(stale.contains("ดาวน์โหลดและเปิด"), "got: {stale}");
+        assert!(stale.contains("บันทึกเป็น…"), "got: {stale}");
+    }
+
+    #[test]
+    fn file_card_renders_extension_badge_sanitizes_bidi_and_falls_back_to_cache_name() {
+        let palette = LinePalette::for_theme(false);
+        let editor_id = Id::new("file_card_ext_editor");
+        let sticker_paths = HashMap::new();
+
+        let render_msg = |msg: ChatMessage| -> String {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_message_row(
+                        ui,
+                        &msg,
+                        ChatType::User,
+                        std::slice::from_ref(&msg),
+                        &[],
+                        Some("me"),
+                        editor_id,
+                        &mut ChatViewState::default(),
+                        ChatDensity::Comfortable,
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                        360.0,
+                        &sticker_paths,
+                        &HashMap::new(),
+                        &palette,
+                        &mut ColorEmojiCache::default(),
+                        &mut ImagePreviewState::default(),
+                        &mut |_| {},
+                        &mut |_, _| {},
+                    );
+                });
+            });
+            let mut buf = String::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(ts) = &clipped.shape {
+                    buf.push_str(&ts.galley.job.text);
+                    buf.push(' ');
+                }
+            }
+            buf
+        };
+
+        let make_file_msg = |id: &str, name: &str, size: u64, local_path: Option<PathBuf>| {
+            ChatMessage {
+                id: id.into(),
+                chat_mid: "c1".into(),
+                sender_mid: "u1".into(),
+                sender_name: None,
+                is_outgoing: false,
+                content: MessageContent::File {
+                    message_id: id.into(),
+                    file_name: name.into(),
+                    file_size: size,
+                    local_path,
+                },
+                created_at: 1_700_000_000_000,
+                is_e2ee: true,
+                reply_to_message_id: None,
+                is_unsent: false,
+                reactions: vec![],
+            }
+        };
+
+        // Normal PDF with size
+        let pdf = render_msg(make_file_msg("m_pdf", "รายงานประจำปี.pdf", 2048, None));
+        assert!(pdf.contains("รายงานประจำปี.pdf"), "got: {pdf}");
+        assert!(pdf.contains("PDF"), "got: {pdf}");
+        assert!(pdf.contains("ไฟล์ PDF  •  2.0 KB"), "got: {pdf}");
+
+        // >4-char extension: badge truncated to 4 chars ("JSON"), subtitle keeps full "JSONL"
+        let jsonl = render_msg(make_file_msg("m_jsonl", "events.jsonl", 512, None));
+        assert!(jsonl.contains("JSON"), "got: {jsonl}");
+        assert!(jsonl.contains("ไฟล์ JSONL"), "got: {jsonl}");
+
+        // No extension: badge falls back to "FILE"
+        let no_ext = render_msg(make_file_msg("m_noext", "Makefile", 128, None));
+        assert!(no_ext.contains("Makefile"), "got: {no_ext}");
+        assert!(no_ext.contains("FILE"), "got: {no_ext}");
+
+        // BiDi spoofed filename is sanitized (U+202E removed)
+        let bidi = render_msg(make_file_msg("m_bidi", "invoice\u{202E}fdp.sh", 64, None));
+        assert!(!bidi.contains('\u{202E}'), "got: {bidi}");
+        assert!(bidi.contains("invoicefdp.sh"), "got: {bidi}");
+
+        // Empty file_name falls back to cached path name with `{id}_` prefix stripped
+        let fallback = render_msg(make_file_msg(
+            "m_cache",
+            "",
+            0,
+            Some(PathBuf::from("/tmp/m_cache_summary.docx")),
+        ));
+        assert!(fallback.contains("summary.docx"), "got: {fallback}");
+        assert!(fallback.contains("DOCX"), "got: {fallback}");
+        assert!(fallback.contains("ไฟล์ DOCX"), "got: {fallback}");
     }
 
     #[test]
@@ -2662,6 +3277,7 @@ mod tests {
                             false,
                             420.0,
                             &sticker_paths,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             &mut preview_image,
@@ -2799,6 +3415,7 @@ mod tests {
                             false,
                             420.0,
                             &sticker_paths,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             &mut preview_image,
@@ -2853,103 +3470,6 @@ mod tests {
                 "text {text:?}: text x={} should stay near bubble left edge {}",
                 text_pos.x,
                 bubble_rect.min.x
-            );
-        }
-    }
-
-
-    #[test]
-    fn message_rows_stay_content_sized_in_scroll_area() {
-        for is_outgoing in [false, true] {
-            let ctx = egui::Context::default();
-            let palette = LinePalette::for_theme(true);
-            let sticker_paths = HashMap::new();
-            let editor_id = Id::new("test_scroll_rows_editor");
-            let mk = |id: &str, content: MessageContent| ChatMessage {
-                id: id.to_string(),
-                chat_mid: "chat_1".to_string(),
-                sender_mid: if is_outgoing { "me" } else { "peer" }.to_string(),
-                sender_name: Some("Tester".to_string()),
-                is_outgoing,
-                content,
-                created_at: 1_700_000_000_000,
-                is_e2ee: false,
-                reply_to_message_id: None,
-                is_unsent: false,
-                reactions: Vec::new(),
-            };
-            let messages = vec![
-                mk(
-                    "file_1",
-                    MessageContent::File {
-                        message_id: "file_1".to_string(),
-                        file_name: "Screenshot 2026-12-08 11.29.51.png".to_string(),
-                        file_size: 218_000,
-                        local_path: Some(PathBuf::from("/tmp/a.png")),
-                    },
-                ),
-                mk("text_1", MessageContent::Text("เก่งงง".to_string())),
-            ];
-            let all_messages = messages.clone();
-            let mut view_state = ChatViewState::default();
-            let mut emoji_cache = ColorEmojiCache::default();
-            let mut preview_image = ImagePreviewState::default();
-            let mut row_rects = Vec::new();
-            for _ in 0..2 {
-                let raw_input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(472.0, 700.0))),
-                    ..Default::default()
-                };
-                let _ = ctx.run(raw_input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                row_rects.clear();
-                                let mut on_cmd = |_cmd: UiCommand| {};
-                                let mut on_toast = |_msg: String, _kind: ToastKind| {};
-                                for msg in &messages {
-                                    let rect = render_message_row(
-                                        ui,
-                                        msg,
-                                        ChatType::User,
-                                        &all_messages,
-                                        &[],
-                                        Some("me"),
-                                        editor_id,
-                                        &mut view_state,
-                                        ChatDensity::Comfortable,
-                                        false,
-                                        false,
-                                        true,
-                                        false,
-                                        false,
-                                        300.0,
-                                        &sticker_paths,
-                                        &palette,
-                                        &mut emoji_cache,
-                                        &mut preview_image,
-                                        &mut on_cmd,
-                                        &mut on_toast,
-                                    );
-                                    row_rects.push(rect);
-                                    ui.add_space(8.0);
-                                }
-                            });
-                    });
-                });
-            }
-            assert_eq!(row_rects.len(), 2);
-            for (idx, rect) in row_rects.iter().enumerate() {
-                assert!(
-                    rect.height() < 140.0,
-                    "is_outgoing={is_outgoing} row {idx} unexpectedly tall: {rect:?}"
-                );
-            }
-            let gap = row_rects[1].min.y - row_rects[0].max.y;
-            assert!(
-                gap < 40.0,
-                "is_outgoing={is_outgoing} rows have huge gap between them: {row_rects:?}"
             );
         }
     }

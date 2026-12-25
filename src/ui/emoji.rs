@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use egui::{vec2, Color32, ColorImage, Context, Image, Label, Response, RichText, Sense, TextureHandle, TextureOptions, Ui, UiBuilder};
@@ -9,6 +9,7 @@ use tracing::{info, warn};
 use unicode_segmentation::UnicodeSegmentation;
 
 const JUMBO_EMOJI_SIZE: f32 = 32.0;
+const MAX_EMOJI_CACHE_ENTRIES: usize = 512;
 
 /// Segment of a single line split into contiguous plain text and individual emoji graphemes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub struct ColorEmojiCache {
     shape_ctx: ShapeContext,
     scale_ctx: ScaleContext,
     textures: HashMap<String, Option<TextureHandle>>,
+    order: VecDeque<String>,
 }
 
 impl Default for ColorEmojiCache {
@@ -86,7 +88,32 @@ impl ColorEmojiCache {
             shape_ctx: ShapeContext::new(),
             scale_ctx: ScaleContext::new(),
             textures: HashMap::new(),
+            order: VecDeque::new(),
         }
+    }
+
+    /// Clear all cached emoji textures (e.g. on logout or media cache reset).
+    pub fn clear(&mut self) {
+        self.textures.clear();
+        self.order.clear();
+    }
+
+    fn insert_cached(&mut self, key: String, value: Option<TextureHandle>) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.textures.entry(key.clone())
+        {
+            e.insert(value);
+            return;
+        }
+        while self.textures.len() >= MAX_EMOJI_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.textures.remove(&oldest);
+            } else {
+                self.textures.clear();
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.textures.insert(key, value);
     }
 
     /// Return `true` when an OS color emoji font was discovered and loaded into memory.
@@ -157,7 +184,7 @@ impl ColorEmojiCache {
                 TextureOptions::LINEAR,
             )
         });
-        self.textures.insert(grapheme.to_owned(), handle.clone());
+        self.insert_cached(grapheme.to_owned(), handle.clone());
         handle
     }
 }
@@ -486,6 +513,34 @@ mod tests {
         assert_eq!(extract_jumbo_emojis("🦀🔥🇹🇭❤️"), None);
         assert_eq!(extract_jumbo_emojis("น้ำดื่ม 🦀"), None);
         assert_eq!(extract_jumbo_emojis("   "), None);
+    }
+
+    #[test]
+    fn color_emoji_cache_enforces_cap_and_clear() {
+        let mut cache = ColorEmojiCache {
+            font_bytes: None,
+            shape_ctx: ShapeContext::new(),
+            scale_ctx: ScaleContext::new(),
+            textures: HashMap::new(),
+            order: VecDeque::new(),
+        };
+
+        for i in 0..(MAX_EMOJI_CACHE_ENTRIES + 25) {
+            cache.insert_cached(format!("e{i}"), None);
+        }
+
+        assert_eq!(cache.textures.len(), MAX_EMOJI_CACHE_ENTRIES);
+        assert_eq!(cache.order.len(), MAX_EMOJI_CACHE_ENTRIES);
+        assert!(!cache.textures.contains_key("e0"));
+        assert!(!cache.textures.contains_key("e24"));
+        assert!(cache.textures.contains_key("e25"));
+        assert!(cache
+            .textures
+            .contains_key(&format!("e{}", MAX_EMOJI_CACHE_ENTRIES + 24)));
+
+        cache.clear();
+        assert!(cache.textures.is_empty());
+        assert!(cache.order.is_empty());
     }
 
     #[test]

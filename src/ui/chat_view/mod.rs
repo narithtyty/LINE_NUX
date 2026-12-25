@@ -5,7 +5,6 @@ mod preview;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -13,7 +12,7 @@ use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use egui::{
     pos2, vec2, Align, Area, Button, CentralPanel, Color32, Context, CornerRadius, CursorIcon,
     FontId, Frame, Id, Key, Label, LayerId, Layout, Margin, Modifiers, Order, PopupCloseBehavior,
-    Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, TopBottomPanel, Ui,
+    Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, TopBottomPanel, Ui, UiBuilder,
 };
 use tracing::warn;
 
@@ -29,9 +28,46 @@ use crate::ui::{sticker_picker, ToastKind};
 
 pub use bubble::{split_text_and_urls, TextSegment};
 pub use preview::{
-    clamp_preview_zoom, is_supported_image_path, is_valid_png_bytes, render_image_preview_modal,
-    ImagePreviewState,
+    clamp_preview_zoom, compute_preview_display_size, compute_preview_modal_size,
+    is_supported_image_path, is_valid_png_bytes, render_image_preview_modal, ImagePreviewState,
 };
+pub(crate) use composer::cleanup_ephemeral_staged_file;
+
+pub(super) fn compute_max_bubble_width(available_width: f32) -> f32 {
+    let avail = available_width.max(160.0);
+    let safe_row_cap = (avail - 104.0).max(96.0);
+    (avail * 0.68).min(safe_row_cap).clamp(96.0, 580.0)
+}
+
+fn render_isolated_timeline_row<R>(
+    ui: &mut Ui,
+    timeline_min_x: f32,
+    timeline_avail_w: f32,
+    id_salt: impl std::hash::Hash,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (R, Rect) {
+    let row_top = ui.cursor().min.y;
+    let row_bounds = Rect::from_min_size(
+        pos2(timeline_min_x, row_top),
+        vec2(timeline_avail_w, 0.0),
+    );
+    let mut child_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id_salt)
+            .max_rect(row_bounds)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    let mut row_clip = child_ui.clip_rect();
+    row_clip.min.x = row_clip.min.x.max(timeline_min_x - 2.0);
+    row_clip.max.x = row_clip.max.x.min(timeline_min_x + timeline_avail_w + 2.0);
+    child_ui.set_clip_rect(row_clip);
+
+    let ret = add_contents(&mut child_ui);
+    let row_h = child_ui.min_rect().height().max(0.0);
+    let (allocated_rect, _) =
+        ui.allocate_exact_size(vec2(timeline_avail_w, row_h), Sense::hover());
+    (ret, allocated_rect)
+}
 
 const GROUPING_WINDOW_MS: i64 = 180_000;
 
@@ -72,10 +108,22 @@ pub fn format_file_size(bytes: u64) -> String {
 }
 
 pub(crate) fn open_local_file(path: &Path, on_toast: &mut dyn FnMut(String, ToastKind)) {
-    let opener = crate::media::system_open_command();
-    if let Err(err) = Command::new(opener).arg(path).spawn() {
-        warn!("Failed to launch {opener} for {}: {err}", path.display());
-        on_toast(format!("เปิดไฟล์ไม่สำเร็จ: {err}"), ToastKind::Error);
+    match crate::media::open_path_safely(path) {
+        Ok(crate::media::OpenFileOutcome::Opened) => {}
+        Ok(crate::media::OpenFileOutcome::OpenedParentForSafety(ext)) => {
+            on_toast(
+                format!("เปิดโฟลเดอร์แทนเพื่อความปลอดภัย (ไฟล์ชนิด .{ext})"),
+                ToastKind::Info,
+            );
+        }
+        Err(err) => {
+            warn!(
+                "Failed to launch {} for {}: {err}",
+                crate::media::system_open_command(),
+                path.display()
+            );
+            on_toast(format!("เปิดไฟล์ไม่สำเร็จ: {err}"), ToastKind::Error);
+        }
     }
 }
 
@@ -169,12 +217,16 @@ fn local_date_of(ms: i64) -> Option<NaiveDate> {
 /// reply/reaction/unsend interaction state, and scroll position).
 #[derive(Debug, Default, Clone)]
 pub struct ChatViewState {
+    pub selection: Option<HashSet<String>>,
+    pub reminder_request: Option<(String, String)>,
+    pub forward_request: Vec<ChatMessage>,
     pub in_chat_search_open: bool,
     pub in_chat_search_query: String,
     pub in_chat_search_match_idx: usize,
     pub info_panel_open: bool,
     pub emoji_picker_open: bool,
     pub emoji_picker_tab: usize,
+    pub showing_context: bool,
     pub is_scrolled_up: bool,
     pub unread_while_scrolled_up: u32,
     pub jump_to_bottom_requested: bool,
@@ -187,6 +239,7 @@ pub struct ChatViewState {
     pub requested_media_keys: HashSet<String>,
     pub mention_selected_idx: usize,
     pub mention_dismissed: bool,
+    pub modal_open: bool,
 }
 
 impl ChatViewState {
@@ -223,6 +276,17 @@ impl ChatViewState {
 pub enum ChatViewAction {
     BackToList,
     Tab(TabBarAction),
+}
+
+/// Only visible, non-recalled messages, in timeline order regardless of click order.
+fn selected_messages<'a>(
+    messages: &'a [ChatMessage],
+    ids: &HashSet<String>,
+) -> Vec<&'a ChatMessage> {
+    messages
+        .iter()
+        .filter(|m| !m.is_unsent && ids.contains(&m.id))
+        .collect()
 }
 
 /// Find indices of messages in `messages` matching `query` (case-insensitive).
@@ -289,6 +353,7 @@ pub fn render_chat_view(
     selected_sticker_pack: &mut usize,
     sticker_paths: &HashMap<String, PathBuf>,
     prefetched_stickers: &mut HashSet<String>,
+    download_states: &HashMap<String, crate::domain::DownloadState>,
     palette: &LinePalette,
     emoji_cache: &mut ColorEmojiCache,
     draft: &mut String,
@@ -886,8 +951,8 @@ pub fn render_chat_view(
         }
     }
 
-    // 1c. Collapsible Conversation Info Panel (right side drawer when width >= 520px)
-    if view_state.info_panel_open && ui.available_width() >= 520.0 {
+    // 1c. Collapsible Conversation Info Panel (right side drawer when width >= 620px)
+    if view_state.info_panel_open && ui.available_width() >= 620.0 {
         if let Some(info_action) = info_panel::render_info_panel(
             ui,
             chat,
@@ -901,7 +966,65 @@ pub fn render_chat_view(
         }
     }
 
+    if let Some(ids) = &mut view_state.selection {
+        let selected = selected_messages(messages, ids);
+        let mut close = false;
+        TopBottomPanel::top("selection_actions").show_inside(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("เลือก {} ข้อความ", selected.len()));
+                if ui.button("เลือกทั้งหมดที่แสดง").clicked()
+                {
+                    ids.extend(
+                        messages
+                            .iter()
+                            .filter(|m| !m.is_unsent)
+                            .map(|m| m.id.clone()),
+                    );
+                }
+                if ui
+                    .add_enabled(!selected.is_empty(), Button::new("คัดลอก"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(
+                        selected
+                            .iter()
+                            .map(|m| m.content.preview_text())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                    on_toast("คัดลอกแล้ว".into(), ToastKind::Info);
+                }
+                let can_forward = !selected.is_empty() && selected.iter().all(|m| m.can_forward());
+                if ui
+                    .add_enabled(can_forward, Button::new("ส่งต่อ…"))
+                    .on_disabled_hover_text("เลือกเฉพาะข้อความ รูป วิดีโอ เสียง หรือไฟล์")
+                    .clicked()
+                {
+                    view_state.forward_request = selected.iter().map(|m| (*m).clone()).collect();
+                    close = true;
+                }
+                close |= ui.button("ยกเลิก").clicked();
+            });
+        });
+        if close {
+            view_state.selection = None;
+        }
+    }
+
     // 2a. Modern Message Composer pinned at very bottom
+    if view_state.showing_context {
+        TopBottomPanel::top("message_context").show_inside(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("ข้อความใกล้เคียงผลค้นหา");
+                if ui.button("กลับไปข้อความล่าสุด").clicked()
+                {
+                    on_cmd(UiCommand::SelectChat {
+                        chat_mid: chat.chat_mid.clone(),
+                    });
+                }
+            });
+        });
+    }
     let mention_candidates = composer::collect_mention_candidates(chat, messages, my_mid);
     let editor_id = composer::render_composer_panel(
         ui,
@@ -925,6 +1048,7 @@ pub fn render_chat_view(
         ui,
         &chat.chat_mid,
         staged_attachments,
+        images_dir,
         palette,
         on_cmd,
     );
@@ -974,9 +1098,14 @@ pub fn render_chat_view(
 
             let scroll_out = ScrollArea::vertical()
                 .id_salt(("chat_timeline", &chat.chat_mid))
+                .horizontal_scroll_offset(0.0)
                 .stick_to_bottom(stick_bottom)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let timeline_min_x = ui.max_rect().min.x;
+                    let timeline_avail_w = ui.available_width().max(160.0);
+                    let max_bubble_w = compute_max_bubble_width(timeline_avail_w);
+
                     if messages.is_empty() {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| {
@@ -989,29 +1118,36 @@ pub fn render_chat_view(
                     }
 
                     // Inline Load Older pill at top of message history
-                    if let Some(oldest) = messages.first() {
-                        ui.vertical_centered(|ui| {
-                            let load_btn = Button::new(
-                                RichText::new("โหลดข้อความเก่ากว่านี้")
-                                    .small()
-                                    .color(palette.muted_text),
-                            )
-                            .fill(palette.surface_subtle)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(14));
+                    if let Some(oldest) = messages.first().filter(|_| !view_state.showing_context) {
+                        let _ = render_isolated_timeline_row(
+                            ui,
+                            timeline_min_x,
+                            timeline_avail_w,
+                            "load_older_row",
+                            |ui| {
+                                ui.vertical_centered(|ui| {
+                                    let load_btn = Button::new(
+                                        RichText::new("โหลดข้อความเก่ากว่านี้")
+                                            .small()
+                                            .color(palette.muted_text),
+                                    )
+                                    .fill(palette.surface_subtle)
+                                    .stroke(Stroke::new(1.0_f32, palette.border))
+                                    .corner_radius(CornerRadius::same(14));
 
-                            if ui.add(load_btn).clicked() {
-                                on_cmd(UiCommand::LoadOlderMessages {
-                                    chat_mid: chat.chat_mid.clone(),
-                                    before_ts: oldest.created_at,
+                                    if ui.add(load_btn).clicked() {
+                                        on_cmd(UiCommand::LoadOlderMessages {
+                                            chat_mid: chat.chat_mid.clone(),
+                                            before_ts: oldest.created_at,
+                                        });
+                                    }
                                 });
-                            }
-                        });
+                            },
+                        );
                         ui.add_space(10.0);
                     }
 
                     let show_sender_names = chat.chat_type != ChatType::User;
-                    let max_bubble_w = (ui.available_width() * 0.68).clamp(200.0, 580.0);
                     let today = Local::now().date_naive();
                     let (burst_gap, change_gap) = match chat_density {
                         ChatDensity::Comfortable => (4.0, 14.0),
@@ -1033,19 +1169,29 @@ pub fn render_chat_view(
                                 if idx > 0 {
                                     ui.add_space(6.0);
                                 }
-                                ui.vertical_centered(|ui| {
-                                    Frame::new()
-                                        .fill(palette.date_pill_bg)
-                                        .corner_radius(CornerRadius::same(12))
-                                        .inner_margin(Margin::symmetric(12, 4))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(divider_label)
-                                                    .small()
-                                                    .color(palette.muted_text),
-                                            );
-                                        });
-                                });
+                                let font_id = egui::TextStyle::Small.resolve(ui.style());
+                                let galley = ui.painter().layout_no_wrap(
+                                    divider_label,
+                                    font_id,
+                                    palette.muted_text,
+                                );
+                                let pill_size = galley.size() + vec2(24.0, 8.0);
+                                let (row_rect, _) = ui.allocate_exact_size(
+                                    vec2(timeline_avail_w, pill_size.y),
+                                    Sense::hover(),
+                                );
+                                let pill_rect =
+                                    Rect::from_center_size(row_rect.center(), pill_size);
+                                ui.painter().rect_filled(
+                                    pill_rect,
+                                    CornerRadius::same(12),
+                                    palette.date_pill_bg,
+                                );
+                                ui.painter().galley(
+                                    pill_rect.center() - galley.size() * 0.5,
+                                    galley,
+                                    palette.muted_text,
+                                );
                                 ui.add_space(10.0);
                             }
                         }
@@ -1073,28 +1219,56 @@ pub fn render_chat_view(
                         let is_search_match = search_match_set.contains(&idx);
                         let is_focused_match = focused_match_msg_idx == Some(idx);
 
-                        let row_rect = bubble::render_message_row(
+                        let (_, row_rect) = render_isolated_timeline_row(
                             ui,
-                            msg,
-                            chat.chat_type,
-                            messages,
-                            read_receipts,
-                            my_mid,
-                            editor_id,
-                            view_state,
-                            chat_density,
-                            grouped_with_next,
-                            show_sender,
-                            show_meta,
-                            is_search_match,
-                            is_focused_match,
-                            max_bubble_w,
-                            sticker_paths,
-                            palette,
-                            emoji_cache,
-                            preview_image,
-                            on_cmd,
-                            on_toast,
+                            timeline_min_x,
+                            timeline_avail_w,
+                            ("timeline_msg_row", &msg.id),
+                            |ui| {
+                                if let Some(ids) = &mut view_state.selection {
+                                    if !msg.is_unsent {
+                                        let mut checked = ids.contains(&msg.id);
+                                        ui.push_id(("select", &msg.id), |ui| {
+                                            let label = if checked {
+                                                "เลือกแล้ว"
+                                            } else {
+                                                "เลือก"
+                                            };
+                                            if ui.checkbox(&mut checked, label).changed() {
+                                                if checked {
+                                                    ids.insert(msg.id.clone());
+                                                } else {
+                                                    ids.remove(&msg.id);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                let _ = bubble::render_message_row(
+                                    ui,
+                                    msg,
+                                    chat.chat_type,
+                                    messages,
+                                    read_receipts,
+                                    my_mid,
+                                    editor_id,
+                                    view_state,
+                                    chat_density,
+                                    grouped_with_next,
+                                    show_sender,
+                                    show_meta,
+                                    is_search_match,
+                                    is_focused_match,
+                                    max_bubble_w,
+                                    sticker_paths,
+                                    download_states,
+                                    palette,
+                                    emoji_cache,
+                                    preview_image,
+                                    on_cmd,
+                                    on_toast,
+                                );
+                            },
                         );
 
                         if scroll_to_match_idx == Some(idx)
@@ -1340,6 +1514,23 @@ mod tests {
             is_unsent: false,
             reactions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn multi_select_uses_timeline_order_and_excludes_recalled_items() {
+        let mut recalled = mk_msg("b", "u", false, 2);
+        recalled.is_unsent = true;
+        let timeline = [
+            mk_msg("a", "u", false, 1),
+            recalled,
+            mk_msg("c", "me", true, 3),
+        ];
+        let ids = HashSet::from(["c".into(), "b".into(), "a".into(), "stale".into()]);
+        let selected = selected_messages(&timeline, &ids);
+        assert_eq!(
+            selected.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["a", "c"]
+        );
     }
 
     fn local_ms(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> i64 {
@@ -1635,6 +1826,7 @@ mod tests {
                             &mut selected_sticker_pack,
                             &sticker_paths,
                             &mut prefetched_stickers,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             draft,
@@ -1805,14 +1997,39 @@ mod tests {
     }
 
     #[test]
-    fn mention_popup_geometry_inside_full_chat_view() {
+    fn compute_max_bubble_width_and_image_clamping_handle_narrow_panels() {
+        assert!(compute_max_bubble_width(120.0) >= 96.0);
+        assert_eq!(compute_max_bubble_width(228.0), 124.0);
+        assert_eq!(compute_max_bubble_width(1000.0), 580.0);
+
+        assert_eq!(bubble::compute_chat_image_max_size(96.0), vec2(96.0, 260.0));
+        assert_eq!(bubble::compute_chat_image_max_size(400.0), vec2(260.0, 260.0));
+
+        let clamped_wide =
+            bubble::clamp_size_preserving_aspect(vec2(800.0, 200.0), vec2(140.0, 260.0));
+        assert!((clamped_wide.x - 140.0).abs() < 0.01);
+        assert!((clamped_wide.y - 35.0).abs() < 0.01);
+
+        let small = bubble::clamp_size_preserving_aspect(vec2(100.0, 50.0), vec2(260.0, 260.0));
+        assert_eq!(small, vec2(100.0, 50.0));
+    }
+
+    #[test]
+    fn wide_image_messages_stay_within_viewport_when_panel_resizes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img = image::RgbaImage::from_fn(800, 200, |x, y| {
+            image::Rgba([(x % 255) as u8, (y % 255) as u8, 120, 255])
+        });
+        let img_path = dir.path().join("wide_chat.png");
+        img.save(&img_path).expect("save wide png");
+
         let ctx = Context::default();
-        ctx.set_pixels_per_point(2.0);
-        let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 740.0));
+        egui_extras::install_image_loaders(&ctx);
+        let palette = LinePalette::for_theme(false);
         let chat = ChatSummary {
-            chat_mid: "c_group".to_string(),
-            name: "Group".to_string(),
-            chat_type: ChatType::Group,
+            chat_mid: "c_wide".to_string(),
+            name: "Wide Image Chat".to_string(),
+            chat_type: ChatType::User,
             avatar_url: None,
             avatar_local_path: None,
             last_message_preview: String::new(),
@@ -1822,53 +2039,114 @@ mod tests {
             is_muted: false,
             is_favorite: false,
         };
-        let messages: Vec<ChatMessage> = [
-            ("u_andaman", "Andaman Maurel"),
-            ("u_tongpol", "Tongpol Tan VRB"),
-            ("u_ang", "Ang"),
-            ("u_woranit", "Woranit"),
-            ("u_more", "More Member"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (mid, name))| ChatMessage {
-            id: format!("m{idx}"),
-            chat_mid: chat.chat_mid.clone(),
-            sender_mid: mid.to_string(),
-            sender_name: Some(name.to_string()),
-            is_outgoing: false,
-            content: MessageContent::Text("hello".to_string()),
-            created_at: 1_700_000_000_000 + idx as i64 * 1000,
-            is_e2ee: false,
-            reply_to_message_id: None,
-            is_unsent: false,
-            reactions: Vec::new(),
-        })
-        .collect();
-        let palette = LinePalette::for_theme(true);
-        let mut view_state = ChatViewState::default();
+        let mut msg_reply_target = mk_msg("m_ref", "u_peer", false, 1_700_000_000_000);
+        msg_reply_target.content = MessageContent::Text("ข้อความอ้างอิงสั้นๆ".to_string());
+
+        let mut msg_in = mk_msg("m_in", "u_peer", false, 1_700_000_060_000);
+        msg_in.content = MessageContent::Image {
+            message_id: "img_in".to_string(),
+            local_path: Some(img_path.clone()),
+        };
+
+        let mut msg_out = mk_msg("m_out", "u_me", true, 1_700_000_120_000);
+        msg_out.reply_to_message_id = Some("m_ref".to_string());
+        msg_out.content = MessageContent::Image {
+            message_id: "img_out".to_string(),
+            local_path: Some(img_path),
+        };
+
+        let messages = vec![msg_reply_target, msg_in, msg_out];
+        let mut view_state = ChatViewState {
+            info_panel_open: true,
+            ..Default::default()
+        };
         let mut emoji_cache = ColorEmojiCache::default();
         let mut selected_sticker_pack = 0usize;
         let sticker_paths = HashMap::new();
         let mut prefetched_stickers = HashSet::new();
-        let mut draft = "@".to_string();
+        let mut draft = String::new();
         let mut staged_attachments: Vec<StagedAttachment> = Vec::new();
         let mut sticker_picker_open = false;
         let mut preview_image = ImagePreviewState::default();
-        let images_dir = PathBuf::from("/tmp");
+        let images_dir = dir.path().to_path_buf();
         let (file_picker_tx, _file_picker_rx) = std::sync::mpsc::channel();
-        let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
-        let mut rects: Vec<Rect> = Vec::new();
-        for _ in 0..3 {
-            let raw_input = egui::RawInput {
+
+        for panel_w in [640.0_f32, 360.0, 260.0, 520.0] {
+            let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(panel_w, 720.0));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let tex_rects = loop {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                };
+                let output = ctx.run(raw, |ctx| {
+                    CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut on_cmd = |_cmd: UiCommand| {};
+                            let mut on_toast = |_msg: String, _kind: ToastKind| {};
+                            render_chat_view(
+                                ui,
+                                Some(&chat),
+                                &messages,
+                                &[],
+                                &[],
+                                Some("u_me"),
+                                ChatDensity::Comfortable,
+                                false,
+                                false,
+                                &mut view_state,
+                                &[],
+                                &mut selected_sticker_pack,
+                                &sticker_paths,
+                                &mut prefetched_stickers,
+                                &HashMap::new(),
+                                &palette,
+                                &mut emoji_cache,
+                                &mut draft,
+                                &mut staged_attachments,
+                                &mut sticker_picker_open,
+                                &mut preview_image,
+                                &images_dir,
+                                false,
+                                &file_picker_tx,
+                                &mut on_cmd,
+                                &mut on_toast,
+                            );
+                        });
+                });
+                let rects: Vec<(Rect, Rect)> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| {
+                        let has_tex = match &clipped.shape {
+                            Shape::Mesh(m) => m.texture_id != egui::TextureId::default(),
+                            Shape::Rect(r) => r.fill_texture_id() != egui::TextureId::default(),
+                            _ => false,
+                        };
+                        has_tex.then_some((clipped.shape.visual_bounding_rect(), clipped.clip_rect))
+                    })
+                    .collect();
+                if rects.len() >= 2 {
+                    break rects;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected both wide images to load at panel_w={panel_w}, found {} rects",
+                    rects.len()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+
+            // Run one extra frame at the same width to verify remembered_size also fits cleanly.
+            let raw = egui::RawInput {
                 screen_rect: Some(screen_rect),
                 ..Default::default()
             };
-            let output = ctx.run(raw_input, |ctx| {
+            let settled = ctx.run(raw, |ctx| {
                 CentralPanel::default()
+                    .frame(Frame::NONE)
                     .show(ctx, |ui| {
-                        // Simulate the tab bar above the chat view in the real app.
-                        let _ = ui.allocate_space(vec2(ui.available_width(), 40.0));
                         let mut on_cmd = |_cmd: UiCommand| {};
                         let mut on_toast = |_msg: String, _kind: ToastKind| {};
                         render_chat_view(
@@ -1886,6 +2164,7 @@ mod tests {
                             &mut selected_sticker_pack,
                             &sticker_paths,
                             &mut prefetched_stickers,
+                            &HashMap::new(),
                             &palette,
                             &mut emoji_cache,
                             &mut draft,
@@ -1900,37 +2179,858 @@ mod tests {
                         );
                     });
             });
-            texts.clear();
-            rects.clear();
-            for clipped in &output.shapes {
-                match &clipped.shape {
-                    egui::epaint::Shape::Text(ts) => {
-                        texts.push((ts.galley.text().to_string(), ts.pos));
-                    }
-                    egui::epaint::Shape::Rect(rs) => rects.push(rs.rect),
-                    _ => {}
-                }
+            let settled_rects: Vec<(Rect, Rect)> = settled
+                .shapes
+                .iter()
+                .filter_map(|clipped| {
+                    let has_tex = match &clipped.shape {
+                        Shape::Mesh(m) => m.texture_id != egui::TextureId::default(),
+                        Shape::Rect(r) => r.fill_texture_id() != egui::TextureId::default(),
+                        _ => false,
+                    };
+                    has_tex.then_some((clipped.shape.visual_bounding_rect(), clipped.clip_rect))
+                })
+                .collect();
+            assert!(
+                settled_rects.len() >= 2,
+                "expected both wide images rendered after settle at panel_w={panel_w}, found {}",
+                settled_rects.len()
+            );
+
+            for (idx, (img_rect, clip_rect)) in tex_rects
+                .iter()
+                .chain(settled_rects.iter())
+                .enumerate()
+            {
+                assert!(
+                    img_rect.min.x >= clip_rect.min.x - 1.0
+                        && img_rect.max.x <= clip_rect.max.x + 1.0,
+                    "panel_w={panel_w} image#{idx} rect {img_rect:?} clipped by viewport {clip_rect:?}"
+                );
+                assert!(
+                    img_rect.min.x >= screen_rect.min.x - 1.0
+                        && img_rect.max.x <= screen_rect.max.x + 1.0,
+                    "panel_w={panel_w} image#{idx} rect {img_rect:?} escaped screen {screen_rect:?}"
+                );
             }
         }
-        for (t, p) in &texts {
-            eprintln!("  text {p:?} {t:?}");
-        }
-        for r in &rects {
-            eprintln!("  rect {r:?} size={:?}", r.size());
-        }
-        let (_, input_pos) = texts
+    }
+
+    fn collect_textured_rects(output: &egui::FullOutput) -> Vec<(Rect, Rect)> {
+        output
+            .shapes
             .iter()
-            .find(|(t, _)| t == "@")
-            .expect("composer input text");
-        let (_, all_pos) = texts
-            .iter()
-            .find(|(t, _)| t.contains("@All"))
-            .expect("mention popup row");
+            .filter_map(|clipped| {
+                let has_tex = match &clipped.shape {
+                    Shape::Mesh(m) => m.texture_id != egui::TextureId::default(),
+                    Shape::Rect(r) => r.fill_texture_id() != egui::TextureId::default(),
+                    _ => false,
+                };
+                has_tex.then_some((clipped.shape.visual_bounding_rect(), clipped.clip_rect))
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_chat_at_size(
+        ctx: &Context,
+        screen_rect: Rect,
+        chat: &ChatSummary,
+        messages: &[ChatMessage],
+        read_receipts: &[ReadReceipt],
+        view_state: &mut ChatViewState,
+        palette: &LinePalette,
+        images_dir: &Path,
+    ) -> egui::FullOutput {
+        let mut emoji_cache = ColorEmojiCache::default();
+        let mut selected_sticker_pack = 0usize;
+        let sticker_paths = HashMap::new();
+        let mut prefetched_stickers = HashSet::new();
+        let mut draft = String::new();
+        let mut staged_attachments: Vec<StagedAttachment> = Vec::new();
+        let mut sticker_picker_open = false;
+        let mut preview_image = ImagePreviewState::default();
+        let (file_picker_tx, _file_picker_rx) = std::sync::mpsc::channel();
+        let raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut on_cmd = |_cmd: UiCommand| {};
+                let mut on_toast = |_msg: String, _kind: ToastKind| {};
+                render_chat_view(
+                    ui,
+                    Some(chat),
+                    messages,
+                    read_receipts,
+                    &[],
+                    Some("u_me"),
+                    ChatDensity::Comfortable,
+                    false,
+                    false,
+                    view_state,
+                    &[],
+                    &mut selected_sticker_pack,
+                    &sticker_paths,
+                    &mut prefetched_stickers,
+                    &HashMap::new(),
+                    palette,
+                    &mut emoji_cache,
+                    &mut draft,
+                    &mut staged_attachments,
+                    &mut sticker_picker_open,
+                    &mut preview_image,
+                    images_dir,
+                    false,
+                    &file_picker_tx,
+                    &mut on_cmd,
+                    &mut on_toast,
+                );
+            });
+        })
+    }
+
+    #[test]
+    fn outgoing_reply_images_stay_right_aligned_and_do_not_drift_subsequent_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img = image::RgbaImage::from_fn(800, 200, |x, y| {
+            image::Rgba([(x % 255) as u8, (y % 255) as u8, 160, 255])
+        });
+        let img_path = dir.path().join("reply_wide.png");
+        img.save(&img_path).expect("save reply wide png");
+
+        let ctx = Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let palette = LinePalette::for_theme(false);
+        let chat = ChatSummary {
+            chat_mid: "c_reply".to_string(),
+            name: "Reply Drift Chat".to_string(),
+            chat_type: ChatType::User,
+            avatar_url: None,
+            avatar_local_path: None,
+            last_message_preview: String::new(),
+            last_message_at: 0,
+            unread_count: 0,
+            is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
+        };
+
+        let mut text_ref = mk_msg("m_ref", "u_peer", false, 1_700_000_000_000);
+        text_ref.content = MessageContent::Text("ข้อความอ้างอิงสำหรับการตอบกลับด้วยรูปภาพ".to_string());
+
+        let mut out_reply_img_1 = mk_msg("m_out_r1", "u_me", true, 1_700_000_060_000);
+        out_reply_img_1.reply_to_message_id = Some("m_ref".to_string());
+        out_reply_img_1.content = MessageContent::Image {
+            message_id: "img_r1".to_string(),
+            local_path: Some(img_path.clone()),
+        };
+
+        let mut out_reply_img_2 = mk_msg("m_out_r2", "u_me", true, 1_700_000_120_000);
+        out_reply_img_2.reply_to_message_id = Some("m_ref".to_string());
+        out_reply_img_2.content = MessageContent::Image {
+            message_id: "img_r2".to_string(),
+            local_path: Some(img_path.clone()),
+        };
+
+        let mut in_img_after = mk_msg("m_in_after", "u_peer", false, 1_700_000_180_000);
+        in_img_after.content = MessageContent::Image {
+            message_id: "img_in_after".to_string(),
+            local_path: Some(img_path.clone()),
+        };
+
+        let mut out_img_after = mk_msg("m_out_after", "u_me", true, 1_700_000_240_000);
+        out_img_after.content = MessageContent::Image {
+            message_id: "img_out_after".to_string(),
+            local_path: Some(img_path),
+        };
+
+        let messages = vec![
+            text_ref,
+            out_reply_img_1,
+            out_reply_img_2,
+            in_img_after,
+            out_img_after,
+        ];
+        let mut view_state = ChatViewState::default();
+
+        for panel_w in [640.0_f32, 360.0, 260.0, 720.0] {
+            let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(panel_w, 760.0));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut tex_rects = loop {
+                let out = render_chat_at_size(
+                    &ctx,
+                    screen_rect,
+                    &chat,
+                    &messages,
+                    &[],
+                    &mut view_state,
+                    &palette,
+                    dir.path(),
+                );
+                let rects = collect_textured_rects(&out);
+                if rects.len() >= 4 {
+                    break rects;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected all 4 images to render at panel_w={panel_w}, found {}",
+                    rects.len()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+
+            // One extra settle frame to verify remembered/cached sizes stay aligned.
+            let settled = render_chat_at_size(
+                &ctx,
+                screen_rect,
+                &chat,
+                &messages,
+                &[],
+                &mut view_state,
+                &palette,
+                dir.path(),
+            );
+            let mut settled_rects = collect_textured_rects(&settled);
+            assert!(
+                settled_rects.len() >= 4,
+                "expected all 4 images after settle at panel_w={panel_w}, found {}",
+                settled_rects.len()
+            );
+
+            tex_rects.sort_by(|a, b| a.0.min.y.total_cmp(&b.0.min.y));
+            settled_rects.sort_by(|a, b| a.0.min.y.total_cmp(&b.0.min.y));
+
+            for (idx, (img_rect, clip_rect)) in settled_rects.iter().enumerate() {
+                assert!(
+                    img_rect.min.x >= clip_rect.min.x - 1.0
+                        && img_rect.max.x <= clip_rect.max.x + 1.0,
+                    "panel_w={panel_w} image#{idx} rect {img_rect:?} escaped clip {clip_rect:?}"
+                );
+            }
+
+            if panel_w >= 640.0 {
+                // Order top-to-bottom: [out_reply_1, out_reply_2, in_after, out_after]
+                let (r_out1, c_out1) = settled_rects[0];
+                let (r_out2, c_out2) = settled_rects[1];
+                let (r_in, c_in) = settled_rects[2];
+                let (r_out3, c_out3) = settled_rects[3];
+                assert!(
+                    r_out1.center().x > c_out1.center().x,
+                    "panel_w={panel_w} out_reply_img_1 should be right-aligned: {r_out1:?} vs {c_out1:?}"
+                );
+                assert!(
+                    r_out2.center().x > c_out2.center().x,
+                    "panel_w={panel_w} out_reply_img_2 should be right-aligned: {r_out2:?} vs {c_out2:?}"
+                );
+                assert!(
+                    r_in.min.x < c_in.center().x,
+                    "panel_w={panel_w} in_img_after should stay left-aligned: {r_in:?} vs {c_in:?}"
+                );
+                assert!(
+                    r_out3.center().x > c_out3.center().x,
+                    "panel_w={panel_w} out_img_after should be right-aligned: {r_out3:?} vs {c_out3:?}"
+                );
+                assert!(
+                    (r_out1.max.x - r_out2.max.x).abs() <= 2.0
+                        && (r_out2.max.x - r_out3.max.x).abs() <= 2.0,
+                    "outgoing images should align on the same right edge without drift: out1={r_out1:?}, out2={r_out2:?}, out3={r_out3:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_and_scrolled_chats_do_not_inflate_or_cull_visible_images_on_resize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img = image::RgbaImage::from_fn(480, 320, |x, y| {
+            image::Rgba([(x % 255) as u8, 120, (y % 255) as u8, 255])
+        });
+        let img_path = dir.path().join("photo_resize.png");
+        img.save(&img_path).expect("save photo png");
+
+        let ctx = Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let palette = LinePalette::for_theme(false);
+        let chat = ChatSummary {
+            chat_mid: "c_short".to_string(),
+            name: "Short Chat".to_string(),
+            chat_type: ChatType::User,
+            avatar_url: None,
+            avatar_local_path: None,
+            last_message_preview: String::new(),
+            last_message_at: 0,
+            unread_count: 0,
+            is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
+        };
+
+        // Part A: Short chat with 2 images in a 720px-tall viewport
+        let mut short_in = mk_msg("s_in", "u_peer", false, 1_700_000_000_000);
+        short_in.content = MessageContent::Image {
+            message_id: "s_img_in".to_string(),
+            local_path: Some(img_path.clone()),
+        };
+        let mut short_out = mk_msg("s_out", "u_me", true, 1_700_000_060_000);
+        short_out.content = MessageContent::Image {
+            message_id: "s_img_out".to_string(),
+            local_path: Some(img_path.clone()),
+        };
+        let short_messages = vec![short_in, short_out];
+        let mut short_vs = ChatViewState::default();
+        let short_screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 720.0));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut short_rects = loop {
+            let out = render_chat_at_size(
+                &ctx,
+                short_screen,
+                &chat,
+                &short_messages,
+                &[],
+                &mut short_vs,
+                &palette,
+                dir.path(),
+            );
+            let rects = collect_textured_rects(&out);
+            if rects.len() >= 2 {
+                break rects;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected both short chat images to render, got {}",
+                rects.len()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        short_rects.sort_by(|a, b| a.0.min.y.total_cmp(&b.0.min.y));
         assert!(
-            input_pos.y - all_pos.y < 260.0,
-            "popup too high: @All y={} composer input y={}",
-            all_pos.y,
-            input_pos.y
+            short_rects[0].0.height() < 220.0 && short_rects[1].0.height() < 220.0,
+            "image rows must not inflate to viewport height: {short_rects:?}"
         );
+        assert!(
+            short_rects[0].0.min.y < 260.0,
+            "first image should sit near top of short chat, not pushed to bottom: {:?}",
+            short_rects[0].0
+        );
+        assert!(
+            (short_rects[1].0.min.y - short_rects[0].0.max.y) < 120.0,
+            "second image should sit right below first image without giant gap: {short_rects:?}"
+        );
+
+        // Part B: Longer chat with image at row 0 + wrapping text messages resized across widths
+        let long_chat = ChatSummary {
+            chat_mid: "c_long_resize".to_string(),
+            name: "Long Resize Chat".to_string(),
+            ..chat
+        };
+        let mut long_messages = Vec::new();
+        let mut first_img = mk_msg("l_img_0", "u_peer", false, 1_700_000_000_000);
+        first_img.content = MessageContent::Image {
+            message_id: "l_img_0".to_string(),
+            local_path: Some(img_path.clone()),
+        };
+        long_messages.push(first_img);
+        for i in 1..=10 {
+            let mut m = mk_msg(
+                &format!("l_txt_{i}"),
+                if i % 2 == 0 { "u_me" } else { "u_peer" },
+                i % 2 == 0,
+                1_700_000_000_000 + i * 60_000,
+            );
+            m.content = MessageContent::Text(
+                "ข้อความยาวสำหรับทดสอบการเปลี่ยนขนาดหน้าต่างและตัดบรรทัดใหม่เมื่อหน้าจอกว้างขึ้นหรือแคบลง"
+                    .to_string(),
+            );
+            long_messages.push(m);
+        }
+        let mut bottom_img = mk_msg("l_img_end", "u_me", true, 1_700_000_900_000);
+        bottom_img.content = MessageContent::Image {
+            message_id: "l_img_end".to_string(),
+            local_path: Some(img_path),
+        };
+        long_messages.push(bottom_img);
+
+        let mut long_vs = ChatViewState::default();
+        for w in [400.0_f32, 900.0, 320.0, 1200.0] {
+            let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, 720.0));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let rects = loop {
+                let out = render_chat_at_size(
+                    &ctx,
+                    screen_rect,
+                    &long_chat,
+                    &long_messages,
+                    &[],
+                    &mut long_vs,
+                    &palette,
+                    dir.path(),
+                );
+                let found = collect_textured_rects(&out);
+                if !found.is_empty() {
+                    break found;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "visible image was culled into placeholder at width={w}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            // Extra settle frame
+            let settled = render_chat_at_size(
+                &ctx,
+                screen_rect,
+                &long_chat,
+                &long_messages,
+                &[],
+                &mut long_vs,
+                &palette,
+                dir.path(),
+            );
+            let settled_rects = collect_textured_rects(&settled);
+            assert!(
+                !settled_rects.is_empty(),
+                "visible image disappeared after settle at width={w}"
+            );
+            for (img_rect, clip_rect) in rects.iter().chain(settled_rects.iter()) {
+                assert!(
+                    img_rect.min.x >= clip_rect.min.x - 1.0
+                        && img_rect.max.x <= clip_rect.max.x + 1.0,
+                    "width={w} image {img_rect:?} escaped clip {clip_rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_panel_with_mixed_bubbles_and_read_receipts_never_clips_images() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img = image::RgbaImage::from_fn(800, 200, |x, y| {
+            image::Rgba([80, (x % 255) as u8, (y % 255) as u8, 255])
+        });
+        let img_path = dir.path().join("mixed_wide.png");
+        img.save(&img_path).expect("save mixed wide png");
+
+        let ctx = Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let palette = LinePalette::for_theme(false);
+        let chat = ChatSummary {
+            chat_mid: "c_group_mixed".to_string(),
+            name: "Group Mixed Bubbles".to_string(),
+            chat_type: ChatType::Group,
+            avatar_url: None,
+            avatar_local_path: None,
+            last_message_preview: String::new(),
+            last_message_at: 0,
+            unread_count: 0,
+            is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
+        };
+
+        let mut text_msg = mk_msg("mx_txt", "u_me", true, 1_700_000_000_000);
+        text_msg.chat_mid = chat.chat_mid.clone();
+        text_msg.content = MessageContent::Text(
+            "ข้อความกลุ่มยาวมากๆเพื่อทดสอบการตัดคำและป้ายอ่านแล้วหลายคนบนหน้าจอแคบมาก".to_string(),
+        );
+
+        let mut audio_msg = mk_msg("mx_audio", "u_peer", false, 1_700_000_060_000);
+        audio_msg.chat_mid = chat.chat_mid.clone();
+        audio_msg.content = MessageContent::Audio {
+            message_id: "aud_1".to_string(),
+            duration_ms: Some(95_000),
+            local_path: None,
+        };
+
+        let mut video_msg = mk_msg("mx_video", "u_me", true, 1_700_000_120_000);
+        video_msg.chat_mid = chat.chat_mid.clone();
+        video_msg.content = MessageContent::Video {
+            message_id: "vid_1".to_string(),
+            duration_ms: Some(42_000),
+            preview_local_path: None,
+            local_path: None,
+        };
+
+        let mut file_msg = mk_msg("mx_file", "u_peer", false, 1_700_000_180_000);
+        file_msg.chat_mid = chat.chat_mid.clone();
+        file_msg.content = MessageContent::File {
+            message_id: "file_1".to_string(),
+            file_name: "VeryLongReportDocumentNameForNarrowPanel_2026_Final.pdf".to_string(),
+            file_size: 2_450_000,
+            local_path: None,
+        };
+
+        let mut flex_msg = mk_msg("mx_flex", "u_peer", false, 1_700_000_240_000);
+        flex_msg.chat_mid = chat.chat_mid.clone();
+        flex_msg.content = MessageContent::Flex {
+            alt_text: "Flex card".to_string(),
+            flex_json: r#"{"type":"bubble","body":{"type":"box","layout":"vertical","contents":[{"type":"text","text":"หัวข้อการ์ดยาวสำหรับหน้าจอแคบมาก"}]},"footer":{"type":"box","layout":"vertical","contents":[{"type":"button","style":"primary","action":{"type":"message","label":"ยืนยันดำเนินการ"}}]}}"#.to_string(),
+        };
+
+        let mut in_img = mk_msg("mx_in_img", "u_peer", false, 1_700_000_300_000);
+        in_img.chat_mid = chat.chat_mid.clone();
+        in_img.content = MessageContent::Image {
+            message_id: "mx_in_img".to_string(),
+            local_path: Some(img_path.clone()),
+        };
+
+        let mut out_img = mk_msg("mx_out_img", "u_me", true, 1_700_000_360_000);
+        out_img.chat_mid = chat.chat_mid.clone();
+        out_img.content = MessageContent::Image {
+            message_id: "mx_out_img".to_string(),
+            local_path: Some(img_path),
+        };
+
+        let messages = vec![
+            text_msg, audio_msg, video_msg, file_msg, flex_msg, in_img, out_img,
+        ];
+        let read_receipts: Vec<ReadReceipt> = (0..12)
+            .map(|i| ReadReceipt {
+                chat_mid: chat.chat_mid.clone(),
+                reader_mid: format!("u_reader_{i}"),
+                last_read_message_id: "mx_out_img".to_string(),
+                read_at: 1_700_000_400_000,
+            })
+            .collect();
+
+        for (panel_w, info_open) in [(328.0_f32, false), (620.0_f32, true)] {
+            let mut view_state = ChatViewState {
+                info_panel_open: info_open,
+                confirm_unsend_msg_id: Some("mx_out_img".to_string()),
+                ..Default::default()
+            };
+            let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(panel_w, 960.0));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let rects = loop {
+                let out = render_chat_at_size(
+                    &ctx,
+                    screen_rect,
+                    &chat,
+                    &messages,
+                    &read_receipts,
+                    &mut view_state,
+                    &palette,
+                    dir.path(),
+                );
+                let found = collect_textured_rects(&out);
+                if found.len() >= 2 {
+                    break found;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "panel_w={panel_w} info_open={info_open}: expected both wide images to load, found {}",
+                    found.len()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let settled = render_chat_at_size(
+                &ctx,
+                screen_rect,
+                &chat,
+                &messages,
+                &read_receipts,
+                &mut view_state,
+                &palette,
+                dir.path(),
+            );
+            let settled_rects = collect_textured_rects(&settled);
+            assert!(
+                settled_rects.len() >= 2,
+                "panel_w={panel_w} info_open={info_open}: expected both wide images after settle, found {}",
+                settled_rects.len()
+            );
+            for (idx, (img_rect, clip_rect)) in rects
+                .iter()
+                .chain(settled_rects.iter())
+                .enumerate()
+            {
+                assert!(
+                    img_rect.min.x >= clip_rect.min.x - 1.0
+                        && img_rect.max.x <= clip_rect.max.x + 1.0,
+                    "panel_w={panel_w} info_open={info_open} image#{idx} rect {img_rect:?} clipped by {clip_rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_plus_chat_long_urls_and_wide_images_never_shift_under_sidebar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img = image::RgbaImage::from_fn(800, 200, |x, y| {
+            image::Rgba([60, (x % 255) as u8, (y % 255) as u8, 255])
+        });
+        let img_path = dir.path().join("wide_sidebar_test.png");
+        img.save(&img_path).expect("save wide png");
+
+        let today = Local::now().date_naive();
+        let yesterday = today.pred_opt().expect("valid yesterday");
+        let day1_0920 = local_ms(
+            yesterday.year(),
+            yesterday.month(),
+            yesterday.day(),
+            9,
+            20,
+            0,
+        );
+        let day1_0920_30 = local_ms(
+            yesterday.year(),
+            yesterday.month(),
+            yesterday.day(),
+            9,
+            20,
+            30,
+        );
+        let day1_0921 = local_ms(
+            yesterday.year(),
+            yesterday.month(),
+            yesterday.day(),
+            9,
+            21,
+            0,
+        );
+        let day2_1223 = local_ms(today.year(), today.month(), today.day(), 12, 23, 0);
+
+        let chat = ChatSummary {
+            chat_mid: "c_sidebar_shift".to_string(),
+            name: "Sidebar Shift Regression".to_string(),
+            chat_type: ChatType::User,
+            avatar_url: None,
+            avatar_local_path: None,
+            last_message_preview: String::new(),
+            last_message_at: day2_1223,
+            unread_count: 0,
+            is_e2ee_enabled: false,
+            is_muted: false,
+            is_favorite: false,
+        };
+
+        let mut out_url = mk_msg("sb_out_url", "u_me", true, day1_0920);
+        out_url.chat_mid = chat.chat_mid.clone();
+        out_url.content = MessageContent::Text(
+            "https://docs.google.com/spreadsheets/d/1abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_YnyWXujLQHaN"
+                .to_string(),
+        );
+
+        let mut out_img = mk_msg("sb_out_img", "u_me", true, day1_0920_30);
+        out_img.chat_mid = chat.chat_mid.clone();
+        out_img.content = MessageContent::Image {
+            message_id: "sb_out_img_media".to_string(),
+            local_path: Some(img_path.clone()),
+        };
+        out_img.reactions = vec![crate::domain::MessageReaction {
+            reactor_mid: "u_peer".to_string(),
+            kind: crate::domain::ReactionKind::Love,
+        }];
+
+        let mut in_url = mk_msg("sb_in_url", "u_peer", false, day1_0921);
+        in_url.chat_mid = chat.chat_mid.clone();
+        in_url.content =
+            MessageContent::Text("https://example.com/1234567890YnyWXujLQHaN".to_string());
+
+        let mut in_img = mk_msg("sb_in_img", "u_peer", false, day2_1223);
+        in_img.chat_mid = chat.chat_mid.clone();
+        in_img.content = MessageContent::Image {
+            message_id: "sb_in_img_media".to_string(),
+            local_path: Some(img_path),
+        };
+
+        let messages = vec![out_url, out_img, in_url, in_img];
+        let read_receipts = vec![ReadReceipt {
+            chat_mid: chat.chat_mid.clone(),
+            reader_mid: "u_peer".to_string(),
+            last_read_message_id: "sb_out_img".to_string(),
+            read_at: day1_0921,
+        }];
+
+        let ctx = Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let palette = LinePalette::for_theme(false);
+        let mut view_state = ChatViewState::default();
+        let mut emoji_cache = ColorEmojiCache::default();
+        let mut selected_sticker_pack = 0usize;
+        let sticker_paths = HashMap::new();
+        let mut prefetched_stickers = HashSet::new();
+        let mut draft = String::new();
+        let mut staged_attachments: Vec<StagedAttachment> = Vec::new();
+        let mut sticker_picker_open = false;
+        let mut preview_image = ImagePreviewState::default();
+        let (file_picker_tx, _file_picker_rx) = std::sync::mpsc::channel();
+
+        let mut render_workspace = |screen_rect: Rect, sidebar_w: f32, vs: &mut ChatViewState| {
+            let mut sidebar_right_edge = 0.0_f32;
+            let mut central_rect = Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                egui::SidePanel::left("nav_rail")
+                    .resizable(false)
+                    .exact_width(64.0)
+                    .show(ctx, |ui| {
+                        ui.label("NAV");
+                    });
+                let sb_resp = egui::SidePanel::left("chat_list_panel")
+                    .resizable(false)
+                    .exact_width(sidebar_w)
+                    .show(ctx, |ui| {
+                        ui.label("Chats");
+                    });
+                sidebar_right_edge = sb_resp.response.rect.max.x;
+                let cp_resp = CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let mut on_cmd = |_cmd: UiCommand| {};
+                    let mut on_toast = |_msg: String, _kind: ToastKind| {};
+                    render_chat_view(
+                        ui,
+                        Some(&chat),
+                        &messages,
+                        &read_receipts,
+                        &[],
+                        Some("u_me"),
+                        ChatDensity::Comfortable,
+                        false,
+                        false,
+                        vs,
+                        &[],
+                        &mut selected_sticker_pack,
+                        &sticker_paths,
+                        &mut prefetched_stickers,
+                        &HashMap::new(),
+                        &palette,
+                        &mut emoji_cache,
+                        &mut draft,
+                        &mut staged_attachments,
+                        &mut sticker_picker_open,
+                        &mut preview_image,
+                        dir.path(),
+                        false,
+                        &file_picker_tx,
+                        &mut on_cmd,
+                        &mut on_toast,
+                    );
+                });
+                central_rect = cp_resp.response.rect;
+            });
+            (output, sidebar_right_edge, central_rect)
+        };
+
+        let expected_time_1223 = crate::ui::format_time_hm(day2_1223);
+
+        for (win_w, win_h) in [(1120.0_f32, 740.0), (900.0, 680.0), (1400.0, 800.0)] {
+            let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(win_w, win_h));
+            for sidebar_w in [260.0_f32, 450.0, 320.0] {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let (settled, sidebar_right_edge, central_rect) = loop {
+                    let (out, _, _) =
+                        render_workspace(screen_rect, sidebar_w, &mut view_state);
+                    let rects = collect_textured_rects(&out);
+                    if rects.len() >= 2 {
+                        // Settle one extra frame so cached sizes and layout stabilize
+                        break render_workspace(screen_rect, sidebar_w, &mut view_state);
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "win=({win_w},{win_h}) sidebar={sidebar_w}: expected >= 2 images, got {}",
+                        rects.len()
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                };
+
+                let mut rects = collect_textured_rects(&settled);
+                assert!(
+                    rects.len() >= 2,
+                    "win=({win_w},{win_h}) sidebar={sidebar_w}: expected >= 2 images after settle, got {}",
+                    rects.len()
+                );
+                rects.sort_by(|a, b| a.0.min.y.total_cmp(&b.0.min.y));
+
+                // First image = outgoing wide image, last image = incoming 12:23 wide image
+                let (out_img_rect, out_clip) = rects[0];
+                let (in_img_rect, in_clip) = *rects.last().unwrap();
+
+                assert!(
+                    out_img_rect.min.x >= out_clip.min.x - 1.0
+                        && out_img_rect.max.x <= out_clip.max.x + 1.0,
+                    "win=({win_w},{win_h}) sidebar={sidebar_w}: outgoing image {out_img_rect:?} escaped clip {out_clip:?}"
+                );
+                assert!(
+                    out_img_rect.center().x > central_rect.center().x,
+                    "win=({win_w},{win_h}) sidebar={sidebar_w}: outgoing image {out_img_rect:?} should be right-aligned in {central_rect:?}"
+                );
+
+                assert!(
+                    in_img_rect.min.x >= sidebar_right_edge + 12.0,
+                    "win=({win_w},{win_h}) sidebar={sidebar_w}: incoming 12:23 image {in_img_rect:?} shifted under sidebar edge {sidebar_right_edge}"
+                );
+                assert!(
+                    in_img_rect.min.x >= in_clip.min.x - 1.0
+                        && in_img_rect.max.x <= in_clip.max.x + 1.0,
+                    "win=({win_w},{win_h}) sidebar={sidebar_w}: incoming 12:23 image {in_img_rect:?} escaped clip {in_clip:?}"
+                );
+
+                // Verify timestamp 12:23 sits in the bottom half of the incoming image
+                let time_rects: Vec<Rect> = settled
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        Shape::Text(t) if t.galley.job.text == expected_time_1223 => {
+                            Some(clipped.shape.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    !time_rects.is_empty(),
+                    "win=({win_w},{win_h}) sidebar={sidebar_w}: expected timestamp {expected_time_1223:?} text shape"
+                );
+                let meta_y = time_rects.last().unwrap().center().y;
+                assert!(
+                    meta_y > in_img_rect.center().y,
+                    "win=({win_w},{win_h}) sidebar={sidebar_w}: timestamp {expected_time_1223} center y={meta_y} should be in bottom half of image {in_img_rect:?} (center={})",
+                    in_img_rect.center().y
+                );
+
+                // Verify date divider pill ("วันนี้") is compact and centered
+                let today_label_rect = settled
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        Shape::Text(t) if t.galley.job.text == "วันนี้" => {
+                            Some(clipped.shape.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "win=({win_w},{win_h}) sidebar={sidebar_w}: expected 'วันนี้' date divider text"
+                        )
+                    });
+                let pill_rect = settled
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        Shape::Rect(r) if r.fill == palette.date_pill_bg => {
+                            let rect = clipped.shape.visual_bounding_rect();
+                            rect.contains(today_label_rect.center()).then_some(rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "win=({win_w},{win_h}) sidebar={sidebar_w}: expected date pill background containing 'วันนี้' ({today_label_rect:?})"
+                        )
+                    });
+                assert!(
+                    pill_rect.width() < central_rect.width() * 0.5,
+                    "win=({win_w},{win_h}) sidebar={sidebar_w}: date pill {pill_rect:?} stretched too wide for central {central_rect:?}"
+                );
+                assert!(
+                    (pill_rect.center().x - central_rect.center().x).abs() <= 20.0,
+                    "win=({win_w},{win_h}) sidebar={sidebar_w}: date pill {pill_rect:?} not centered in central {central_rect:?}"
+                );
+            }
+        }
     }
 }
